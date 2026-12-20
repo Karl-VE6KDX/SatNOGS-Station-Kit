@@ -145,6 +145,33 @@ def analyse(png_path):
 
     both = [p for p in peaks if any(abs(y - p[0]) <= 10 for y in b_hits)]
 
+    # (d) CW check: a keyed CW beacon is a line only ~2 px wide, often lasting just a
+    # few seconds, which checks a-c average away. Per row, z-score every 3-px column
+    # mean near the centre against the row's median and MAD. A real CW signal is
+    # >= 5 hits in the same column (within 1 px) inside 60 rows; noise gives none.
+    lo, hi = band(-30, 30)
+    mad = np.median(np.abs(plot[:, ::2] - rowmed[:, None]), axis=1) * 1.4826
+    mad[mad < 1e-6] = 1e-6
+    sm = (rows[:, lo - 1:hi] + rows[:, lo:hi + 1] + rows[:, lo + 1:hi + 2]) / 3.0
+    hit = (sm - rowmed[:, None]) / mad[:, None] > 2.2
+    cw_rows = []                           # (centre row, column) of each line found
+    for j in range(hit.shape[1]):
+        ys = np.where(hit[:, max(0, j - 1):j + 2].any(axis=1))[0]
+        for i in range(len(ys) - 4):
+            if ys[i + 4] - ys[i] <= 60:
+                cw_rows.append((int(ys[i] + ys[i + 4]) // 2 + ya, j))
+                break
+    cw_lines = []                          # merge neighbouring columns: [row, columns, last column]
+    for y, j in cw_rows:
+        if cw_lines and abs(y - cw_lines[-1][0]) <= 60 and j - cw_lines[-1][2] <= 2:
+            cw_lines[-1][1] += 1
+            cw_lines[-1][2] = j
+        else:
+            cw_lines.append([y, 1, j])
+    # a real CW line is straight (3-4 columns wide); a slanted or curved carrier
+    # drifting through the centre covers 10+ columns per piece: ignore those
+    cw_lines = [c for c in cw_lines if c[1] <= 6]
+
     # full-width bursts: the whole row lights up (SDR overload from a strong
     # nearby transmitter, impulse noise, or a wide signal such as LoRa)
     mz = robust_z(rowmed)
@@ -168,9 +195,12 @@ def analyse(png_path):
         d = np.diff(ys)
         spacing = round(float(np.median(d)) / (y1 - y0), 4)
 
+    cw = [[c[0], c[1], frac(c[0])] for c in cw_lines]
     strongest = max([p[1] for p in both], default=0.0)
     if len(both) >= 2 or strongest >= 8 or len(a_hits) >= 3:
         verdict, conf = "signal", "high" if (len(both) >= 3 or strongest >= 10) else "medium"
+    elif cw:
+        verdict, conf = "signal", "high" if len(cw) >= 2 else "medium"
     elif len(both) == 1 or len(peaks) >= 4:
         verdict, conf = "possible", "low"
     else:
@@ -187,6 +217,7 @@ def analyse(png_path):
             "both": [[p[0], round(p[1], 1), frac(p[0])] for p in both],
             "both_spacing_frac": spacing,
             "wide_bursts": [[w[0], round(w[1], 1), frac(w[0])] for w in wide],
+            "cw": cw,
         },
         "plot_bounds": [x0, x1, y0, y1],
         "image_size": [int(rgb.shape[1]), int(rgb.shape[0])],
@@ -222,7 +253,7 @@ def worker(obs_id, freq, baud):
         "station": STATION_ID,
         "freq": freq,
         "baud": baud,
-        "grader_version": 1,
+        "grader_version": 4,
         "source": "png",
         "url": "https://network.satnogs.org/observations/%s/" % obs_id,
     }
@@ -266,7 +297,7 @@ def grade_png_now(obs_id, png):
         "station": STATION_ID,
         "freq": "",
         "baud": "",
-        "grader_version": 3,
+        "grader_version": 4,
         "source": "png",
         "url": "https://network.satnogs.org/observations/%s/" % obs_id,
         "png": png,

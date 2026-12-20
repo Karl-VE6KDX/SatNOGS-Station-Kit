@@ -314,7 +314,7 @@ def enrich(g):
         dur = iso_s(o["end"]) - iso_s(o["start"])
     # waterfall rows -> fraction of the pass (time runs bottom to top, plot y 10..1590)
     pos = lambda y: max(0.0, min(1.0, (1590 - y) / 1580))
-    packets = [round(pos(p[0]), 4) for p in ch.get("both", []) if p]
+    packets = [round(pos(p[0]), 4) for p in (ch.get("both", []) + ch.get("cw", [])) if p]
     bursts = [round(pos(b[0]), 4) for b in ch.get("wide_bursts", []) if b]
     note = ""
     if dur and len(bursts) >= 3:
