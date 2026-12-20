@@ -13,6 +13,25 @@ Set up a [SatNOGS](https://satnogs.org) ground station on a Raspberry Pi without
 | **Station dashboard** (`dashboard/satnogs-dash.py`) | A web page on the Pi (port 8080) showing station health, upcoming passes and grades, plus a password-protected **Settings** tab. |
 | **Station-side grader** (`grader/`) | Grades each observation's waterfall on the Pi itself, so you can see at a glance which passes had signal. It never votes on SatNOGS. |
 | **Node-RED flow** (`node-red/`) | Optional dashboard for people who already run Node-RED and MQTT. |
+| **Installer for existing stations** (`install.sh`) | Adds the dashboard and grader to a station that's already running. |
+
+## Add it to an existing station
+
+Already have a SatNOGS station (set up with the current, Docker-based `satnogs-setup`)? On the station Pi:
+```
+curl -LO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh
+sudo sh install.sh
+```
+That adds the **dashboard** and the **station-side grader**, and prints the dashboard's address. It doesn't change your SatNOGS settings or restart the client. Options:
+
+| Command | Does |
+|---|---|
+| `sudo sh install.sh --dashboard` | dashboard only |
+| `sudo sh install.sh --grader` | grader only |
+| `sudo sh install.sh --mqtt 192.168.1.50` | also send grades to MQTT (port 1883, topic `satnogs/grade`; change with `--mqtt HOST:PORT --topic TOPIC`) |
+| `sudo sh install.sh --remove` | remove both again |
+
+Run it again any time to update.
 
 ## Quick start: a new station
 
@@ -37,12 +56,12 @@ If a setting is wrong (a typo in your longitude, say), the log ends with `PROBLE
 
 ![Settings](docs/images/settings.png)
 
-**Install on an existing station** (one that didn't go through the first-boot installer):
+**On an existing station**, use `install.sh` (see [Add it to an existing station](#add-it-to-an-existing-station)), or install just the dashboard by hand:
 ```
 curl -LO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/dashboard/satnogs-dash.py
 sudo python3 satnogs-dash.py --install
 ```
-Run the same two lines again to update. Remove it with `sudo python3 /usr/local/sbin/satnogs-dash --uninstall`.
+Remove it with `sudo python3 /usr/local/sbin/satnogs-dash --uninstall`.
 
 **Security:** the page is plain HTTP, like a router's own settings page, so your password crosses your home network unencrypted. Keep it on your home network and **never forward port 8080** on your router.
 
@@ -50,7 +69,7 @@ The dashboard uses only the Python standard library, does work only while someon
 
 ## Station-side grader
 
-New stations get it from the wizard's *Install the station-side grader* option. For an existing station, see [`grader/README.md`](grader/README.md). Once installed, grades appear in the dashboard automatically; MQTT (for Node-RED) is optional.
+New stations get it from the wizard's *Install the station-side grader* option; existing stations from `install.sh` (above). Manual steps and details are in [`grader/README.md`](grader/README.md). Once installed, grades appear in the dashboard automatically; MQTT (for Node-RED) is optional.
 
 ## How the first-boot installer works
 
