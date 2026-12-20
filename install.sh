@@ -115,6 +115,11 @@ fi
 # ---------- dashboard ----------
 if [ -n "$DO_DASH" ]; then
 	say ""; say "Installing the station dashboard..."
+	if ! python3 -c "import sgp4" 2>/dev/null; then
+		say "  installing python3-sgp4 (orbit maths for the Scheduler page)..."
+		DEBIAN_FRONTEND=noninteractive apt-get install -y python3-sgp4 >/dev/null 2>&1 \
+			|| say "  WARNING: couldn't install python3-sgp4; the Scheduler page won't work until: sudo apt install python3-sgp4"
+	fi
 	get dashboard/satnogs-dash.py
 	python3 -m py_compile "$TMP/satnogs-dash.py" 2>/dev/null || fail "downloaded dashboard looks damaged; try again"
 	python3 "$TMP/satnogs-dash.py" --install >/dev/null 2>&1 || fail "the dashboard didn't install; see: sudo journalctl -u satnogs-dash -n 20"

@@ -52,6 +52,7 @@ If a setting is wrong (a typo in your longitude, say), the log ends with `PROBLE
 ![Dashboard](docs/images/dashboard.png)
 
 - **Dashboard tab** (anyone on your home network): CPU temperature, power/under-voltage flags, disk, memory, containers and client state; the station's status on SatNOGS Network and when it last checked in; upcoming passes with countdowns; latest grade with packet and burst markers; grade history; signal % per satellite.
+- **Scheduler tab**: find upcoming passes your antenna can hear and schedule the ones you tick on SatNOGS Network, and/or switch on automatic hourly scheduling from a priority list (it fills the next 1–6 hours without overlapping anything already scheduled, and never runs during an observation). Uses the same login as Settings, the station's own Network API token, and the SatNOGS DB token for orbit data.
 - **Settings tab**: log in with the Pi's own SSH user and password (a user in the `sudo` group). Change station, radio, rotator and artifact settings, review the changes, and apply them with live output. Tokens are never shown, only replaced. Applying is refused while an observation is running or about to start. The last 10 settings files are kept and **Undo last change** restores the previous one.
 
 ![Settings](docs/images/settings.png)
