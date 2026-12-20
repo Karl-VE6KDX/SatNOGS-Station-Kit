@@ -51,6 +51,8 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
+    KIT_VERSION = "2026.12.20"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     PORT = int(os.environ.get("DASH_PORT", "8080"))
     BIND = os.environ.get("DASH_BIND", "0.0.0.0")
     BIND_ROOT = os.environ.get("DASH_BINDMOUNTS", "/var/lib/docker-bindmounts")
@@ -370,6 +372,7 @@ bootcmd:
             "station": cached("station", 60, lambda: station_info(sid)) if sid else None,
             "health": cached("health", 20, health),
             "grader": cached("grader", 15, grader_status),
+            "versions": versions(),
             "upcoming": ups,
             "grades": [enrich(g) for g in grades] if grades is not None else None,
             "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
@@ -1210,6 +1213,68 @@ bootcmd:
         return True, "Sent a test message to %s:%s on topic %s." % (v["host"], v["port"], v["topic"])
 
 
+    # ---------- versions ----------
+    latest = {"version": None, "checked": 0, "error": None}
+    latest_lock = threading.Lock()
+
+
+    def vtuple(v):
+        try:
+            return tuple(int(x) for x in str(v).strip().split("."))
+        except ValueError:
+            return ()
+
+
+    def file_version(path):
+        """KIT_VERSION written in an installed file; '' if the file predates version numbers."""
+        try:
+            m = re.search(r'^KIT_VERSION = "([0-9.]+)"', open(path).read(), re.M)
+            return m.group(1) if m else ""
+        except OSError:
+            return None
+
+
+    def check_latest():
+        """Once a day, read VERSION from the kit's GitHub repo. Failures stay quiet."""
+        if time.time() - latest["checked"] < 24 * 3600:
+            return
+        latest["checked"] = time.time()
+        try:
+            req = urllib.request.Request(KIT_REPO + "/VERSION", headers=UA)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                v = r.read(64).decode().strip()
+            if re.fullmatch(r"\d{4}\.\d{1,2}\.\d{1,2}", v):
+                latest.update(version=v, error=None)
+        except Exception as e:
+            latest["error"] = str(e)[:120]
+            latest["checked"] = time.time() - 23 * 3600     # try again in an hour
+
+
+    def versions():
+        if time.time() - latest["checked"] >= 24 * 3600 and latest_lock.acquire(blocking=False):
+            def go():
+                try:
+                    check_latest()
+                finally:
+                    latest_lock.release()
+            threading.Thread(target=go, daemon=True).start()
+        v = {"kit": KIT_VERSION, "latest": latest["version"]}
+        if grader_installed():
+            v["grader"] = file_version(os.path.join(os.path.dirname(GRADES), "grade_obs.py"))
+            try:
+                v["watcher"] = json.load(open(GRADER_STATUS)).get("watcher_version") or ""
+            except (OSError, ValueError):
+                v["watcher"] = ""
+        behind = []
+        if v["latest"] and vtuple(v["latest"]) > vtuple(v["kit"]):
+            behind.append("dashboard")
+        if "grader" in v and v["latest"] and (not v["grader"] or vtuple(v["latest"]) > vtuple(v["grader"])):
+            behind.append("grader")
+        v["update"] = behind
+        v["command"] = "curl -fLO %s/install.sh && sudo sh install.sh%s" % (KIT_REPO, "" if "grader" in v else " --dashboard")
+        return v
+
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "satnogs-dash/2"
 
@@ -1461,7 +1526,7 @@ bootcmd:
     .scroll{max-height:420px;overflow:auto}a{color:inherit}button{font:inherit;padding:6px 16px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
     .empty{color:var(--mute)}
     .net{display:inline-block;padding:2px 10px;border-radius:6px;font-size:13px;font-weight:700;color:#fff}
-    .net.online{background:#28a745}.net.testing{background:#fd7e14}.net.offline{background:#dc3545}.net.na{background:#343a40;border:1px solid #6c757d}
+    .net.update{background:#fd7e14;cursor:pointer}.net.ver{background:transparent;color:var(--mute);border:1px solid var(--line);font-weight:600}.net.online{background:#28a745}.net.testing{background:#fd7e14}.net.offline{background:#dc3545}.net.na{background:#343a40;border:1px solid #6c757d}
     nav{margin-left:auto;display:flex;gap:6px}.tab.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
     #settings{padding:12px 22px 28px;display:grid;gap:16px}.narrow{max-width:440px}
     label{display:block;margin:10px 0 4px;font-weight:600;font-size:14px}label small{font-weight:400;color:var(--mute);display:block}
@@ -1475,10 +1540,11 @@ bootcmd:
     button.mini{padding:3px 10px;font-size:13px}tr.clash td{background:color-mix(in srgb,var(--bad) 16%,transparent)}.clashnote{color:var(--bad);font-size:12px;font-weight:600}tr.dim td{opacity:.45}#sched select{min-width:160px}#sched .stale{margin:0 0 12px}
     .stale{margin:6px 22px 0;padding:10px 14px;border-radius:10px;border-left:4px solid var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);font-size:14px}
     </style></head><body>
-    <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span class="sub" id="upd"></span>
+    <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
     <button id="refresh" type="button">Refresh</button>
     <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
     <div id="stale" class="stale" hidden></div>
+    <div id="updnote" class="stale" hidden></div>
     <main id="dash">
     <div class="wide grid2"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
     <section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section></div>
@@ -1650,7 +1716,21 @@ bootcmd:
         rows.push(['MQTT', mq]);
       } else if (gr) rows.push(['Grader', '<span class="sub">not installed</span>']);
       rows.push(['Containers', (h.containers || []).map(c => `<div class="${/^Up/.test(c.status) && !/Restarting/.test(c.status) ? '' : 'bad'}">${esc(c.name.replace(/^(satnogs|ansible)_/, ''))} — ${esc(c.status)}</div>`).join('') || '<span class="empty">none</span>']);
+      const V = data.versions || {};
+      const verTxt = v => v === null || v === undefined ? '' : v === '' ? '<span class="warn">older (before version numbers)</span>' : esc(v);
+      if (V.kit) rows.push(['Kit version', esc(V.kit) + (V.latest && !V.update.length ? ' <span class="sub">(latest)</span>' : '')]);
+      if ('grader' in V) {
+        const gv = V.grader === '' || V.watcher === '' ? '' : V.grader;
+        rows.push(['Grader version', verTxt(gv)]);
+      }
       $('health').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+      const upd = V.update && V.update.length;
+      $('verpill').innerHTML = upd ? `<span class="net update" title="Version ${esc(V.latest)} is available: click for the update command">Update available</span>`
+        : V.kit ? `<span class="net ver" title="SatNOGS Station Kit version${V.latest ? ' (up to date)' : ''}">v${esc(V.kit)}</span>` : '';
+      const up = $('verpill').querySelector('.update');
+      if (up) up.onclick = () => $('updnote').scrollIntoView({behavior: 'smooth', block: 'center'});
+      $('updnote').hidden = !upd;
+      if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
 
       const G = data.grades;
       if (G === null) {
@@ -1981,7 +2061,7 @@ bootcmd:
         for c in (["daemon-reload"], ["enable", "satnogs-dash"], ["restart", "satnogs-dash"]):
             subprocess.run(["systemctl"] + c, check=True)
         ip = run(["hostname", "-I"]).split()
-        print("Dashboard running: http://%s:%d" % (ip[0] if ip else "<pi-address>", PORT))
+        print("Dashboard %s running: http://%s:%d" % (KIT_VERSION, ip[0] if ip else "<pi-address>", PORT))
 
 
     def uninstall():
@@ -1997,7 +2077,9 @@ bootcmd:
 
 
     if __name__ == "__main__":
-        if "--install" in sys.argv:
+        if "--version" in sys.argv:
+            print(KIT_VERSION)
+        elif "--install" in sys.argv:
             install()
         elif "--uninstall" in sys.argv:
             uninstall()
@@ -2046,6 +2128,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
+    KIT_VERSION = "2026.12.20"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -2268,6 +2351,7 @@ bootcmd:
             "freq": freq,
             "baud": baud,
             "grader_version": 4,
+            "kit_version": KIT_VERSION,
             "source": "png",
             "url": "https://network.satnogs.org/observations/%s/" % obs_id,
         }
@@ -2312,6 +2396,7 @@ bootcmd:
             "freq": "",
             "baud": "",
             "grader_version": 4,
+            "kit_version": KIT_VERSION,
             "source": "png",
             "url": "https://network.satnogs.org/observations/%s/" % obs_id,
             "png": png,
@@ -2402,6 +2487,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
+    KIT_VERSION = "2026.12.20"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 
@@ -2487,7 +2573,8 @@ bootcmd:
 
     def main():
         os.makedirs(SENT, exist_ok=True)
-        note(last_err=None, err_at=None)     # settings may have changed: start with a clean error
+        note(last_err=None, err_at=None, watcher_version=KIT_VERSION)   # settings may have changed: start clean
+        say("SatNOGS Station Kit grader %s" % KIT_VERSION)
         say("watching container %s for %s; results -> %s"
             % (CONTAINER, WF_GLOB, ("mqtt://%s:%s/%s" % (MQTT_HOST, MQTT_PORT, MQTT_TOPIC)) if MQTT_HOST else GRADES_DIR))
         last_size = {}      # path -> size seen on previous poll
@@ -2545,6 +2632,7 @@ bootcmd:
     log() { echo "$(date '+%F %T') $*"; }
 
     [ -f "$DONE" ] && { log "Already done, nothing to do."; exit 0; }
+    log "SatNOGS Station Kit $(python3 /usr/local/sbin/satnogs-dash --version 2>/dev/null || echo "?") first-boot installer"
     log "=== SatNOGS first boot starting ==="
     # Let cloud-init finish first (it may be installing packages); waiting here, not in
     # the unit, avoids a systemd ordering loop with cloud-final

@@ -35,6 +35,7 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
+KIT_VERSION = "2026.12.20"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 
@@ -120,7 +121,8 @@ def publish_pending():
 
 def main():
     os.makedirs(SENT, exist_ok=True)
-    note(last_err=None, err_at=None)     # settings may have changed: start with a clean error
+    note(last_err=None, err_at=None, watcher_version=KIT_VERSION)   # settings may have changed: start clean
+    say("SatNOGS Station Kit grader %s" % KIT_VERSION)
     say("watching container %s for %s; results -> %s"
         % (CONTAINER, WF_GLOB, ("mqtt://%s:%s/%s" % (MQTT_HOST, MQTT_PORT, MQTT_TOPIC)) if MQTT_HOST else GRADES_DIR))
     last_size = {}      # path -> size seen on previous poll

@@ -32,6 +32,7 @@ OUTPUT_PATH = os.getenv("SATNOGS_OUTPUT_PATH", os.path.join(APP_PATH, "data"))
 STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
 WAIT_SECONDS = 180
 POLL_SECONDS = 3
+KIT_VERSION = "2026.12.20"   # SatNOGS Station Kit version (shown on the station dashboard)
 EDGE_ROWS = 25
 
 
@@ -254,6 +255,7 @@ def worker(obs_id, freq, baud):
         "freq": freq,
         "baud": baud,
         "grader_version": 4,
+        "kit_version": KIT_VERSION,
         "source": "png",
         "url": "https://network.satnogs.org/observations/%s/" % obs_id,
     }
@@ -298,6 +300,7 @@ def grade_png_now(obs_id, png):
         "freq": "",
         "baud": "",
         "grader_version": 4,
+        "kit_version": KIT_VERSION,
         "source": "png",
         "url": "https://network.satnogs.org/observations/%s/" % obs_id,
         "png": png,

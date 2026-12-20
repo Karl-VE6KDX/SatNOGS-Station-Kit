@@ -22,6 +22,7 @@ UNIT_DIR=${KIT_UNIT_DIR:-/etc/systemd/system}
 BIN_DIR=${KIT_BIN_DIR:-/usr/local/bin}
 
 say()  { printf '%s\n' "$*"; }
+kitver() { for f in "$@"; do [ -f "$f" ] && sed -n 's/^KIT_VERSION = "\([0-9.]*\)".*/\1/p' "$f" && return; done; echo "?"; }
 ok()   { printf '  \033[32mOK\033[0m  %s\n' "$*"; }
 fail() { printf '\n\033[31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
@@ -123,13 +124,13 @@ if [ -n "$DO_DASH" ]; then
 	get dashboard/satnogs-dash.py
 	python3 -m py_compile "$TMP/satnogs-dash.py" 2>/dev/null || fail "downloaded dashboard looks damaged; try again"
 	python3 "$TMP/satnogs-dash.py" --install >/dev/null 2>&1 || fail "the dashboard didn't install; see: sudo journalctl -u satnogs-dash -n 20"
-	ok "dashboard running"
+	ok "dashboard $(kitver "$TMP/satnogs-dash.py") running"
 fi
 
 # ---------- done ----------
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 say ""
-say "Done."
+say "Done. SatNOGS Station Kit $(kitver "$TMP/satnogs-dash.py" "$TMP/grade_obs.py")"
 [ -n "$DO_DASH" ] && say "  Dashboard: http://${IP:-<pi-address>}:8080   (Settings tab: log in with this Pi's SSH user and password)"
 [ -n "$DO_DASH" ] && say "  Keep it on your home network; never forward port 8080 on your router."
 [ -n "$DO_GRADER" ] && say "  Grader log: sudo journalctl -u satnogs-grade-publisher -f"
