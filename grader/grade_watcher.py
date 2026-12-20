@@ -119,6 +119,10 @@ def main():
                 r = dexec(["python3", GRADER, "--grade", obs_id, path], timeout=180)
                 if r.returncode != 0:
                     say("grader failed for %s: %s" % (obs_id, (r.stderr or r.stdout).strip()[-500:]))
+                elif not already_done(obs_id):
+                    say("grader ran for %s but saved no result. Is %s writable by the container "
+                        "user (uid 500)? Fix: sudo chown -R 500:500 %s"
+                        % (obs_id, GRADES_DIR, GRADES_DIR))
                 graded.add(path)
             last_size = current
             # forget paths the client has already uploaded and removed

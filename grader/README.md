@@ -24,6 +24,8 @@ Then on the Pi:
 ```
 sudo install -m 755 grade_obs.py /var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free/grade_obs.py
 sudo mkdir -p /var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free/grades
+# the grader runs inside the SatNOGS container as uid 500, so it must own the grades folder
+sudo chown -R 500:500 /var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free/grades
 sudo install -m 755 grade_watcher.py /usr/local/bin/grade_watcher.py
 sudo install -m 644 satnogs-grade-publisher.service /etc/systemd/system/
 sudo systemctl daemon-reload
