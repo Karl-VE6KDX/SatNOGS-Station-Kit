@@ -16,6 +16,15 @@ Rows where (b) and (c) agree are the strongest evidence of packets. The verdict 
 
 ## Install (on the station Pi)
 
+The easy way, from the repository's top folder:
+```
+curl -LO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh
+sudo sh install.sh --grader
+```
+Add `--mqtt <broker address>` to also send grades to MQTT. The manual steps below do the same thing.
+
+### Manual install
+
 Copy the three files to the Pi (from your PC, in the folder you downloaded them to):
 ```
 scp grade_obs.py grade_watcher.py satnogs-grade-publisher.service pi@<pi-address>:
