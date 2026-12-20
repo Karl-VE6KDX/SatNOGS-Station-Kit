@@ -1,0 +1,15 @@
+# Files holding SatNOGS API tokens: never commit these
+satnogs-seed.yml
+*seed*.yml
+config.yml
+*.yml.bak*
+satnogs-sd-card-files.zip
+
+# Python
+__pycache__/
+*.pyc
+
+# OS clutter
+.DS_Store
+Thumbs.db
+desktop.ini
