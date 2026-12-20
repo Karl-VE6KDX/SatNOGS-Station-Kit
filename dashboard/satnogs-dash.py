@@ -767,6 +767,8 @@ th{color:var(--mute);font-weight:600}tr.now td{background:color-mix(in srgb,var(
 .bar div{height:12px;border-radius:6px;background:color-mix(in srgb,var(--mute) 14%,transparent)}.bar i{display:block;height:12px;border-radius:6px;background:var(--ok)}.bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scroll{max-height:420px;overflow:auto}a{color:inherit}button{font:inherit;padding:6px 16px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
 .empty{color:var(--mute)}
+.net{display:inline-block;padding:2px 10px;border-radius:6px;font-size:13px;font-weight:700;color:#fff}
+.net.online{background:#28a745}.net.testing{background:#fd7e14}.net.offline{background:#dc3545}.net.na{background:#343a40;border:1px solid #6c757d}
 nav{margin-left:auto;display:flex;gap:6px}.tab.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 #settings{padding:12px 22px 28px;display:grid;gap:16px}.narrow{max-width:440px}
 label{display:block;margin:10px 0 4px;font-weight:600;font-size:14px}label small{font-weight:400;color:var(--mute);display:block}
@@ -841,8 +843,9 @@ function render() {
     // SatNOGS says "Offline" both when the station isn't checking in and when "Available" is unticked
     const notAvail = st.status === 'Offline' && st.is_connected === true && st.is_available === false;
     const txt = notAvail ? 'Connected, not available' : st.status;
-    const cls = st.status === 'Online' ? 'ok' : (st.status === 'Testing' || notAvail) ? 'warn' : 'bad';
-    pill = 'Network: <span class="pill ' + cls + '"' + (notAvail ? ' title="The station is checking in, but Available is unticked on its SatNOGS page, so it takes no observations."' : '') + '>' + esc(txt) + '</span>';
+    // same colours as SatNOGS Network: green online, orange testing, red offline, black not available
+    const cls = notAvail ? 'na' : st.status === 'Online' ? 'online' : st.status === 'Testing' ? 'testing' : 'offline';
+    pill = 'Network: <span class="net ' + cls + '"' + (notAvail ? ' title="The station is checking in, but Available is unticked on its SatNOGS page, so it takes no observations."' : '') + '>' + esc(txt) + '</span>';
   }
   $('net').innerHTML = pill;
   $('upd').textContent = 'Updated ' + new Date(data.now).toLocaleTimeString();
