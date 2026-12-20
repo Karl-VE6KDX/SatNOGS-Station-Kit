@@ -1207,7 +1207,7 @@ input.err{border-color:var(--bad)}.ferr{color:var(--bad);font-size:13px}.chk{dis
 #alog{max-height:360px;overflow:auto;font-size:12px;background:var(--bg);padding:10px;border-radius:10px;white-space:pre-wrap}.small{font-size:13px}
 .chg{font-weight:600}
 #sched{padding:12px 22px 28px;display:grid;gap:16px}.row3{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:0 14px}
-button.mini{padding:3px 10px;font-size:13px}tr.dim td{opacity:.45}#sched select{min-width:160px}#sched .stale{margin:0 0 12px}
+button.mini{padding:3px 10px;font-size:13px}tr.clash td{background:color-mix(in srgb,var(--bad) 16%,transparent)}.clashnote{color:var(--bad);font-size:12px;font-weight:600}tr.dim td{opacity:.45}#sched select{min-width:160px}#sched .stale{margin:0 0 12px}
 .stale{margin:6px 22px 0;padding:10px 14px;border-radius:10px;border-left:4px solid var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);font-size:14px}
 </style></head><body>
 <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span class="sub" id="upd"></span>
@@ -1254,7 +1254,7 @@ button.mini{padding:3px 10px;font-size:13px}tr.dim td{opacity:.45}#sched select{
     </div>
     <div class="card" id="f_box" hidden>
       <h2>Passes</h2>
-      <div class="scroll"><table><thead><tr><th></th><th>Start</th><th>Satellite</th><th>Max el</th><th>Len</th><th>Transmitter</th><th>Priority</th><th></th></tr></thead><tbody id="f_rows"></tbody></table></div>
+      <div class="scroll"><table><thead><tr><th></th><th>Time</th><th>Satellite</th><th>Max el</th><th>Len</th><th>Transmitter</th><th>Priority</th><th></th></tr></thead><tbody id="f_rows"></tbody></table></div>
       <div class="bar2" style="margin-top:10px"><button type="button" class="primary" id="f_sched">Schedule ticked passes</button><span id="f_smsg"></span></div>
     </div>
     <div class="card">
@@ -1531,13 +1531,21 @@ function drawFound() {
   $('f_box').hidden = false;
   $('f_rows').innerHTML = F.length ? F.map((p, i) => `<tr${p.conflict ? ' class="dim"' : ''}>
     <td><input type="checkbox" data-i="${i}" ${p.conflict ? 'disabled' : ''}></td>
-    <td>${esc(fmtLocal(p.start))}</td><td><b>${esc(p.name)}</b></td>
+    <td>${esc(fmtLocal(p.start))}&ndash;${esc(new Date(p.end).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</td><td><b>${esc(p.name)}</b><div class="clashnote" id="cl_${i}"></div></td>
     <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td>${esc(p.mins)} min</td>
     <td><select data-tx="${i}">${p.tx.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')}</select></td>
     <td>${p.prio ? esc(p.prio) : ''}</td>
     <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? '<span class="sub">overlaps a scheduled pass</span> ' : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
     : '<tr><td colspan="8" class="empty">No passes found. Try more hours or a lower elevation.</td></tr>';
 }
+function markClashes() {
+  const F = SS.found || [], on = [...document.querySelectorAll('#f_rows input[type=checkbox]:checked')].map(c => +c.dataset.i);
+  F.forEach((p, i) => { const row = document.querySelector(`[data-i="${i}"]`); if (!row) return; const tr = row.closest('tr');
+    const others = on.filter(j => j !== i && on.includes(i) && F[j].start < p.end && p.start < F[j].end).map(j => F[j].name);
+    tr.classList.toggle('clash', others.length > 0); $('cl_' + i).textContent = others.length ? 'overlaps ' + others.join(', ') : ''; });
+  return on.some(i => document.querySelector(`[data-i="${i}"]`).closest('tr').classList.contains('clash'));
+}
+$('f_rows').addEventListener('change', e => { if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap: untick one of each pair.' : ''; } });
 $('f_rows').addEventListener('click', e => {
   const i = e.target.dataset.star; if (i === undefined) return;
   const p = SS.found[+i], tx = document.querySelector(`[data-tx="${i}"]`).value;
@@ -1554,8 +1562,7 @@ $('f_sched').addEventListener('click', async () => {
   const picks = [...document.querySelectorAll('#f_rows input[type=checkbox]:checked')].map(c => { const p = SS.found[+c.dataset.i];
     return {norad: p.norad, tx: document.querySelector(`[data-tx="${c.dataset.i}"]`).value, start: p.start, end: p.end}; });
   if (!picks.length) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Tick at least one pass.'; return; }
-  const over = picks.some((a, i) => picks.some((b, j) => i !== j && a.start < b.end && b.start < a.end));
-  if (over) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Some ticked passes overlap each other; untick one of each pair.'; return; }
+  if (markClashes()) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Passes marked in red overlap: untick one of each pair.'; return; }
   if (!confirm('Schedule ' + picks.length + ' observation' + (picks.length > 1 ? 's' : '') + ' on SatNOGS Network for this station?')) return;
   $('f_sched').disabled = true; $('f_smsg').className = 'sub'; $('f_smsg').textContent = 'Scheduling…';
   const r = await post('/api/sched/schedule', {passes: picks}); $('f_sched').disabled = false;
