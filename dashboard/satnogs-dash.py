@@ -1431,7 +1431,7 @@ $('loginf').addEventListener('submit', async e => {
   e.preventDefault(); $('lmsg').textContent = '';
   const r = await post('/api/login', {user: $('lu').value.trim(), password: $('lp').value});
   $('lp').value = '';
-  if (r.ok) openSettings(); else $('lmsg').textContent = r.j.error || 'Login failed';
+  if (r.ok) { const back = afterLogin; afterLogin = null; if (back) showTab(back); else openSettings(); } else $('lmsg').textContent = r.j.error || 'Login failed';
 });
 $('logout').addEventListener('click', async () => { await post('/api/logout'); openSettings(); });
 function drawFields() {
@@ -1516,13 +1516,13 @@ async function pollApply() {
 }
 
 // ---------- scheduler ----------
-let SS = null, SATS = null, PL = [], PLdirty = false, sTimer = null;
+let SS = null, SATS = null, PL = [], PLdirty = false, sTimer = null, afterLogin = null;
 const fmtLocal = t => new Date(t).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'});
 const txLabel = t => (t.mode || '?') + ' · ' + t.freq + (t.desc ? ' · ' + t.desc : '');
 async function openSched() {
   clearTimeout(sTimer);
   const r = await fetch('/api/sched/state', {cache: 'no-store'});
-  if (r.status === 401) { $('s_login').hidden = false; $('s_main').hidden = true; return; }
+  if (r.status === 401) { afterLogin = 'sched'; showTab('set'); return; }
   SS = await r.json(); $('s_login').hidden = true; $('s_main').hidden = false;
   const w = [];
   if (!SS.have_sgp4) w.push('The scheduler needs python3-sgp4 on this Pi: run sudo apt install python3-sgp4, then re-run the installer.');
@@ -1627,7 +1627,7 @@ $('p_save').addEventListener('click', async () => {
   if (r.ok) PLdirty = false;
   $('p_msg').className = r.ok ? 'ok' : 'bad'; $('p_msg').textContent = r.ok ? 'Priority list saved (' + PL.length + ').' : (r.j.error || 'Failed');
 });
-$('s_gologin').addEventListener('click', () => showTab('set'));
+$('s_gologin').addEventListener('click', () => { afterLogin = 'sched'; showTab('set'); });
 
 load(); setInterval(load, 60000); setInterval(() => data && renderPasses(), 30000);
 </script></body></html>
