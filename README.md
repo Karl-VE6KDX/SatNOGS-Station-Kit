@@ -17,14 +17,14 @@ Set up a [SatNOGS](https://satnogs.org) ground station on a Raspberry Pi without
 ## Quick start: a new station
 
 1. **Open the wizard**: [https://karl-ve6kdx.github.io/SatNOGS-Station-Kit/](https://karl-ve6kdx.github.io/SatNOGS-Station-Kit/) (or open `docs/index.html` from a download of this repository).
-2. **Fill it in**, tick *Install the station dashboard* if you want it, and click **Download both (.zip)**.
+2. **Fill it in**, choose the extras you want (*Install the station dashboard*, *Install the station-side grader*, optionally with MQTT for Node-RED), and click **Download both (.zip)**.
 3. **Flash the official image** with [Raspberry Pi Imager](https://www.raspberrypi.com/software/): *Other specific-purpose OS → SatNOGS → SatNOGS (stable, 64-bit)*. Set a hostname, user, password and SSH in Imager as usual.
 4. **Unzip** the download and copy **both** files, `satnogs-seed.yml` and `vendor-data`, to the top level of the card's **bootfs** drive (next to `config.txt`). If Windows offers to format the card, click **Cancel**.
 5. **Boot the Pi and wait** about 20–40 minutes. To follow along:
    ```
    tail -f /var/log/satnogs-firstboot.log
    ```
-   A successful run ends with the running containers, a `Dashboard: http://…:8080` line (if chosen) and `=== Done.`
+   A successful run ends with the running containers, `Grader installed` and `Dashboard: http://…:8080` lines (if chosen) and `=== Done.`
 
 If a setting is wrong (a typo in your longitude, say), the log ends with `PROBLEM: the SatNOGS client keeps stopping` and the client's own error. Fix it with `sudo satnogs-setup`, or in the dashboard's Settings tab.
 
@@ -50,7 +50,7 @@ The dashboard uses only the Python standard library, does work only while someon
 
 ## Station-side grader
 
-See [`grader/README.md`](grader/README.md). Once installed, grades appear in the dashboard automatically. MQTT (for Node-RED) is optional.
+New stations get it from the wizard's *Install the station-side grader* option. For an existing station, see [`grader/README.md`](grader/README.md). Once installed, grades appear in the dashboard automatically; MQTT (for Node-RED) is optional.
 
 ## How the first-boot installer works
 
@@ -59,7 +59,7 @@ The SatNOGS image uses cloud-init, which reads files from the boot partition. Ra
 1. uses `bootcmd` (Imager's `user-data` already uses `runcmd`, which would replace ours) to install a small one-off service;
 2. that service waits for the network and clock, then runs `satnogs-setup --install --no-config` (the normal SatNOGS install, without the menu);
 3. writes `config.yml` from `satnogs-seed.yml` and applies it with the same step as *Exit* in `satnogs-setup`;
-4. deletes the seed file, removes the older Docker images the card ships with (about 4 GB), optionally installs the dashboard, and checks that the client stays running.
+4. deletes the seed file, removes the older Docker images the card ships with (about 4 GB), optionally installs the grader and the dashboard, and checks that the client stays running.
 
 `vendor-data` is a cloud-config file rather than a shell script, so it still works if it was saved through Windows Notepad with Windows line endings.
 

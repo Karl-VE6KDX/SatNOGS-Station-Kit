@@ -9,7 +9,7 @@
 #   4. applies it (same step as Exit in the satnogs-setup menu)
 #   5. deletes the seed file (it holds your tokens)
 #   6. removes the unused Docker images the card came with
-#   7. installs the station dashboard (port 8080), if chosen in the wizard
+#   7. installs the station-side grader and the dashboard (port 8080), if chosen
 # Progress: /var/log/satnogs-firstboot.log
 #
 # It is a cloud-config file (not a plain script) so it still works if it was
@@ -1030,6 +1030,469 @@ bootcmd:
     DASHPY
     chmod 755 /usr/local/sbin/satnogs-dash
 
+    # Station-side grader (installed at the end of first boot if chosen in the wizard)
+    mkdir -p /usr/local/share/satnogs-grader
+    cat > /usr/local/share/satnogs-grader/grade_obs.py <<'GRADEOBS'
+    #!/usr/bin/env python3
+    """
+    SatNOGS station-side observation grader
+
+    Runs INSIDE the satnogs-client Docker container (it lives in the shared folder
+    /opt/satnogs-non-free, which is /var/lib/docker-bindmounts/satnogs_satnogs-client/
+    opt/satnogs-non-free on the Pi). grade_watcher.py on the host calls it once per
+    observation, as soon as the waterfall PNG is complete:
+
+        python3 /opt/satnogs-non-free/grade_obs.py --grade <OBS_ID> <WATERFALL_PNG>
+        python3 /opt/satnogs-non-free/grade_obs.py --file <PNG>     (test, prints only)
+
+    It never votes on SatNOGS. It writes a JSON verdict to
+    /opt/satnogs-non-free/grades/<OBS_ID>.json using three checks on the waterfall:
+      a) wide centre-band per-row excess (robust z-score)
+      b) narrow centre-band per-row excess, must beat the off-centre bands 2x
+      c) 12-row packet-window score, centre minus off-centre
+    Rows where (b) and (c) agree are the strongest evidence of packets. Full-width
+    bursts (interference, e.g. 433 MHz sensors) are recorded separately.
+    """
+    import glob
+    import json
+    import os
+    import subprocess
+    import sys
+    import time
+    from datetime import datetime, timezone
+
+    GRADES_DIR = "/opt/satnogs-non-free/grades"
+    APP_PATH = os.getenv("SATNOGS_APP_PATH", "/tmp/.satnogs")
+    OUTPUT_PATH = os.getenv("SATNOGS_OUTPUT_PATH", os.path.join(APP_PATH, "data"))
+    STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
+    WAIT_SECONDS = 180
+    POLL_SECONDS = 3
+    EDGE_ROWS = 25
+
+
+    # ----------------------------------------------------------------- helpers
+    def log(msg):
+        try:
+            os.makedirs(GRADES_DIR, exist_ok=True)
+            with open(os.path.join(GRADES_DIR, "grader.log"), "a") as f:
+                f.write("%s %s\n" % (datetime.now(timezone.utc).isoformat(timespec="seconds"), msg))
+        except Exception:
+            pass
+
+
+    def load_png(path):
+        import numpy as np
+        try:
+            from PIL import Image
+            img = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32)
+        except ImportError:
+            import matplotlib.image as mpimg
+            img = mpimg.imread(path)[:, :, :3].astype(np.float32)
+            if img.max() <= 1.0:
+                img *= 255.0
+        return img
+
+
+    def robust_z(v):
+        import numpy as np
+        med = np.median(v)
+        mad = np.median(np.abs(v - med))
+        if mad <= 0:
+            mad = 0.01
+        return (v - med) / mad
+
+
+    def plot_bounds(rgb):
+        """Find the waterfall plot area (the big non-white block)."""
+        import numpy as np
+        h, w, _ = rgb.shape
+        white = (rgb > 235).all(axis=2)
+        mid = h // 2
+        x0 = x1 = -1
+        x = 0
+        while x < w:
+            if not white[mid, x]:
+                r = x
+                while r < w and not white[mid, r]:
+                    r += 1
+                if r - x > 0.4 * w:
+                    x0, x1 = x, r - 1
+                    break
+                x = r
+            x += 1
+        if x0 < 0:  # fall back to the standard 832x1603 layout
+            return 75, 677, 10, 1590
+        cx = (x0 + x1) // 2
+        ys = np.where(~white[:, cx])[0]
+        return x0 + 1, x1 - 1, int(ys.min()) + 3, int(ys.max()) - 3
+
+
+    def analyse(png_path):
+        import numpy as np
+        rgb = load_png(png_path)
+        lum = 0.3 * rgb[:, :, 0] + 0.59 * rgb[:, :, 1] + 0.11 * rgb[:, :, 2]
+        x0, x1, y0, y1 = plot_bounds(rgb)
+        pw = x1 - x0 + 1
+        cx = (x0 + x1) / 2.0
+        s = pw / 602.0  # bands below were calibrated on a 602-px-wide plot
+
+        def band(a, b):
+            return int(round(cx + a * s)), int(round(cx + b * s))
+
+        ya, yb = y0 + EDGE_ROWS, y1 - EDGE_ROWS
+        rows = lum[ya:yb + 1, :]
+        plot = rows[:, x0:x1 + 1]
+        inner = plot[:, int(pw * 0.15):int(pw * 0.85)]
+        rowmed = np.median(plot[:, ::2], axis=1)
+
+        def bmean(a, b):
+            lo, hi = band(a, b)
+            return rows[:, lo:hi + 1].mean(axis=1) - rowmed
+
+        # (a) wide centre band = middle 50% of plot width
+        A = rows[:, x0 + int(pw * 0.25):x0 + int(pw * 0.75)].mean(axis=1) - rowmed
+        az = robust_z(A)
+        a_hits = (np.where(az > 6)[0] + ya).tolist()
+
+        # (b) narrow centre band vs off-centre bands
+        B = bmean(-43, 43)
+        # compare with the QUIETER side band, so interference on one side
+        # (busy bands such as 400-401 MHz) doesn't hide real packets
+        Boff = np.minimum(bmean(-215, -129), bmean(129, 215))
+        bz = robust_z(B)
+        b_hits = (np.where((bz > 4.5) & (B > 2 * np.maximum(Boff, 0.01)))[0] + ya).tolist()
+
+        # (c) 12-row packet window, centre minus off-centre
+        Cc = bmean(-36, 36)
+        Co = np.minimum(bmean(-196, -124), bmean(124, 196))
+        k = np.ones(12) / 12.0
+        win = np.convolve(Cc - Co, k, mode="valid")
+        wz = robust_z(win)
+        peaks = []
+        for i in np.where(wz > 4)[0]:
+            y = int(i) + ya + 6
+            z = float(wz[i])
+            if peaks and y - peaks[-1][0] < 20:
+                if z > peaks[-1][1]:
+                    peaks[-1] = (y, z)
+            else:
+                peaks.append((y, z))
+
+        both = [p for p in peaks if any(abs(y - p[0]) <= 10 for y in b_hits)]
+
+        # full-width bursts: the whole row lights up (SDR overload from a strong
+        # nearby transmitter, impulse noise, or a wide signal such as LoRa)
+        mz = robust_z(rowmed)
+        wide = []
+        for i in np.where(mz > 6)[0]:
+            y = int(i) + ya
+            z = float(mz[i])
+            if wide and y - wide[-1][0] < 6:
+                if z > wide[-1][1]:
+                    wide[-1] = (y, z)
+            else:
+                wide.append((y, z))
+
+        # time position: 0 = start of pass (bottom of image), 1 = end (top)
+        def frac(y):
+            return round((y1 - y) / float(y1 - y0), 3)
+
+        spacing = None
+        if len(both) >= 3:
+            ys = sorted(p[0] for p in both)
+            d = np.diff(ys)
+            spacing = round(float(np.median(d)) / (y1 - y0), 4)
+
+        strongest = max([p[1] for p in both], default=0.0)
+        if len(both) >= 2 or strongest >= 8 or len(a_hits) >= 3:
+            verdict, conf = "signal", "high" if (len(both) >= 3 or strongest >= 10) else "medium"
+        elif len(both) == 1 or len(peaks) >= 4:
+            verdict, conf = "possible", "low"
+        else:
+            verdict, conf = "no_signal", "medium" if peaks else "high"
+
+        return {
+            "verdict": verdict,
+            "confidence": conf,
+            "checks": {
+                "a_max_z": round(float(az.max()), 1),
+                "a_hits": len(a_hits),
+                "b_hits": len(b_hits),
+                "c_peaks": [[p[0], round(p[1], 1)] for p in peaks],
+                "both": [[p[0], round(p[1], 1), frac(p[0])] for p in both],
+                "both_spacing_frac": spacing,
+                "wide_bursts": [[w[0], round(w[1], 1), frac(w[0])] for w in wide],
+            },
+            "plot_bounds": [x0, x1, y0, y1],
+            "image_size": [int(rgb.shape[1]), int(rgb.shape[0])],
+        }
+
+
+    def inventory(obs_id):
+        out = []
+        for root in sorted({APP_PATH, OUTPUT_PATH}):
+            for p in glob.glob(os.path.join(root, "*")):
+                if os.path.isfile(p):
+                    try:
+                        out.append([p, os.path.getsize(p)])
+                    except OSError:
+                        pass
+        return out
+
+
+    def find_png(obs_id):
+        pats = [os.path.join(OUTPUT_PATH, "waterfall_%s_*.png" % obs_id),
+                os.path.join(APP_PATH, "**", "waterfall_%s_*.png" % obs_id)]
+        for pat in pats:
+            hits = glob.glob(pat, recursive=True)
+            if hits:
+                return sorted(hits)[-1]
+        return None
+
+
+    # ------------------------------------------------------------------ worker
+    def worker(obs_id, freq, baud):
+        result = {
+            "obs_id": int(obs_id) if obs_id.isdigit() else obs_id,
+            "station": STATION_ID,
+            "freq": freq,
+            "baud": baud,
+            "grader_version": 1,
+            "source": "png",
+            "url": "https://network.satnogs.org/observations/%s/" % obs_id,
+        }
+        t0 = time.time()
+        seen_inventory = []
+        png = None
+        while time.time() - t0 < WAIT_SECONDS:
+            inv = inventory(obs_id)
+            if inv:
+                seen_inventory = inv
+            png = find_png(obs_id)
+            if png:
+                time.sleep(2)  # let the client finish writing it
+                break
+            time.sleep(POLL_SECONDS)
+
+        result["files_seen"] = seen_inventory
+        result["graded_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if not png:
+            result.update(verdict="error", confidence="none",
+                          error="waterfall PNG not found within %ds" % WAIT_SECONDS)
+        else:
+            result["png"] = png
+            try:
+                result.update(analyse(png))
+            except Exception as e:  # never let the grader break anything
+                result.update(verdict="error", confidence="none", error=repr(e))
+
+        os.makedirs(GRADES_DIR, exist_ok=True)
+        tmp = os.path.join(GRADES_DIR, ".%s.json.tmp" % obs_id)
+        with open(tmp, "w") as f:
+            json.dump(result, f, indent=1)
+        os.replace(tmp, os.path.join(GRADES_DIR, "%s.json" % obs_id))
+        log("obs %s -> %s (%s)" % (obs_id, result.get("verdict"), result.get("confidence")))
+
+
+    def grade_png_now(obs_id, png):
+        """Grade one waterfall PNG straight away and write the JSON result."""
+        result = {
+            "obs_id": int(obs_id) if obs_id.isdigit() else obs_id,
+            "station": STATION_ID,
+            "freq": "",
+            "baud": "",
+            "grader_version": 3,
+            "source": "png",
+            "url": "https://network.satnogs.org/observations/%s/" % obs_id,
+            "png": png,
+            "files_seen": inventory(obs_id),
+            "graded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        try:
+            result.update(analyse(png))
+        except Exception as e:
+            result.update(verdict="error", confidence="none", error=repr(e))
+        os.makedirs(GRADES_DIR, exist_ok=True)
+        tmp = os.path.join(GRADES_DIR, ".%s.json.tmp" % obs_id)
+        with open(tmp, "w") as f:
+            json.dump(result, f, indent=1)
+        os.replace(tmp, os.path.join(GRADES_DIR, "%s.json" % obs_id))
+        log("obs %s -> %s (%s)" % (obs_id, result.get("verdict"), result.get("confidence")))
+
+
+    # -------------------------------------------------------------------- main
+    def main(argv):
+        if len(argv) >= 2 and argv[1] == "--worker":
+            worker(*(argv[2:5] + [""] * (5 - len(argv))))
+            return 0
+        if len(argv) >= 4 and argv[1] == "--grade":
+            # called by grade_watcher.py on the host: grade_obs.py --grade ID PNG
+            grade_png_now(argv[2], argv[3])
+            return 0
+        if len(argv) >= 2 and argv[1] == "--file":
+            # manual test: grade_obs.py --file /path/waterfall.png
+            print(json.dumps(analyse(argv[2]), indent=1))
+            return 0
+        if len(argv) < 2:
+            log("called without observation id: %r" % argv)
+            return 0
+        obs_id = argv[1]
+        freq = argv[2] if len(argv) > 2 else ""
+        baud = argv[3] if len(argv) > 3 else ""
+        # detach so the SatNOGS client is not blocked
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker", obs_id, freq, baud],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        log("obs %s queued" % obs_id)
+        return 0
+
+
+    if __name__ == "__main__":
+        try:
+            sys.exit(main(sys.argv))
+        except Exception as e:
+            log("fatal: %r" % e)
+            sys.exit(0)  # never fail the observation job
+    GRADEOBS
+    cat > /usr/local/bin/grade_watcher.py <<'GRADEW'
+    #!/usr/bin/env python3
+    """
+    Runs on the SatNOGS station Pi (the host, NOT inside Docker) as a service.
+    Replaces grade_publisher.py. Needs no satnogs-setup changes.
+
+    Every few seconds it:
+      1. lists new waterfall PNGs inside the satnogs-client container
+         (/tmp/.satnogs/data/waterfall_<ID>_<time>.png, which exist from the end of
+         a pass until the client uploads them a few minutes later),
+      2. waits until the file has stopped growing, then runs
+         grade_obs.py --grade <ID> <PNG> inside the container,
+      3. if MQTT_HOST is set, publishes every result JSON in the shared grades
+         folder to MQTT with mosquitto_pub and moves it into grades/sent/.
+         Without MQTT the results simply stay in the grades folder, where the
+         station dashboard (satnogs-dash) reads them.
+
+    It never votes on SatNOGS. Settings come from /etc/default/satnogs-grade-publisher.
+    """
+    import glob
+    import os
+    import re
+    import shutil
+    import subprocess
+    import time
+
+    GRADES_DIR = os.getenv("GRADES_DIR",
+                           "/var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free/grades")
+    CONTAINER = os.getenv("SATNOGS_CONTAINER", "satnogs_satnogs-client")
+    DOCKER = os.getenv("DOCKER_CMD", "docker")
+    WF_GLOB = os.getenv("WATERFALL_GLOB", "/tmp/.satnogs/data/waterfall_*.png")
+    GRADER = os.getenv("GRADER_PATH", "/opt/satnogs-non-free/grade_obs.py")
+    MQTT_HOST = os.getenv("MQTT_HOST", "")          # empty: no MQTT, results stay in the grades folder
+    MQTT_PORT = os.getenv("MQTT_PORT", "1883")
+    MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
+    MQTT_USER = os.getenv("MQTT_USER", "")
+    MQTT_PASS = os.getenv("MQTT_PASS", "")
+    POLL = int(os.getenv("POLL_SECONDS", "5"))
+
+    SENT = os.path.join(GRADES_DIR, "sent")
+    ID_RE = re.compile(r"waterfall_(\d+)_")
+
+
+    def say(msg):
+        print(msg, flush=True)
+
+
+    def dexec(args, timeout=120):
+        return subprocess.run([DOCKER, "exec", CONTAINER] + args,
+                              capture_output=True, text=True, timeout=timeout)
+
+
+    def list_waterfalls():
+        """Return {path: size} for waterfall PNGs currently in the container."""
+        r = dexec(["sh", "-c", "for f in %s; do [ -f \"$f\" ] && stat -c '%%s %%n' \"$f\"; done" % WF_GLOB],
+                  timeout=30)
+        out = {}
+        if r.returncode != 0:
+            return out
+        for line in r.stdout.splitlines():
+            parts = line.strip().split(" ", 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                out[parts[1]] = int(parts[0])
+        return out
+
+
+    def already_done(obs_id):
+        return (os.path.exists(os.path.join(GRADES_DIR, obs_id + ".json")) or
+                os.path.exists(os.path.join(SENT, obs_id + ".json")))
+
+
+    def publish(path):
+        cmd = ["mosquitto_pub", "-h", MQTT_HOST, "-p", MQTT_PORT, "-t", MQTT_TOPIC, "-q", "1", "-f", path]
+        if MQTT_USER:
+            cmd += ["-u", MQTT_USER]
+            if MQTT_PASS:
+                cmd += ["-P", MQTT_PASS]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            say("publish failed for %s: %s" % (path, r.stderr.strip()))
+            return False
+        return True
+
+
+    def publish_pending():
+        if not MQTT_HOST:
+            return
+        for path in sorted(glob.glob(os.path.join(GRADES_DIR, "*.json"))):
+            try:
+                if publish(path):
+                    shutil.move(path, os.path.join(SENT, os.path.basename(path)))
+                    say("published %s" % os.path.basename(path))
+            except Exception as e:
+                say("error publishing %s: %r" % (path, e))
+
+
+    def main():
+        os.makedirs(SENT, exist_ok=True)
+        say("watching container %s for %s; results -> %s"
+            % (CONTAINER, WF_GLOB, ("mqtt://%s:%s/%s" % (MQTT_HOST, MQTT_PORT, MQTT_TOPIC)) if MQTT_HOST else GRADES_DIR))
+        last_size = {}      # path -> size seen on previous poll
+        graded = set()      # paths already handled this run
+        while True:
+            try:
+                current = list_waterfalls()
+                for path, size in current.items():
+                    if path in graded:
+                        continue
+                    m = ID_RE.search(os.path.basename(path))
+                    if not m:
+                        graded.add(path)
+                        continue
+                    obs_id = m.group(1)
+                    if already_done(obs_id):
+                        graded.add(path)
+                        continue
+                    if last_size.get(path) != size or size == 0:
+                        continue  # still being written; check again next poll
+                    say("grading obs %s (%s)" % (obs_id, path))
+                    r = dexec(["python3", GRADER, "--grade", obs_id, path], timeout=180)
+                    if r.returncode != 0:
+                        say("grader failed for %s: %s" % (obs_id, (r.stderr or r.stdout).strip()[-500:]))
+                    graded.add(path)
+                last_size = current
+                # forget paths the client has already uploaded and removed
+                graded &= set(current)
+            except subprocess.TimeoutExpired:
+                say("docker exec timed out")
+            except Exception as e:
+                say("watch error: %r" % e)
+            publish_pending()
+            time.sleep(POLL)
+
+
+    if __name__ == "__main__":
+        main()
+    GRADEW
+    chmod 755 /usr/local/bin/grade_watcher.py
+
     cat > /usr/local/sbin/satnogs-firstboot <<'SCRIPT'
     #!/bin/sh
     LOG=/var/log/satnogs-firstboot.log
@@ -1083,6 +1546,14 @@ bootcmd:
     tr -d '\r' < "$SEED" | grep -v '^wizard_' > "$CONF"
     WANT_DASH=no
     tr -d '\r' < "$SEED" | grep -q -E "^wizard_install_dashboard: *'?true" && WANT_DASH=yes
+    WANT_GRADER=no
+    tr -d '\r' < "$SEED" | grep -q -E "^wizard_install_grader: *'?true" && WANT_GRADER=yes
+    wopt() { tr -d '\r' < "$SEED" | sed -n "s/^$1: *'\{0,1\}\([^']*\)'\{0,1\} *\$/\1/p" | head -1; }
+    MQ_HOST=$(wopt wizard_mqtt_host); MQ_PORT=$(wopt wizard_mqtt_port); MQ_TOPIC=$(wopt wizard_mqtt_topic)
+    # only plain values are accepted (they end up in a settings file)
+    echo "$MQ_HOST" | grep -q -x -E '[A-Za-z0-9.-]{1,100}' || MQ_HOST=
+    echo "$MQ_PORT" | grep -q -x -E '[0-9]{1,5}' || MQ_PORT=1883
+    echo "$MQ_TOPIC" | grep -q -x -E '[A-Za-z0-9/_.-]{1,100}' || MQ_TOPIC=satnogs/grade
     chown 500:500 "$CONF"; chmod 640 "$CONF"
     log "config.yml written (keys: $(grep -o '^[a-z_]*:' "$CONF" | tr -d ':' | tr '\n' ' '))"
 
@@ -1116,6 +1587,50 @@ bootcmd:
     st=$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' satnogs_satnogs-client 2>/dev/null)
     date > "$DONE"
     systemctl disable satnogs-firstboot.service >/dev/null 2>&1 || true
+    if [ "$WANT_GRADER" = yes ] && [ -f /usr/local/share/satnogs-grader/grade_obs.py ]; then
+    	NF=/var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free
+    	if [ -d "$NF" ]; then
+    		install -m 755 /usr/local/share/satnogs-grader/grade_obs.py "$NF/grade_obs.py"
+    		mkdir -p "$NF/grades"
+    		{
+    			echo "# Settings for the station-side grader (satnogs-grade-publisher)"
+    			if [ -n "$MQ_HOST" ]; then
+    				echo "MQTT_HOST=$MQ_HOST"; echo "MQTT_PORT=$MQ_PORT"; echo "MQTT_TOPIC=$MQ_TOPIC"
+    			else
+    				echo "# MQTT_HOST=   (empty: no MQTT, grades stay on the Pi for the dashboard)"
+    			fi
+    		} > /etc/default/satnogs-grade-publisher
+    		if [ -n "$MQ_HOST" ] && ! command -v mosquitto_pub >/dev/null 2>&1; then
+    			DEBIAN_FRONTEND=noninteractive apt-get install -y mosquitto-clients >/dev/null 2>&1 \
+    				|| log "WARNING: couldn't install mosquitto-clients; grades won't reach MQTT until it is installed"
+    		fi
+    		cat > /etc/systemd/system/satnogs-grade-publisher.service <<'GUNIT'
+    [Unit]
+    Description=SatNOGS station-side grader (grades waterfalls, optional MQTT)
+    After=network-online.target docker.service
+    Wants=network-online.target docker.service
+
+    [Service]
+    EnvironmentFile=-/etc/default/satnogs-grade-publisher
+    ExecStart=/usr/bin/python3 /usr/local/bin/grade_watcher.py
+    Restart=always
+    RestartSec=15
+    Nice=10
+    User=root
+
+    [Install]
+    WantedBy=multi-user.target
+    GUNIT
+    		systemctl daemon-reload
+    		if systemctl enable --now satnogs-grade-publisher >/dev/null 2>&1; then
+    			log "Grader installed: every pass is graded on the Pi$( [ -n "$MQ_HOST" ] && echo " and sent to mqtt://$MQ_HOST:$MQ_PORT/$MQ_TOPIC")"
+    		else
+    			log "WARNING: grader service didn't start; see: sudo journalctl -u satnogs-grade-publisher"
+    		fi
+    	else
+    		log "WARNING: grader not installed ($NF missing)"
+    	fi
+    fi
     if [ "$WANT_DASH" = yes ] && [ -f /usr/local/sbin/satnogs-dash ]; then
     	if python3 /usr/local/sbin/satnogs-dash --install >/dev/null 2>&1; then
     		log "Dashboard: http://$(hostname -I | awk '{print $1}'):8080  (Settings tab: log in with this Pi's SSH user and password)"
