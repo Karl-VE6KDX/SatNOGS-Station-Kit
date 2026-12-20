@@ -63,7 +63,7 @@ MQTT_TOPIC=satnogs/grade
 ```
 Install the client tools (`sudo apt install mosquitto-clients`) and restart: `sudo systemctl restart satnogs-grade-publisher`. Published results move to `grades/sent/`; the dashboard reads both folders.
 
-Without `MQTT_HOST`, nothing is published and the results simply stay in the `grades` folder.
+Without `MQTT_HOST`, nothing is published and the results simply stay in the `grades` folder. If the station dashboard is installed, you can change all of this in its Settings tab (Grade publishing card) instead of editing the file.
 
 ## Load
 

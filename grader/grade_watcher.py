@@ -17,6 +17,7 @@ Every few seconds it:
 It never votes on SatNOGS. Settings come from /etc/default/satnogs-grade-publisher.
 """
 import glob
+import json
 import os
 import re
 import shutil
@@ -35,6 +36,7 @@ MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
 POLL = int(os.getenv("POLL_SECONDS", "5"))
+STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 
 SENT = os.path.join(GRADES_DIR, "sent")
 ID_RE = re.compile(r"waterfall_(\d+)_")
@@ -68,16 +70,39 @@ def already_done(obs_id):
             os.path.exists(os.path.join(SENT, obs_id + ".json")))
 
 
+def note(**kw):
+    """Remember the last publish result for the station dashboard."""
+    try:
+        try:
+            st = json.load(open(STATUS))
+        except (OSError, ValueError):
+            st = {}
+        st.update(kw)
+        os.makedirs(os.path.dirname(STATUS), exist_ok=True)
+        with open(STATUS + ".tmp", "w") as f:
+            json.dump(st, f)
+        os.replace(STATUS + ".tmp", STATUS)
+    except OSError:
+        pass
+
+
 def publish(path):
     cmd = ["mosquitto_pub", "-h", MQTT_HOST, "-p", MQTT_PORT, "-t", MQTT_TOPIC, "-q", "1", "-f", path]
     if MQTT_USER:
         cmd += ["-u", MQTT_USER]
         if MQTT_PASS:
             cmd += ["-P", MQTT_PASS]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        say("publish timed out for %s" % path)
+        note(last_err="no answer from %s:%s" % (MQTT_HOST, MQTT_PORT), err_at=time.time())
+        return False
     if r.returncode != 0:
         say("publish failed for %s: %s" % (path, r.stderr.strip()))
+        note(last_err=(r.stderr or r.stdout).strip()[-200:] or "mosquitto_pub failed", err_at=time.time())
         return False
+    note(last_ok=time.time(), last_obs=os.path.basename(path)[:-5], last_err=None, err_at=None)
     return True
 
 
@@ -95,6 +120,7 @@ def publish_pending():
 
 def main():
     os.makedirs(SENT, exist_ok=True)
+    note(last_err=None, err_at=None)     # settings may have changed: start with a clean error
     say("watching container %s for %s; results -> %s"
         % (CONTAINER, WF_GLOB, ("mqtt://%s:%s/%s" % (MQTT_HOST, MQTT_PORT, MQTT_TOPIC)) if MQTT_HOST else GRADES_DIR))
     last_size = {}      # path -> size seen on previous poll

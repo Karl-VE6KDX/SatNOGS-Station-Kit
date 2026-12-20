@@ -10,6 +10,7 @@ A small web page on the station Pi:
   Settings:  change the station's SatNOGS settings and apply them (the same
              apply step as Exit in satnogs-setup). Log in with the Pi's own
              SSH user name and password (a user in the sudo group).
+             Also turns MQTT publishing of grades on/off (station-side grader).
 
   Install / update:  sudo python3 satnogs-dash.py --install
   Remove:            sudo python3 /usr/local/sbin/satnogs-dash --uninstall
@@ -344,6 +345,7 @@ def status():
         "station_id": sid,
         "station": cached("station", 60, lambda: station_info(sid)) if sid else None,
         "health": cached("health", 20, health),
+        "grader": cached("grader", 15, grader_status),
         "upcoming": ups,
         "grades": [enrich(g) for g in grades] if grades is not None else None,
         "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
@@ -1005,6 +1007,185 @@ def clean_cfg(body):
     return c
 
 
+# ---------- grade publishing (station-side grader + MQTT) ----------
+GRADER_ENV = os.environ.get("DASH_GRADER_ENV", "/etc/default/satnogs-grade-publisher")
+GRADER_UNIT = "satnogs-grade-publisher"
+GRADER_STATUS = os.environ.get("DASH_GRADER_STATUS", "/var/lib/satnogs-grader/status.json")
+MQTT_KEYS = ("MQTT_HOST", "MQTT_PORT", "MQTT_TOPIC", "MQTT_USER", "MQTT_PASS")
+MQTT_BAD_PASS = set('"\\$`\n\r')
+mqtt_lock = threading.Lock()
+
+
+def read_env(path=GRADER_ENV):
+    vals = {}
+    try:
+        for line in open(path):
+            m = re.match(r"\s*([A-Z_][A-Z0-9_]*)=(.*)$", line.rstrip("\n"))
+            if m:
+                v = m.group(2).strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                vals[m.group(1)] = v
+    except OSError:
+        pass
+    return vals
+
+
+def grader_installed():
+    return os.path.exists("/etc/systemd/system/%s.service" % GRADER_UNIT) or \
+        os.path.exists("/lib/systemd/system/%s.service" % GRADER_UNIT)
+
+
+def grader_status():
+    """What the dashboard shows: is the grader running, where do grades go, did the last publish work."""
+    if not grader_installed():
+        return {"installed": False}
+    e = read_env()
+    g = {"installed": True,
+         "active": run(["systemctl", "is-active", GRADER_UNIT]).strip() or "unknown"}
+    if e.get("MQTT_HOST"):
+        g["mqtt"] = {"host": e["MQTT_HOST"], "port": e.get("MQTT_PORT") or "1883",
+                     "topic": e.get("MQTT_TOPIC") or "satnogs/grade"}
+        try:
+            g["waiting"] = len([f for f in os.listdir(GRADES) if f.endswith(".json")])
+        except OSError:
+            pass
+    try:
+        s = json.load(open(GRADER_STATUS))
+        g.update({k: s.get(k) for k in ("last_ok", "last_obs", "last_err", "err_at")})
+    except (OSError, ValueError):
+        pass
+    return g
+
+
+def mqtt_view():
+    if not grader_installed():
+        return {"installed": False}
+    e = read_env()
+    return {"installed": True, "enabled": bool(e.get("MQTT_HOST")),
+            "host": e.get("MQTT_HOST") or e.get("MQTT_HOST_OFF", ""),
+            "port": e.get("MQTT_PORT") or "1883",
+            "topic": e.get("MQTT_TOPIC") or "satnogs/%s/grade" % (station_id() or "grade"),
+            "user": e.get("MQTT_USER", ""), "pass_set": bool(e.get("MQTT_PASS")),
+            "have_client": bool(shutil.which("mosquitto_pub")),
+            "backups": mqtt_backups()[:10]}
+
+
+def mqtt_clean(body):
+    """Check the MQTT form. Returns (values, errors). A blank password keeps the saved one
+    unless clear_pass is set; the saved password never goes to the browser."""
+    old, err = read_env(), {}
+    on = bool(body.get("enabled"))
+    host, port = str(body.get("host", "")).strip(), str(body.get("port", "1883")).strip() or "1883"
+    topic, user = str(body.get("topic", "")).strip(), str(body.get("user", "")).strip()
+    pw = str(body.get("password", ""))
+    if on or host:
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,100}", host):
+            err["host"] = "Broker address: an IP address or host name, like 192.168.0.158"
+    if not re.fullmatch(r"\d{1,5}", port) or not 1 <= int(port) <= 65535:
+        err["port"] = "Port: a number 1-65535 (normally 1883)"
+    if not re.fullmatch(r"[A-Za-z0-9/_.-]{1,100}", topic) or "//" in topic or topic.startswith("/"):
+        err["topic"] = "Topic: letters, digits and / _ . - only, like satnogs/1920/grade"
+    if user and not re.fullmatch(r"[A-Za-z0-9@._-]{1,64}", user):
+        err["user"] = "User name: letters, digits and @ . _ - only"
+    if pw and (len(pw) > 128 or set(pw) & MQTT_BAD_PASS):
+        err["password"] = 'Password: up to 128 characters, without " \\ $ or `'
+    if body.get("clear_pass"):
+        pw = ""
+    elif not pw:
+        pw = old.get("MQTT_PASS", "")
+    if not user:
+        pw = ""
+    return {"on": on, "host": host, "port": port, "topic": topic, "user": user, "pw": pw}, err
+
+
+def mqtt_backups():
+    try:
+        return sorted(os.listdir(STATE + "/mqtt-backups"), reverse=True)
+    except OSError:
+        return []
+
+
+def write_grader_env(v):
+    """Rewrite the grader's settings file, keeping any other lines in it."""
+    d = STATE + "/mqtt-backups"
+    os.makedirs(d, exist_ok=True)
+    os.chmod(d, 0o700)
+    if os.path.exists(GRADER_ENV):
+        name, n = time.strftime("grader-%Y%m%d-%H%M%S"), 0
+        while os.path.exists(os.path.join(d, "%s%s.env" % (name, "-%d" % n if n else ""))):
+            n += 1
+        shutil.copy2(GRADER_ENV, os.path.join(d, "%s%s.env" % (name, "-%d" % n if n else "")))
+        for old in mqtt_backups()[10:]:
+            os.remove(os.path.join(d, old))
+    keep = []
+    try:
+        for line in open(GRADER_ENV):
+            if not re.match(r"\s*#\s*(MQTT|Changed from the station dashboard)|\s*MQTT_[A-Z_]*=", line):
+                keep.append(line.rstrip("\n"))
+    except OSError:
+        keep = ["# Settings for the station-side grader (satnogs-grade-publisher)"]
+    while keep and not keep[-1].strip():
+        keep.pop()
+    lines = keep + ["# Changed from the station dashboard " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())]
+    if v["on"]:
+        lines.append("MQTT_HOST=" + v["host"])
+    else:
+        lines.append("# MQTT off (empty MQTT_HOST): grades stay on the Pi for the dashboard")
+        lines.append("MQTT_HOST=")
+        lines.append("MQTT_HOST_OFF=" + v["host"])
+    lines += ["MQTT_PORT=" + v["port"], "MQTT_TOPIC=" + v["topic"]]
+    if v["user"]:
+        lines.append("MQTT_USER=" + v["user"])
+        if v["pw"]:
+            lines.append('MQTT_PASS="%s"' % v["pw"])
+    tmp = GRADER_ENV + ".dash"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, GRADER_ENV)
+
+
+def need_mosquitto():
+    if shutil.which("mosquitto_pub"):
+        return None
+    r = subprocess.run(["apt-get", "install", "-y", "-q", "mosquitto-clients"], capture_output=True, text=True,
+                       timeout=900, env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+    if r.returncode != 0 or not shutil.which("mosquitto_pub"):
+        return "Couldn't install mosquitto-clients: " + (r.stderr or r.stdout).strip()[-300:]
+    return None
+
+
+def restart_grader():
+    r = subprocess.run(["systemctl", "restart", GRADER_UNIT], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        return "The grader didn't restart: " + (r.stderr or r.stdout).strip()[-300:]
+    time.sleep(2)
+    st = run(["systemctl", "is-active", GRADER_UNIT]).strip()
+    return None if st == "active" else "The grader is %s after restarting; see: sudo journalctl -u %s -n 20" % (st or "not running", GRADER_UNIT)
+
+
+def mqtt_test(v):
+    """Publish one test message with the values in the form (saved or not)."""
+    err = need_mosquitto()
+    if err:
+        return False, err
+    msg = json.dumps({"test": True, "station": station_id(), "obs_id": 0, "verdict": "test",
+                      "note": "Test message from the station dashboard",
+                      "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    cmd = ["mosquitto_pub", "-h", v["host"], "-p", v["port"], "-t", v["topic"], "-q", "1", "-m", msg]
+    if v["user"]:
+        cmd += ["-u", v["user"]] + (["-P", v["pw"]] if v["pw"] else [])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        return False, "No answer from %s:%s within 15 s. Is the broker running and the address right?" % (v["host"], v["port"])
+    if r.returncode != 0:
+        return False, "The broker refused it: " + (r.stderr or r.stdout).strip()[-300:]
+    return True, "Sent a test message to %s:%s on topic %s." % (v["host"], v["port"], v["topic"])
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "satnogs-dash/2"
 
@@ -1043,6 +1224,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, settings_view())
+        elif path == "/api/mqtt":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, mqtt_view())
         elif path == "/api/apply":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -1140,6 +1325,47 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 cache.pop("station", None)
             return self.send(200, {"ok": True, "what": what})
+
+        if path in ("/api/mqtt", "/api/mqtt/test", "/api/mqtt/undo"):
+            if not grader_installed():
+                return self.send(400, {"error": "The station-side grader isn't installed."})
+            if not mqtt_lock.acquire(blocking=False):
+                return self.send(409, {"error": "Already saving; try again in a moment."})
+            try:
+                if path == "/api/mqtt/undo":
+                    b = mqtt_backups()
+                    if not b:
+                        return self.send(400, {"error": "No earlier MQTT settings saved yet."})
+                    src = os.path.join(STATE, "mqtt-backups", b[0])
+                    shutil.copy2(src, GRADER_ENV + ".dash")
+                    os.chmod(GRADER_ENV + ".dash", 0o600)
+                    os.replace(GRADER_ENV + ".dash", GRADER_ENV)
+                    os.remove(src)
+                    what = "Restored the MQTT settings saved " + b[0][7:22]
+                else:
+                    v, errs = mqtt_clean(body)
+                    if errs:
+                        return self.send(400, {"error": "Please fix the marked fields.", "fields": errs})
+                    if path == "/api/mqtt/test":
+                        if not v["host"]:
+                            return self.send(400, {"error": "Please fix the marked fields.", "fields": {"host": "Enter the broker address to test"}})
+                        ok, msg = mqtt_test(v)
+                        return self.send(200 if ok else 502, {"ok": ok, "msg": msg})
+                    if v["on"]:
+                        err = need_mosquitto()
+                        if err:
+                            return self.send(502, {"error": err})
+                    write_grader_env(v)
+                    what = ("MQTT on: grades go to %s:%s, topic %s" % (v["host"], v["port"], v["topic"])) if v["on"] \
+                        else "MQTT off: grades stay on the Pi"
+                err = restart_grader()
+                with lock:
+                    cache.pop("grader", None)
+                if err:
+                    return self.send(502, {"error": "Saved, but: " + err})
+                return self.send(200, {"ok": True, "msg": what + ". Grader restarted."})
+            finally:
+                mqtt_lock.release()
 
         if path == "/api/sched/config":
             try:
@@ -1303,6 +1529,28 @@ button.mini{padding:3px 10px;font-size:13px}tr.clash td{background:color-mix(in 
     <div class="bar2"><span class="sub">Logged in as <b id="who"></b></span>
       <button type="button" id="undo">Undo last change</button><button type="button" id="logout">Log out</button></div>
     <div id="groups" class="grid2"></div>
+    <div class="card" id="mq_card"><h2>Grade publishing (MQTT)</h2>
+      <div id="mq_none" hidden><p class="sub">The station-side grader isn't installed on this Pi, so there are no grades to publish. To install it (and keep this dashboard), log in with PuTTY and run:</p>
+        <pre id="mq_cmd" class="small" style="white-space:pre-wrap">curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh &amp;&amp; sudo sh install.sh</pre>
+        <button type="button" class="mini" id="mq_copy">Copy</button></div>
+      <div id="mq_form" hidden>
+        <p class="sub small">The grader grades each pass on this Pi. With MQTT on, it also sends every grade to your broker (Node-RED, Home Assistant…). These settings only restart the grader, never the SatNOGS client, so saving is safe during a pass.</p>
+        <label class="chk"><input type="checkbox" id="mq_on"> Send grades to an MQTT broker</label>
+        <div class="row3">
+          <label>Broker address<input id="mq_host" placeholder="192.168.0.158" autocomplete="off"><span class="ferr" id="mqe_host"></span></label>
+          <label>Port<input id="mq_port" inputmode="numeric" placeholder="1883"><span class="ferr" id="mqe_port"></span></label>
+        </div>
+        <label>Topic<input id="mq_topic" autocomplete="off"><span class="ferr" id="mqe_topic"></span></label>
+        <div class="row3">
+          <label>User name <small>only if your broker needs a login</small><input id="mq_user" autocomplete="off"><span class="ferr" id="mqe_user"></span></label>
+          <label>Password <small id="mq_pwhint">leave blank to keep the saved one</small><input id="mq_pass" type="password" autocomplete="new-password"><span class="ferr" id="mqe_password"></span></label>
+        </div>
+        <label class="chk" id="mq_clearbox" hidden><input type="checkbox" id="mq_clear"> Remove the saved password</label>
+        <p class="sub small" id="mq_client"></p>
+        <div class="bar2"><button type="button" class="primary" id="mq_save">Save</button><button type="button" id="mq_test">Send test message</button><button type="button" id="mq_undo">Undo last change</button></div>
+        <p id="mq_msg" class="small"></p>
+      </div>
+    </div>
     <div class="card"><h2>Other settings in config.yml</h2><p class="sub" id="other"></p></div>
     <div class="bar2 sticky"><button type="button" id="review" class="primary">Review changes</button><span id="emsg" class="bad"></span></div>
     <div id="diff" class="card" hidden><h2>About to change</h2><ul id="difflist"></ul>
@@ -1364,6 +1612,19 @@ function render() {
   if (st.status === 'Offline' && st.is_connected === true && st.is_available === false)
     rows.push(['SatNOGS', '<span class="warn">Connected, but <b>Available</b> is unticked on the station\'s SatNOGS page: observations you schedule still run, but other SatNOGS users can\'t schedule on it.</span>']);
   if (st.client_version || st.last_seen) rows.push(['SatNOGS sees', esc(st.client_version || '?') + (st.last_seen ? ', last heard ' + esc(fmtT(st.last_seen)) : ', never heard from')]);
+  const gr = data.grader;
+  if (gr && gr.installed) {
+    rows.push(['Grader', gr.active === 'active' ? '<span class="ok">running</span>' : `<span class="bad">${esc(gr.active)}</span>`]);
+    let mq;
+    if (!gr.mqtt) mq = '<span class="sub">off (grades kept on the Pi)</span>';
+    else {
+      const tgt = esc(gr.mqtt.host + (gr.mqtt.port !== '1883' ? ':' + gr.mqtt.port : '') + ' → ' + gr.mqtt.topic);
+      const failing = gr.last_err && (!gr.last_ok || gr.err_at > gr.last_ok);
+      mq = tgt + (failing ? `<div class="warn">Last send failed${gr.err_at ? ' ' + esc(fmtT(gr.err_at * 1000)) : ''}: ${esc(gr.last_err)}${gr.waiting ? ` (${gr.waiting} grade${gr.waiting > 1 ? 's' : ''} waiting)` : ''}</div>`
+        : gr.last_ok ? `<div class="sub">last sent ${esc(fmtT(gr.last_ok * 1000))}${gr.last_obs ? ' (#' + esc(gr.last_obs) + ')' : ''}</div>` : '<div class="sub">nothing sent yet</div>');
+    }
+    rows.push(['MQTT', mq]);
+  } else if (gr) rows.push(['Grader', '<span class="sub">not installed</span>']);
   rows.push(['Containers', (h.containers || []).map(c => `<div class="${/^Up/.test(c.status) && !/Restarting/.test(c.status) ? '' : 'bad'}">${esc(c.name.replace(/^(satnogs|ansible)_/, ''))} — ${esc(c.status)}</div>`).join('') || '<span class="empty">none</span>']);
   $('health').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 
@@ -1424,6 +1685,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
+  openMqtt();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -1434,6 +1696,41 @@ $('loginf').addEventListener('submit', async e => {
   if (r.ok) { const back = afterLogin; afterLogin = null; if (back) showTab(back); else openSettings(); } else $('lmsg').textContent = r.j.error || 'Login failed';
 });
 $('logout').addEventListener('click', async () => { await post('/api/logout'); openSettings(); });
+
+// ---------- grade publishing (MQTT) ----------
+let MQ = null;
+async function openMqtt() {
+  const r = await fetch('/api/mqtt', {cache: 'no-store'});
+  if (!r.ok) return;
+  MQ = await r.json();
+  $('mq_none').hidden = MQ.installed; $('mq_form').hidden = !MQ.installed;
+  if (!MQ.installed) return;
+  $('mq_on').checked = MQ.enabled; $('mq_host').value = MQ.host; $('mq_port').value = MQ.port;
+  $('mq_topic').value = MQ.topic; $('mq_user').value = MQ.user; $('mq_pass').value = ''; $('mq_clear').checked = false;
+  $('mq_pwhint').textContent = MQ.pass_set ? 'saved; leave blank to keep it' : 'none saved';
+  $('mq_clearbox').hidden = !MQ.pass_set;
+  $('mq_client').textContent = MQ.have_client ? '' : 'mosquitto-clients isn\'t installed yet; turning MQTT on or sending a test installs it (about a minute on a Pi 3).';
+  $('mq_undo').disabled = !MQ.backups.length;
+  mqState(); mqErr({});
+}
+function mqState() { ['mq_host', 'mq_port', 'mq_topic', 'mq_user', 'mq_pass'].forEach(i => $(i).disabled = !$('mq_on').checked); $('mq_test').disabled = !$('mq_on').checked; }
+function mqErr(f) { ['host', 'port', 'topic', 'user', 'password'].forEach(k => { $('mqe_' + k).textContent = f[k] || ''; const i = $(k === 'password' ? 'mq_pass' : 'mq_' + k); if (i) i.classList.toggle('err', !!f[k]); }); }
+function mqBody() { return {enabled: $('mq_on').checked, host: $('mq_host').value.trim(), port: $('mq_port').value.trim(), topic: $('mq_topic').value.trim(), user: $('mq_user').value.trim(), password: $('mq_pass').value, clear_pass: $('mq_clear').checked}; }
+async function mqSend(url, busy) {
+  const btns = ['mq_save', 'mq_test', 'mq_undo'].map($); btns.forEach(b => b.disabled = true);
+  $('mq_msg').className = 'small sub'; $('mq_msg').textContent = busy;
+  const r = await post(url, url.endsWith('undo') ? {} : mqBody());
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  mqErr(r.j.fields || {});
+  $('mq_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('mq_msg').textContent = r.j.msg || r.j.error || (r.ok ? 'Done.' : 'Failed.');
+  btns.forEach(b => b.disabled = false); mqState();
+  if (r.ok && !url.endsWith('test')) { const m = $('mq_msg').textContent, c = $('mq_msg').className; await openMqtt(); $('mq_msg').textContent = m; $('mq_msg').className = c; load(); }
+}
+$('mq_on').addEventListener('change', mqState);
+$('mq_save').addEventListener('click', () => mqSend('/api/mqtt', 'Saving…'));
+$('mq_test').addEventListener('click', () => mqSend('/api/mqtt/test', 'Sending a test message…'));
+$('mq_undo').addEventListener('click', () => { if (confirm('Put back the MQTT settings from before the last change?')) mqSend('/api/mqtt/undo', 'Restoring…'); });
+$('mq_copy').addEventListener('click', () => navigator.clipboard && navigator.clipboard.writeText($('mq_cmd').textContent));
 function drawFields() {
   const groups = {};
   S.fields.forEach(f => (groups[f.group] = groups[f.group] || []).push(f));
