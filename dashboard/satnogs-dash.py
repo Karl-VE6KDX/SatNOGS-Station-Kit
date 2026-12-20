@@ -1342,7 +1342,7 @@ function render() {
     const txt = notAvail ? 'Connected, not available' : st.status;
     // same colours as SatNOGS Network: green online, orange testing, red offline, black not available
     const cls = notAvail ? 'na' : st.status === 'Online' ? 'online' : st.status === 'Testing' ? 'testing' : 'offline';
-    pill = 'Network: <span class="net ' + cls + '"' + (notAvail ? ' title="The station is checking in, but Available is unticked on its SatNOGS page, so it takes no observations."' : '') + '>' + esc(txt) + '</span>';
+    pill = 'Network: <span class="net ' + cls + '"' + (notAvail ? ' title="The station is checking in, but Available is unticked on its SatNOGS page: your own observations still run, other users can\'t schedule on it."' : '') + '>' + esc(txt) + '</span>';
   }
   $('net').innerHTML = pill;
   $('upd').textContent = 'Updated ' + new Date(data.now).toLocaleTimeString();
@@ -1362,7 +1362,7 @@ function render() {
   const img = (h.containers || []).find(c => c.name === 'satnogs_satnogs-client');
   if (img) rows.push(['Client image', esc(img.image.replace(/^librespace\/satnogs-client:/, ''))]);
   if (st.status === 'Offline' && st.is_connected === true && st.is_available === false)
-    rows.push(['SatNOGS', '<span class="warn">Connected, but <b>Available</b> is unticked on the station\'s SatNOGS page, so it takes no observations.</span>']);
+    rows.push(['SatNOGS', '<span class="warn">Connected, but <b>Available</b> is unticked on the station\'s SatNOGS page: observations you schedule still run, but other SatNOGS users can\'t schedule on it.</span>']);
   if (st.client_version || st.last_seen) rows.push(['SatNOGS sees', esc(st.client_version || '?') + (st.last_seen ? ', last heard ' + esc(fmtT(st.last_seen)) : ', never heard from')]);
   rows.push(['Containers', (h.containers || []).map(c => `<div class="${/^Up/.test(c.status) && !/Restarting/.test(c.status) ? '' : 'bad'}">${esc(c.name.replace(/^(satnogs|ansible)_/, ''))} — ${esc(c.status)}</div>`).join('') || '<span class="empty">none</span>']);
   $('health').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
