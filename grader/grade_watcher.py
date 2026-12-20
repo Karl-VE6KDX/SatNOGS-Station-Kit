@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""
+Runs on the SatNOGS station Pi (the host, NOT inside Docker) as a service.
+Replaces grade_publisher.py. Needs no satnogs-setup changes.
+
+Every few seconds it:
+  1. lists new waterfall PNGs inside the satnogs-client container
+     (/tmp/.satnogs/data/waterfall_<ID>_<time>.png, which exist from the end of
+     a pass until the client uploads them a few minutes later),
+  2. waits until the file has stopped growing, then runs
+     grade_obs.py --grade <ID> <PNG> inside the container,
+  3. if MQTT_HOST is set, publishes every result JSON in the shared grades
+     folder to MQTT with mosquitto_pub and moves it into grades/sent/.
+     Without MQTT the results simply stay in the grades folder, where the
+     station dashboard (satnogs-dash) reads them.
+
+It never votes on SatNOGS. Settings come from /etc/default/satnogs-grade-publisher.
+"""
+import glob
+import os
+import re
+import shutil
+import subprocess
+import time
+
+GRADES_DIR = os.getenv("GRADES_DIR",
+                       "/var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free/grades")
+CONTAINER = os.getenv("SATNOGS_CONTAINER", "satnogs_satnogs-client")
+DOCKER = os.getenv("DOCKER_CMD", "docker")
+WF_GLOB = os.getenv("WATERFALL_GLOB", "/tmp/.satnogs/data/waterfall_*.png")
+GRADER = os.getenv("GRADER_PATH", "/opt/satnogs-non-free/grade_obs.py")
+MQTT_HOST = os.getenv("MQTT_HOST", "")          # empty: no MQTT, results stay in the grades folder
+MQTT_PORT = os.getenv("MQTT_PORT", "1883")
+MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
+MQTT_USER = os.getenv("MQTT_USER", "")
+MQTT_PASS = os.getenv("MQTT_PASS", "")
+POLL = int(os.getenv("POLL_SECONDS", "5"))
+
+SENT = os.path.join(GRADES_DIR, "sent")
+ID_RE = re.compile(r"waterfall_(\d+)_")
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def dexec(args, timeout=120):
+    return subprocess.run([DOCKER, "exec", CONTAINER] + args,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def list_waterfalls():
+    """Return {path: size} for waterfall PNGs currently in the container."""
+    r = dexec(["sh", "-c", "for f in %s; do [ -f \"$f\" ] && stat -c '%%s %%n' \"$f\"; done" % WF_GLOB],
+              timeout=30)
+    out = {}
+    if r.returncode != 0:
+        return out
+    for line in r.stdout.splitlines():
+        parts = line.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out[parts[1]] = int(parts[0])
+    return out
+
+
+def already_done(obs_id):
+    return (os.path.exists(os.path.join(GRADES_DIR, obs_id + ".json")) or
+            os.path.exists(os.path.join(SENT, obs_id + ".json")))
+
+
+def publish(path):
+    cmd = ["mosquitto_pub", "-h", MQTT_HOST, "-p", MQTT_PORT, "-t", MQTT_TOPIC, "-q", "1", "-f", path]
+    if MQTT_USER:
+        cmd += ["-u", MQTT_USER]
+        if MQTT_PASS:
+            cmd += ["-P", MQTT_PASS]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        say("publish failed for %s: %s" % (path, r.stderr.strip()))
+        return False
+    return True
+
+
+def publish_pending():
+    if not MQTT_HOST:
+        return
+    for path in sorted(glob.glob(os.path.join(GRADES_DIR, "*.json"))):
+        try:
+            if publish(path):
+                shutil.move(path, os.path.join(SENT, os.path.basename(path)))
+                say("published %s" % os.path.basename(path))
+        except Exception as e:
+            say("error publishing %s: %r" % (path, e))
+
+
+def main():
+    os.makedirs(SENT, exist_ok=True)
+    say("watching container %s for %s; results -> %s"
+        % (CONTAINER, WF_GLOB, ("mqtt://%s:%s/%s" % (MQTT_HOST, MQTT_PORT, MQTT_TOPIC)) if MQTT_HOST else GRADES_DIR))
+    last_size = {}      # path -> size seen on previous poll
+    graded = set()      # paths already handled this run
+    while True:
+        try:
+            current = list_waterfalls()
+            for path, size in current.items():
+                if path in graded:
+                    continue
+                m = ID_RE.search(os.path.basename(path))
+                if not m:
+                    graded.add(path)
+                    continue
+                obs_id = m.group(1)
+                if already_done(obs_id):
+                    graded.add(path)
+                    continue
+                if last_size.get(path) != size or size == 0:
+                    continue  # still being written; check again next poll
+                say("grading obs %s (%s)" % (obs_id, path))
+                r = dexec(["python3", GRADER, "--grade", obs_id, path], timeout=180)
+                if r.returncode != 0:
+                    say("grader failed for %s: %s" % (obs_id, (r.stderr or r.stdout).strip()[-500:]))
+                graded.add(path)
+            last_size = current
+            # forget paths the client has already uploaded and removed
+            graded &= set(current)
+        except subprocess.TimeoutExpired:
+            say("docker exec timed out")
+        except Exception as e:
+            say("watch error: %r" % e)
+        publish_pending()
+        time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    main()

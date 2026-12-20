@@ -1,0 +1,432 @@
+[
+ {
+  "id": "f_satnogs",
+  "type": "tab",
+  "label": "SatNOGS grader",
+  "disabled": false,
+  "info": "Station-side SatNOGS grades from satnogs/grade (MQTT) shown on the SatNOGS dashboard tab."
+ },
+ {
+  "id": "b_mq",
+  "type": "mqtt-broker",
+  "name": "Tower Pi broker",
+  "broker": "localhost",
+  "port": "1883",
+  "clientid": "",
+  "autoConnect": true,
+  "usetls": false,
+  "protocolVersion": "4",
+  "keepalive": "60",
+  "cleansession": true,
+  "autoUnsubscribe": true,
+  "birthTopic": "",
+  "birthQos": "0",
+  "birthPayload": "",
+  "birthMsg": {},
+  "closeTopic": "",
+  "closeQos": "0",
+  "closePayload": "",
+  "closeMsg": {},
+  "willTopic": "",
+  "willQos": "0",
+  "willPayload": "",
+  "willMsg": {},
+  "userProps": "",
+  "sessionExpiry": ""
+ },
+ {
+  "id": "t_tab",
+  "type": "ui_tab",
+  "name": "SatNOGS",
+  "icon": "fa-rss",
+  "order": 20,
+  "disabled": false,
+  "hidden": false
+ },
+ {
+  "id": "g_latest",
+  "type": "ui_group",
+  "name": "Latest graded pass",
+  "tab": "t_tab",
+  "order": 1,
+  "disp": true,
+  "width": "8",
+  "collapse": false,
+  "className": ""
+ },
+ {
+  "id": "g_sats",
+  "type": "ui_group",
+  "name": "Signal rate by satellite",
+  "tab": "t_tab",
+  "order": 2,
+  "disp": true,
+  "width": "8",
+  "collapse": false,
+  "className": ""
+ },
+ {
+  "id": "g_hist",
+  "type": "ui_group",
+  "name": "Recent grades",
+  "tab": "t_tab",
+  "order": 3,
+  "disp": true,
+  "width": "16",
+  "collapse": false,
+  "className": ""
+ },
+ {
+  "id": "n_mqtt",
+  "type": "mqtt in",
+  "z": "f_satnogs",
+  "name": "satnogs/grade",
+  "topic": "satnogs/grade",
+  "qos": "1",
+  "datatype": "json",
+  "broker": "b_mq",
+  "nl": false,
+  "rap": true,
+  "rh": 0,
+  "inputs": 0,
+  "x": 150,
+  "y": 100,
+  "wires": [
+   [
+    "n_prep"
+   ]
+  ]
+ },
+ {
+  "id": "n_prep",
+  "type": "function",
+  "z": "f_satnogs",
+  "name": "skip tests, build lookup",
+  "func": "// Ignore test messages and anything without an observation id\nconst g = msg.payload;\nif (!g || typeof g !== 'object' || !g.obs_id) { return null; }\nmsg.grade = g;\nmsg.url = 'https://network.satnogs.org/api/observations/' + g.obs_id + '/?format=json';\nmsg.payload = '';\nreturn msg;",
+  "outputs": 1,
+  "timeout": 0,
+  "noerr": 0,
+  "initialize": "",
+  "finalize": "",
+  "libs": [],
+  "x": 380,
+  "y": 100,
+  "wires": [
+   [
+    "n_http"
+   ]
+  ]
+ },
+ {
+  "id": "n_http",
+  "type": "http request",
+  "z": "f_satnogs",
+  "name": "SatNOGS: satellite name",
+  "method": "GET",
+  "ret": "obj",
+  "paytoqs": "ignore",
+  "url": "",
+  "tls": "",
+  "persist": false,
+  "proxy": "",
+  "insecureHTTPParser": false,
+  "authType": "",
+  "senderr": false,
+  "headers": [],
+  "x": 620,
+  "y": 100,
+  "wires": [
+   [
+    "n_merge"
+   ]
+  ]
+ },
+ {
+  "id": "n_merge",
+  "type": "function",
+  "z": "f_satnogs",
+  "name": "merge + store history",
+  "func": "// Merge the grader result with details from SatNOGS (retry the lookup once)\nconst g = msg.grade || {};\nconst p = msg.payload;\nconst ok = msg.statusCode === 200 && p && typeof p === 'object' && p.id;\nif (!ok && !msg._retried) {\n    msg._retried = true;\n    msg.payload = '';\n    node.status({ fill: 'yellow', shape: 'ring', text: 'retrying lookup for ' + g.obs_id });\n    return [null, msg];\n}\nnode.status(ok ? {} : { fill: 'red', shape: 'ring', text: 'lookup failed for ' + g.obs_id });\nlet sat = '', el = null, norad = null, mode = '', dur = null;\nif (ok) {\n    sat = String(p.tle0 || '').replace(/^0 /, '').trim();\n    el = (p.max_altitude !== undefined && p.max_altitude !== null) ? Math.round(p.max_altitude) : null;\n    norad = p.norad_cat_id || null;\n    mode = p.transmitter_mode || '';\n    dur = (Date.parse(p.end) - Date.parse(p.start)) / 1000;\n}\nif (!sat) sat = norad ? ('NORAD ' + norad) : (g.freq ? (Number(g.freq) / 1e6).toFixed(3) + ' MHz' : 'unknown');\nconst checks = g.checks || {};\nconst both = checks.both || [];\nconst wide = checks.wide_bursts || [];\n\n// Full-width bursts: look for a regular rhythm (a local 433 MHz sensor such as the Acurite)\nconst notes = [];\nlet wideSecs = [], spacing = null, local433 = false;\nif (dur && wide.length) {\n    wideSecs = wide.map(w => Math.round(w[2] * dur)).sort((x, y) => x - y);\n    if (wideSecs.length >= 3) {\n        const d = [];\n        for (let i = 1; i < wideSecs.length; i++) d.push(wideSecs[i] - wideSecs[i - 1]);\n        d.sort((x, y) => x - y);\n        spacing = d[Math.floor(d.length / 2)];\n        const near = d.filter(x => Math.abs(x - spacing) <= 3 || Math.abs(x - 2 * spacing) <= 4).length;\n        local433 = spacing >= 14 && spacing <= 20 && near >= 0.6 * d.length;\n    }\n}\nif (local433) notes.push('wide bursts every ~' + spacing + ' s: likely local 433 MHz sensor');\nelse if (wide.length >= 3) notes.push(wide.length + ' full-width bursts');\nif (/lora/i.test(mode) && wide.length) notes.push('LoRa: wide bursts may be the satellite');\n\nconst rec = {\n    id: g.obs_id,\n    url: g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/'),\n    sat: sat,\n    el: el,\n    mode: mode,\n    verdict: g.verdict || 'error',\n    conf: g.confidence || '',\n    packets: both.length,\n    score: both.length ? Math.max.apply(null, both.map(b => b[1])) : 0,\n    pos: both.map(b => b[2]).filter(v => typeof v === 'number'),\n    wpos: wide.map(w => w[2]).filter(v => typeof v === 'number'),\n    wide: wide.length,\n    local433: local433,\n    note: notes.join('; '),\n    time: g.graded_at || new Date().toISOString(),\n    err: g.error || ''\n};\nlet hist = flow.get('satnogs_hist') || [];\nhist = hist.filter(h => h.id !== rec.id);\nhist.unshift(rec);\nflow.set('satnogs_hist', hist.slice(0, 200));\nreturn [{ topic: 'render' }, null];",
+  "outputs": 2,
+  "timeout": 0,
+  "noerr": 0,
+  "initialize": "",
+  "finalize": "",
+  "libs": [],
+  "x": 850,
+  "y": 100,
+  "wires": [
+   [
+    "n_render"
+   ],
+   [
+    "n_retry"
+   ]
+  ]
+ },
+ {
+  "id": "n_start",
+  "type": "inject",
+  "z": "f_satnogs",
+  "name": "redraw on start",
+  "props": [
+   {
+    "p": "topic",
+    "vt": "str"
+   }
+  ],
+  "repeat": "",
+  "crontab": "",
+  "once": true,
+  "onceDelay": "2",
+  "topic": "refresh",
+  "x": 620,
+  "y": 180,
+  "wires": [
+   [
+    "n_render"
+   ]
+  ]
+ },
+ {
+  "id": "n_render",
+  "type": "function",
+  "z": "f_satnogs",
+  "name": "render dashboard",
+  "func": "// Build everything the dashboard shows from the stored history\nif (msg.topic === 'clear') flow.set('satnogs_hist', []);\nconst hist = flow.get('satnogs_hist') || [];\nconst now = Date.now();\nconst week = hist.filter(h => h.time && (now - Date.parse(h.time)) < 7 * 864e5);\nconst cnt = v => week.filter(h => h.verdict === v).length;\nconst summary = {\n    latest: hist[0] || null,\n    week: { signal: cnt('signal'), possible: cnt('possible'), no_signal: cnt('no_signal'), error: cnt('error'), total: week.length }\n};\nconst by = {};\nhist.forEach(h => {\n    if (h.verdict === 'error') return;\n    by[h.sat] = by[h.sat] || { n: 0, g: 0 };\n    by[h.sat].n++;\n    if (h.verdict === 'signal') by[h.sat].g++;\n});\nconst labels = Object.keys(by).sort((a, b) => by[b].n - by[a].n).slice(0, 12);\nconst chart = labels.length ? [{\n    series: ['Signal %'],\n    data: [labels.map(l => Math.round(100 * by[l].g / by[l].n))],\n    labels: labels.map(l => l + ' (' + by[l].n + ')')\n}] : [];\nreturn [{ payload: summary }, { payload: hist }, { payload: chart }];",
+  "outputs": 3,
+  "timeout": 0,
+  "noerr": 0,
+  "initialize": "",
+  "finalize": "",
+  "libs": [],
+  "x": 1080,
+  "y": 140,
+  "wires": [
+   [
+    "n_latest"
+   ],
+   [
+    "n_table"
+   ],
+   [
+    "n_chart"
+   ]
+  ]
+ },
+ {
+  "id": "n_latest",
+  "type": "ui_template",
+  "z": "f_satnogs",
+  "group": "g_latest",
+  "name": "latest pass card",
+  "order": 1,
+  "width": "8",
+  "height": "5",
+  "format": "<style>\n.sg-card{padding:6px 4px}\n.sg-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:16px}\n.sg-dim{color:#94a3b8;font-size:12px;margin-top:4px}\n.sg-dim a,.sg-table a{color:#60a5fa;text-decoration:none}\n.sg-badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;color:#fff;background:#64748b}\n.sg-badge.v-signal{background:#16a34a}.sg-badge.v-possible{background:#d97706}\n.sg-badge.v-no_signal{background:#64748b}.sg-badge.v-error{background:#dc2626}\n.sg-week{margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px}\n.sg-note{color:#fbbf24;font-size:12px;margin-top:4px}\n.sg-err{color:#f87171;font-size:12px;margin-top:4px}\n.sg-tablewrap{max-height:420px;overflow-y:auto}\n.sg-table{width:100%;border-collapse:collapse;font-size:12px}\n.sg-table th{text-align:left;color:#94a3b8;font-weight:600;padding:4px;border-bottom:1px solid #33415580;position:sticky;top:0;background:inherit}\n.sg-table td{padding:4px;border-bottom:1px solid #33415540}\n.sg-btn{margin-top:8px;padding:6px 16px;border:none;border-radius:999px;background:#334155;color:#fff;cursor:pointer;font-size:12px}\n.sg-btn:hover{background:#475569}\n</style>\n<div class=\"sg-card\" ng-if=\"msg.payload.latest\">\n  <div class=\"sg-row\">\n    <span class=\"sg-badge\" ng-class=\"'v-'+msg.payload.latest.verdict\">{{msg.payload.latest.verdict | uppercase}}</span>\n    <b>{{msg.payload.latest.sat}}</b>\n    <span class=\"sg-dim\">obs <a href=\"{{msg.payload.latest.url}}\" target=\"_blank\">{{msg.payload.latest.id}}</a></span>\n  </div>\n  <div class=\"sg-dim\">\n    confidence {{msg.payload.latest.conf}} &middot; {{msg.payload.latest.packets}} packet hits\n    <span ng-if=\"msg.payload.latest.el !== null\"> &middot; max el {{msg.payload.latest.el}}&deg;</span>\n    &middot; graded {{msg.payload.latest.time | date:'MMM d HH:mm'}}\n  </div>\n  <svg viewBox=\"0 0 300 34\" width=\"100%\" height=\"40\" style=\"margin-top:6px\">\n    <rect x=\"0\" y=\"12\" width=\"300\" height=\"6\" rx=\"3\" fill=\"#33415599\"></rect>\n    <line ng-repeat=\"p in msg.payload.latest.pos track by $index\"\n          ng-attr-x1=\"{{p*296+2}}\" ng-attr-x2=\"{{p*296+2}}\" y1=\"5\" y2=\"25\"\n          stroke=\"#22c55e\" stroke-width=\"3\" stroke-linecap=\"round\"></line>\n    <line ng-repeat=\"w in msg.payload.latest.wpos track by $index\"\n          ng-attr-x1=\"{{w*296+2}}\" ng-attr-x2=\"{{w*296+2}}\" y1=\"10\" y2=\"20\"\n          stroke=\"#f59e0b\" stroke-width=\"1.5\" opacity=\"0.8\"></line>\n    <text x=\"0\" y=\"33\" font-size=\"8\" fill=\"#94a3b8\">start of pass</text>\n    <text x=\"300\" y=\"33\" font-size=\"8\" text-anchor=\"end\" fill=\"#94a3b8\">end</text>\n  </svg>\n  <div class=\"sg-dim\" style=\"margin-top:0\">green = packets at centre &middot; amber = full-width bursts</div>\n  <div class=\"sg-note\" ng-if=\"msg.payload.latest.note\">&#9888; {{msg.payload.latest.note}}</div>\n  <div class=\"sg-err\" ng-if=\"msg.payload.latest.err\">{{msg.payload.latest.err}}</div>\n</div>\n<div class=\"sg-dim\" ng-if=\"!msg.payload.latest\">Waiting for the first graded pass&hellip;</div>\n<div class=\"sg-week\" ng-if=\"msg.payload.week\">\n  Last 7 days:\n  <span class=\"sg-badge v-signal\">{{msg.payload.week.signal}} signal</span>\n  <span class=\"sg-badge v-possible\">{{msg.payload.week.possible}} possible</span>\n  <span class=\"sg-badge v-no_signal\">{{msg.payload.week.no_signal}} none</span>\n  <span class=\"sg-badge v-error\" ng-if=\"msg.payload.week.error\">{{msg.payload.week.error}} error</span>\n</div>",
+  "storeOutMessages": true,
+  "fwdInMessages": false,
+  "resendOnRefresh": true,
+  "templateScope": "local",
+  "className": "",
+  "x": 1330,
+  "y": 80,
+  "wires": [
+   []
+  ]
+ },
+ {
+  "id": "n_table",
+  "type": "ui_template",
+  "z": "f_satnogs",
+  "group": "g_hist",
+  "name": "history table + clear",
+  "order": 1,
+  "width": "16",
+  "height": "10",
+  "format": "<style>\n.sg-card{padding:6px 4px}\n.sg-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:16px}\n.sg-dim{color:#94a3b8;font-size:12px;margin-top:4px}\n.sg-dim a,.sg-table a{color:#60a5fa;text-decoration:none}\n.sg-badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;color:#fff;background:#64748b}\n.sg-badge.v-signal{background:#16a34a}.sg-badge.v-possible{background:#d97706}\n.sg-badge.v-no_signal{background:#64748b}.sg-badge.v-error{background:#dc2626}\n.sg-week{margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px}\n.sg-tnote{color:#fbbf24;font-size:11px}\n.sg-note{color:#fbbf24;font-size:12px;margin-top:4px}\n.sg-err{color:#f87171;font-size:12px;margin-top:4px}\n.sg-tablewrap{max-height:420px;overflow-y:auto}\n.sg-table{width:100%;border-collapse:collapse;font-size:12px}\n.sg-table th{text-align:left;color:#94a3b8;font-weight:600;padding:4px;border-bottom:1px solid #33415580;position:sticky;top:0;background:inherit}\n.sg-table td{padding:4px;border-bottom:1px solid #33415540}\n.sg-btn{margin-top:8px;padding:6px 16px;border:none;border-radius:999px;background:#334155;color:#fff;cursor:pointer;font-size:12px}\n.sg-btn:hover{background:#475569}\n</style>\n<div class=\"sg-tablewrap\">\n<table class=\"sg-table\">\n  <tr><th>Graded</th><th>Obs</th><th>Satellite</th><th>El</th><th>Verdict</th><th>Hits</th><th>Notes</th></tr>\n  <tr ng-repeat=\"h in msg.payload track by $index\">\n    <td>{{h.time | date:'MMM d HH:mm'}}</td>\n    <td><a href=\"{{h.url}}\" target=\"_blank\">{{h.id}}</a></td>\n    <td>{{h.sat}}</td>\n    <td><span ng-if=\"h.el !== null\">{{h.el}}&deg;</span></td>\n    <td><span class=\"sg-badge\" ng-class=\"'v-'+h.verdict\">{{h.verdict}}</span> <small>{{h.conf}}</small></td>\n    <td>{{h.packets}}</td>\n    <td class=\"sg-tnote\">{{h.note}}</td>\n  </tr>\n</table>\n</div>\n<button class=\"sg-btn\" ng-click=\"clearHist()\">Clear history</button>\n<script>\n(function(scope){\n  scope.clearHist = function(){\n    if (confirm('Clear the SatNOGS grading history on this dashboard?')) scope.send({topic:'clear'});\n  };\n})(scope);\n</script>",
+  "storeOutMessages": true,
+  "fwdInMessages": false,
+  "resendOnRefresh": true,
+  "templateScope": "local",
+  "className": "",
+  "x": 1340,
+  "y": 140,
+  "wires": [
+   [
+    "n_render"
+   ]
+  ]
+ },
+ {
+  "id": "n_chart",
+  "type": "ui_chart",
+  "z": "f_satnogs",
+  "name": "signal % chart",
+  "group": "g_sats",
+  "order": 1,
+  "width": "8",
+  "height": "5",
+  "label": "% of passes with signal (count)",
+  "chartType": "horizontalBar",
+  "legend": "false",
+  "xformat": "HH:mm:ss",
+  "interpolate": "linear",
+  "nodata": "No graded passes yet",
+  "dot": false,
+  "ymin": "0",
+  "ymax": "100",
+  "removeOlder": 1,
+  "removeOlderPoints": "",
+  "removeOlderUnit": "3600",
+  "cutout": 0,
+  "useOneColor": true,
+  "useUTC": false,
+  "colors": [
+   "#16a34a",
+   "#aec7e8",
+   "#ff7f0e",
+   "#2ca02c",
+   "#98df8a",
+   "#d62728",
+   "#ff9896",
+   "#9467bd",
+   "#c5b0d5"
+  ],
+  "outputs": 1,
+  "useDifferentColor": false,
+  "className": "",
+  "x": 1320,
+  "y": 200,
+  "wires": [
+   []
+  ]
+ },
+ {
+  "id": "g_up",
+  "type": "ui_group",
+  "name": "Upcoming passes",
+  "tab": "t_tab",
+  "order": 0,
+  "disp": true,
+  "width": "16",
+  "collapse": false,
+  "className": ""
+ },
+ {
+  "id": "u_tick",
+  "type": "inject",
+  "z": "f_satnogs",
+  "name": "every 15 min + on start",
+  "props": [
+   {
+    "p": "topic",
+    "vt": "str"
+   }
+  ],
+  "repeat": "900",
+  "crontab": "",
+  "once": true,
+  "onceDelay": "5",
+  "topic": "refresh",
+  "x": 180,
+  "y": 320,
+  "wires": [
+   [
+    "u_http"
+   ]
+  ]
+ },
+ {
+  "id": "u_http",
+  "type": "http request",
+  "z": "f_satnogs",
+  "name": "SatNOGS: future passes (set your station ID)",
+  "method": "GET",
+  "ret": "obj",
+  "paytoqs": "ignore",
+  "url": "https://network.satnogs.org/api/observations/?ground_station=YOUR_STATION_ID&status=future&format=json",
+  "tls": "",
+  "persist": false,
+  "proxy": "",
+  "insecureHTTPParser": false,
+  "authType": "",
+  "senderr": false,
+  "headers": [],
+  "x": 460,
+  "y": 320,
+  "wires": [
+   [
+    "u_fmt"
+   ]
+  ]
+ },
+ {
+  "id": "u_fmt",
+  "type": "function",
+  "z": "f_satnogs",
+  "name": "sort + format",
+  "func": "// Turn SatNOGS future observations into a tidy list for the dashboard\nconst now = Date.now();\nif (msg.statusCode !== 200 || !Array.isArray(msg.payload)) {\n    node.status({ fill: 'red', shape: 'ring', text: 'SatNOGS ' + (msg.statusCode || 'error') });\n    const last = flow.get('satnogs_upcoming') || [];\n    return { payload: { list: last.filter(o => Date.parse(o.end) > now), stale: true, fetched: flow.get('satnogs_upcoming_at') || null } };\n}\nconst list = msg.payload\n    .filter(o => Date.parse(o.end) > now)\n    .sort((a, b) => Date.parse(a.start) - Date.parse(b.start))\n    .slice(0, 15)\n    .map(o => ({\n        id: o.id,\n        url: 'https://network.satnogs.org/observations/' + o.id + '/',\n        sat: String(o.tle0 || ('NORAD ' + o.norad_cat_id)).replace(/^0 /, '').trim(),\n        start: o.start,\n        end: o.end,\n        mins: Math.round((Date.parse(o.end) - Date.parse(o.start)) / 60000),\n        el: (o.max_altitude !== null && o.max_altitude !== undefined) ? Math.round(o.max_altitude) : null,\n        mode: o.transmitter_mode || '',\n        freq: o.transmitter_downlink_low ? (o.transmitter_downlink_low / 1e6).toFixed(3) : ''\n    }));\nflow.set('satnogs_upcoming', list);\nflow.set('satnogs_upcoming_at', new Date().toISOString());\nnode.status({ fill: 'green', shape: 'dot', text: list.length + ' upcoming' });\nreturn { payload: { list: list, stale: false, fetched: new Date().toISOString() } };",
+  "outputs": 1,
+  "timeout": 0,
+  "noerr": 0,
+  "initialize": "",
+  "finalize": "",
+  "libs": [],
+  "x": 700,
+  "y": 320,
+  "wires": [
+   [
+    "u_tpl"
+   ]
+  ]
+ },
+ {
+  "id": "u_tpl",
+  "type": "ui_template",
+  "z": "f_satnogs",
+  "group": "g_up",
+  "name": "upcoming passes table",
+  "order": 1,
+  "width": "16",
+  "height": "8",
+  "format": "<style>\n.up-table{width:100%;border-collapse:collapse;font-size:12px}\n.up-table th{text-align:left;color:#94a3b8;font-weight:600;padding:4px;border-bottom:1px solid #33415580}\n.up-table td{padding:4px;border-bottom:1px solid #33415540}\n.up-table a{color:#60a5fa;text-decoration:none}\n.up-next td{background:#16a34a22}\n.up-now td{background:#d9770633}\n.up-pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;color:#fff;background:#334155}\n.up-pill.now{background:#d97706}.up-pill.next{background:#16a34a}\n.up-foot{display:flex;justify-content:space-between;align-items:center;margin-top:8px;color:#94a3b8;font-size:11px}\n.up-btn{padding:6px 16px;border:none;border-radius:999px;background:#334155;color:#fff;cursor:pointer;font-size:12px}\n.up-btn:hover{background:#475569}\n.up-hi{color:#22c55e;font-weight:600}\n</style>\n<table class=\"up-table\" ng-if=\"(msg.payload.list | filter:notEnded).length\">\n  <tr><th>When (local)</th><th>Starts</th><th>Satellite</th><th>Max el</th><th>Len</th><th>Mode</th><th>Obs</th></tr>\n  <tr ng-repeat=\"o in msg.payload.list | filter:notEnded track by o.id\" ng-class=\"{'up-now': isNow(o), 'up-next': !isNow(o) && $first}\">\n    <td>{{o.start | date:'EEE HH:mm'}}</td>\n    <td>\n      <span class=\"up-pill now\" ng-if=\"isNow(o)\">in progress</span>\n      <span class=\"up-pill\" ng-class=\"{'next': $first}\" ng-if=\"!isNow(o)\">{{countdown(o)}}</span>\n    </td>\n    <td><b>{{o.sat}}</b></td>\n    <td><span ng-if=\"o.el !== null\" ng-class=\"{'up-hi': o.el >= 35}\">{{o.el}}&deg;</span></td>\n    <td>{{o.mins}} min</td>\n    <td>{{o.mode}}<span ng-if=\"o.freq\"> &middot; {{o.freq}}</span></td>\n    <td><a href=\"{{o.url}}\" target=\"_blank\">{{o.id}}</a></td>\n  </tr>\n</table>\n<div ng-if=\"!(msg.payload.list | filter:notEnded).length\" style=\"color:#94a3b8;font-size:12px\">No upcoming passes scheduled for this station.</div>\n<div class=\"up-foot\">\n  <span>\n    <span ng-if=\"msg.payload.stale\" style=\"color:#f87171\">SatNOGS didn't answer &ndash; showing last list. </span>\n    Updated {{msg.payload.fetched | date:'HH:mm'}} &middot; green elevation = 35&deg;+\n  </span>\n  <button class=\"up-btn\" ng-click=\"send({topic:'refresh'})\">Refresh now</button>\n</div>\n<script>\n(function(scope){\n  scope.notEnded = function(o){ return Date.parse(o.end) > Date.now(); };\n  scope.isNow = function(o){ var t = Date.now(); return Date.parse(o.start) <= t && Date.parse(o.end) > t; };\n  scope.countdown = function(o){\n    var m = Math.round((Date.parse(o.start) - Date.now()) / 60000);\n    if (m < 1) return 'starting';\n    if (m < 60) return 'in ' + m + ' min';\n    var h = Math.floor(m / 60), r = m % 60;\n    return 'in ' + h + 'h ' + (r < 10 ? '0' : '') + r + 'm';\n  };\n  var t = setInterval(function(){ scope.$applyAsync(); }, 30000);\n  scope.$on('$destroy', function(){ clearInterval(t); });\n})(scope);\n</script>",
+  "storeOutMessages": true,
+  "fwdInMessages": false,
+  "resendOnRefresh": true,
+  "templateScope": "local",
+  "className": "",
+  "x": 930,
+  "y": 320,
+  "wires": [
+   [
+    "u_http"
+   ]
+  ]
+ },
+ {
+  "id": "n_retry",
+  "type": "delay",
+  "z": "f_satnogs",
+  "name": "wait 30 s, retry",
+  "pauseType": "delay",
+  "timeout": "30",
+  "timeoutUnits": "seconds",
+  "rate": "1",
+  "nbRateUnits": "1",
+  "rateUnits": "second",
+  "randomFirst": "1",
+  "randomLast": "5",
+  "randomUnits": "seconds",
+  "drop": false,
+  "allowrate": false,
+  "outputs": 1,
+  "x": 850,
+  "y": 40,
+  "wires": [
+   [
+    "n_http"
+   ]
+  ]
+ }
+]
