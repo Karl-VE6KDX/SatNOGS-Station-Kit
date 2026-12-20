@@ -261,7 +261,52 @@ bootcmd:
         return out
 
 
+    # Satellite names as SatNOGS DB has them (e.g. "HOD-HOD"), looked up once per
+    # satellite and refreshed weekly. Until looked up, the tracking-data name is used.
+    DB_API = "https://db.satnogs.org/api"
+    sat_names = {}          # norad id (str) -> [name, fetched_at]
+    last_name_lookup = [0.0]
+
+
+    def load_sat_names():
+        try:
+            sat_names.update(json.load(open(STATE + "/sat-names.json")))
+        except Exception:
+            pass
+
+
+    def resolve_names(norads, budget=5):
+        if time.time() - last_name_lookup[0] < 60:
+            return
+        last_name_lookup[0] = time.time()
+        changed = False
+        for n in norads:
+            n = str(n)
+            hit = sat_names.get(n)
+            if (hit and time.time() - hit[1] < 7 * 86400) or budget <= 0 or not n.isdigit():
+                continue
+            budget -= 1
+            try:
+                d = fetch_json(f"{DB_API}/satellites/?norad_cat_id={n}&format=json")
+                name = (d[0].get("name") or "").strip() if d else ""
+                sat_names[n] = [name, time.time()]
+                changed = True
+            except Exception:
+                break
+        if changed:
+            try:
+                os.makedirs(STATE, exist_ok=True)
+                tmp = STATE + "/sat-names.json.tmp"
+                json.dump(sat_names, open(tmp, "w"))
+                os.replace(tmp, STATE + "/sat-names.json")
+            except Exception:
+                pass
+
+
     def sat_name(o):
+        hit = sat_names.get(str(o.get("norad_cat_id") or ""))
+        if hit and hit[0]:
+            return hit[0]
         n = (o.get("tle0") or "").strip()
         n = re.sub(r"^0\s+", "", n)          # TLE line-0 names start with "0 "
         if n:
@@ -308,12 +353,18 @@ bootcmd:
         grades = read_grades()
         if grades:
             obs_details([g.get("obs_id") for g in grades[:100] if g.get("obs_id")])
+        ups = cached("upcoming", 900, lambda: upcoming(sid)) if sid else []
+        if isinstance(ups, list):
+            norads = [p.get("norad_cat_id") for p in ups]
+            norads += [obs_cache.get(str(g.get("obs_id")), {}).get("norad_cat_id") for g in (grades or [])[:100]]
+            resolve_names(list(dict.fromkeys(n for n in norads if n)))
+            ups = [dict(p, sat=sat_name(p)) for p in ups]
         return {
             "now": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "station_id": sid,
             "station": cached("station", 60, lambda: station_info(sid)) if sid else None,
             "health": cached("health", 20, health),
-            "upcoming": cached("upcoming", 900, lambda: upcoming(sid)) if sid else [],
+            "upcoming": ups,
             "grades": [enrich(g) for g in grades] if grades is not None else None,
             "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
         }
@@ -1026,6 +1077,7 @@ bootcmd:
             uninstall()
         else:
             load_obs_cache()
+            load_sat_names()
             ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
     DASHPY
     chmod 755 /usr/local/sbin/satnogs-dash
