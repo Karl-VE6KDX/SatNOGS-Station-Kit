@@ -19,7 +19,7 @@ Set up a [SatNOGS](https://satnogs.org) ground station on a Raspberry Pi without
 
 Already have a SatNOGS station (set up with the current, Docker-based `satnogs-setup`)? On the station Pi:
 ```
-curl -LO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh
+curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh
 sudo sh install.sh
 ```
 That adds the **dashboard** and the **station-side grader**, and prints the dashboard's address. It doesn't change your SatNOGS settings or restart the client. Options:
@@ -58,7 +58,7 @@ If a setting is wrong (a typo in your longitude, say), the log ends with `PROBLE
 
 **On an existing station**, use `install.sh` (see [Add it to an existing station](#add-it-to-an-existing-station)), or install just the dashboard by hand:
 ```
-curl -LO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/dashboard/satnogs-dash.py
+curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/dashboard/satnogs-dash.py
 sudo python3 satnogs-dash.py --install
 ```
 Remove it with `sudo python3 /usr/local/sbin/satnogs-dash --uninstall`.

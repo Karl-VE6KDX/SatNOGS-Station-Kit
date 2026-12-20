@@ -2,7 +2,7 @@
 # SatNOGS Station Kit: add the dashboard and/or the station-side grader to an
 # EXISTING SatNOGS station (Docker-based setup). Safe to run again to update.
 #
-#   curl -LO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh
+#   curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh
 #   sudo sh install.sh                      # dashboard + grader
 #   sudo sh install.sh --dashboard          # dashboard only
 #   sudo sh install.sh --grader             # grader only
@@ -117,7 +117,7 @@ if [ -n "$DO_DASH" ]; then
 	say ""; say "Installing the station dashboard..."
 	get dashboard/satnogs-dash.py
 	python3 -m py_compile "$TMP/satnogs-dash.py" 2>/dev/null || fail "downloaded dashboard looks damaged; try again"
-	python3 "$TMP/satnogs-dash.py" --install >/dev/null
+	python3 "$TMP/satnogs-dash.py" --install >/dev/null 2>&1 || fail "the dashboard didn't install; see: sudo journalctl -u satnogs-dash -n 20"
 	ok "dashboard running"
 fi
 

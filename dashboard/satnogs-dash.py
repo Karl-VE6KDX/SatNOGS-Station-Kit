@@ -166,7 +166,8 @@ def upcoming(sid):
 def station_info(sid):
     d = fetch_json(f"{API}/stations/?id={sid}&format=json", fresh=True)
     d = d[0] if d else {}
-    return {k: d.get(k) for k in ("id", "name", "status", "last_seen", "client_version")}
+    return {k: d.get(k) for k in ("id", "name", "status", "last_seen", "client_version",
+                                  "is_connected", "is_available", "testing")}
 
 
 def load_obs_cache():
@@ -835,7 +836,15 @@ function render() {
   const st = data.station || {}, h = data.health || {};
   $('title').textContent = 'SatNOGS station ' + (data.station_id || '?') + (st.name ? ' · ' + st.name : '');
   document.title = 'SatNOGS station ' + (data.station_id || '?');
-  $('net').innerHTML = st.status ? 'Network: <span class="pill ' + (st.status === 'Online' ? 'ok' : st.status === 'Testing' ? 'warn' : 'bad') + '">' + esc(st.status) + '</span>' : '';
+  let pill = '';
+  if (st.status) {
+    // SatNOGS says "Offline" both when the station isn't checking in and when "Available" is unticked
+    const notAvail = st.status === 'Offline' && st.is_connected === true && st.is_available === false;
+    const txt = notAvail ? 'Connected, not available' : st.status;
+    const cls = st.status === 'Online' ? 'ok' : (st.status === 'Testing' || notAvail) ? 'warn' : 'bad';
+    pill = 'Network: <span class="pill ' + cls + '"' + (notAvail ? ' title="The station is checking in, but Available is unticked on its SatNOGS page, so it takes no observations."' : '') + '>' + esc(txt) + '</span>';
+  }
+  $('net').innerHTML = pill;
   $('upd').textContent = 'Updated ' + new Date(data.now).toLocaleTimeString();
   const n = data.network || {};
   const stale = n.error && (!n.ok_at || n.error_at > n.ok_at);
@@ -852,6 +861,8 @@ function render() {
   if (h.client) rows.push(['Client', h.client.state === 'running' && !h.client.restarts ? '<span class="ok">running</span>' : `<span class="bad">${esc(h.client.state)}, ${h.client.restarts} restarts</span>`]);
   const img = (h.containers || []).find(c => c.name === 'satnogs_satnogs-client');
   if (img) rows.push(['Client image', esc(img.image.replace(/^librespace\/satnogs-client:/, ''))]);
+  if (st.status === 'Offline' && st.is_connected === true && st.is_available === false)
+    rows.push(['SatNOGS', '<span class="warn">Connected, but <b>Available</b> is unticked on the station\'s SatNOGS page, so it takes no observations.</span>']);
   if (st.client_version || st.last_seen) rows.push(['SatNOGS sees', esc(st.client_version || '?') + (st.last_seen ? ', last heard ' + esc(fmtT(st.last_seen)) : ', never heard from')]);
   rows.push(['Containers', (h.containers || []).map(c => `<div class="${/^Up/.test(c.status) && !/Restarting/.test(c.status) ? '' : 'bad'}">${esc(c.name.replace(/^(satnogs|ansible)_/, ''))} — ${esc(c.status)}</div>`).join('') || '<span class="empty">none</span>']);
   $('health').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
