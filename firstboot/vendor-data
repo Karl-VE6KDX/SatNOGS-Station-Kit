@@ -866,7 +866,7 @@ bootcmd:
                 continue
             for a, b, mx in ps:
                 a, b = a + 10, b - 10            # a little inside SatNOGS's own pass window
-                if a < t0 or b - a < 60 or mx < min_max or a > t1:
+                if a < t0 or b - a < 180 or mx < min_max or a > t1:   # SatNOGS needs at least 3 minutes
                     continue
                 clash = any(a < e + 60 and b > s0 - 60 for s0, e in busy)
                 found.append({"norad": n, "name": s["name"], "tx": s["tx"], "start": iso(a), "end": iso(b),
@@ -894,6 +894,19 @@ bootcmd:
             with lock:
                 cache.pop("upcoming", None)
             return n, "Scheduled %d observation%s." % (n, "" if n == 1 else "s")
+        # SatNOGS answers with one entry per observation; name the ones it didn't like
+        if isinstance(d, list) and len(d) == len(items):
+            names = {}
+            for p in (sched.get("found") or []):
+                names[(p["norad"], p["start"])] = p["name"]
+            bad = []
+            for it, err in zip(items, d):
+                if err:
+                    why = "; ".join(" ".join(v) if isinstance(v, list) else str(v) for v in err.values())
+                    bad.append("%s at %s UTC: %s" % (names.get((it["norad"], it["start"]), "NORAD %s" % it["norad"]),
+                                                      it["start"][11:16], why))
+            if bad:
+                return 0, "SatNOGS refused, nothing was scheduled. Untick or fix: " + " | ".join(bad)[:600]
         return 0, "SatNOGS refused (%s): %s" % (st, json.dumps(d)[:400] if not isinstance(d, str) else d[:400])
 
 
