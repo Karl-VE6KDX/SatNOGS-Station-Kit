@@ -1254,8 +1254,8 @@ bootcmd:
     <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
     <div id="stale" class="stale" hidden></div>
     <main id="dash">
-    <section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
-    <section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
+    <div class="wide grid2"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
+    <section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section></div>
     <section class="card wide"><h2>Upcoming passes</h2><div class="scroll" id="passes"></div></section>
     <section class="card wide"><h2>Grade history</h2><div class="scroll" id="history"></div></section>
     <section class="card wide"><h2>Signal % by satellite</h2><div id="bysat"></div></section>

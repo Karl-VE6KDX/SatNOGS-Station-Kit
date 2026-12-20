@@ -1,0 +1,103 @@
+# SatNOGS Station Kit
+
+Set up a [SatNOGS](https://satnogs.org) ground station on a Raspberry Pi without menus or typing commands, then watch and manage it from a web page on the Pi.
+
+> **Unofficial.** This is a community add-on, not part of SatNOGS or the Libre Space Foundation. It builds on the official SatNOGS Raspberry Pi image and its own setup tools. A future SatNOGS update could change something it relies on; please open an issue if it breaks.
+
+## What's in it
+
+| Part | What it does |
+|---|---|
+| **Setup wizard** (`docs/index.html`) | A web form for your station ID, location, SDR, antenna and tokens. It produces two files to copy onto the SD card. |
+| **First-boot installer** (`firstboot/vendor-data`) | Runs once on the first boot. It installs SatNOGS, applies your settings, deletes the file holding your tokens, cleans up, and checks the client really starts. |
+| **Station dashboard** (`dashboard/satnogs-dash.py`) | A web page on the Pi (port 8080) showing station health, upcoming passes and grades, plus a password-protected **Settings** tab. |
+| **Station-side grader** (`grader/`) | Grades each observation's waterfall on the Pi itself, so you can see at a glance which passes had signal. It never votes on SatNOGS. |
+| **Node-RED flow** (`node-red/`) | Optional dashboard for people who already run Node-RED and MQTT. |
+| **Installer for existing stations** (`install.sh`) | Adds the dashboard and grader to a station that's already running. |
+
+## Add it to an existing station
+
+Already have a SatNOGS station (set up with the current, Docker-based `satnogs-setup`)? On the station Pi:
+```
+curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh
+sudo sh install.sh
+```
+That adds the **dashboard** and the **station-side grader**, and prints the dashboard's address. It doesn't change your SatNOGS settings or restart the client. Options:
+
+| Command | Does |
+|---|---|
+| `sudo sh install.sh --dashboard` | dashboard only |
+| `sudo sh install.sh --grader` | grader only |
+| `sudo sh install.sh --mqtt 192.168.1.50` | also send grades to MQTT (port 1883, topic `satnogs/grade`; change with `--mqtt HOST:PORT --topic TOPIC`) |
+| `sudo sh install.sh --remove` | remove both again |
+
+Run it again any time to update.
+
+## Quick start: a new station
+
+1. **Open the wizard**: [https://karl-ve6kdx.github.io/SatNOGS-Station-Kit/](https://karl-ve6kdx.github.io/SatNOGS-Station-Kit/) (or open `docs/index.html` from a download of this repository).
+2. **Fill it in**, choose the extras you want (*Install the station dashboard*, *Install the station-side grader*, optionally with MQTT for Node-RED), and click **Download both (.zip)**.
+3. **Flash the official image** with [Raspberry Pi Imager](https://www.raspberrypi.com/software/): *Other specific-purpose OS → SatNOGS → SatNOGS (stable, 64-bit)*. Set a hostname, user, password and SSH in Imager as usual.
+4. **Unzip** the download and copy **both** files, `satnogs-seed.yml` and `vendor-data`, to the top level of the card's **bootfs** drive (next to `config.txt`). If Windows offers to format the card, click **Cancel**.
+5. **Boot the Pi and wait** about 20–40 minutes. To follow along:
+   ```
+   tail -f /var/log/satnogs-firstboot.log
+   ```
+   A successful run ends with the running containers, `Grader installed` and `Dashboard: http://…:8080` lines (if chosen) and `=== Done.`
+
+If a setting is wrong (a typo in your longitude, say), the log ends with `PROBLEM: the SatNOGS client keeps stopping` and the client's own error. Fix it with `sudo satnogs-setup`, or in the dashboard's Settings tab.
+
+## Station dashboard
+
+![Dashboard](docs/images/dashboard.png)
+
+- **Dashboard tab** (anyone on your home network): CPU temperature, power/under-voltage flags, disk, memory, containers and client state; the station's status on SatNOGS Network and when it last checked in; upcoming passes with countdowns; latest grade with packet and burst markers; grade history; signal % per satellite.
+- **Scheduler tab**: find upcoming passes your antenna can hear and schedule the ones you tick on SatNOGS Network, and/or switch on automatic hourly scheduling from a priority list (it fills the next 1–6 hours without overlapping anything already scheduled, and never runs during an observation). Uses the same login as Settings, the station's own Network API token, and the SatNOGS DB token for orbit data.
+- **Settings tab**: log in with the Pi's own SSH user and password (a user in the `sudo` group). Change station, radio, rotator and artifact settings, review the changes, and apply them with live output. Tokens are never shown, only replaced. Applying is refused while an observation is running or about to start. The last 10 settings files are kept and **Undo last change** restores the previous one.
+
+![Settings](docs/images/settings.png)
+
+**On an existing station**, use `install.sh` (see [Add it to an existing station](#add-it-to-an-existing-station)), or install just the dashboard by hand:
+```
+curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/dashboard/satnogs-dash.py
+sudo python3 satnogs-dash.py --install
+```
+Remove it with `sudo python3 /usr/local/sbin/satnogs-dash --uninstall`.
+
+**Security:** the page is plain HTTP, like a router's own settings page, so your password crosses your home network unencrypted. Keep it on your home network and **never forward port 8080** on your router.
+
+The dashboard uses only the Python standard library, does work only while someone has the page open, and runs at low priority so it can't disturb recordings.
+
+## Station-side grader
+
+New stations get it from the wizard's *Install the station-side grader* option; existing stations from `install.sh` (above). Manual steps and details are in [`grader/README.md`](grader/README.md). Once installed, grades appear in the dashboard automatically; MQTT (for Node-RED) is optional.
+
+## How the first-boot installer works
+
+The SatNOGS image uses cloud-init, which reads files from the boot partition. Raspberry Pi Imager writes `user-data` there; this kit adds `vendor-data`, a cloud-config file that:
+
+1. uses `bootcmd` (Imager's `user-data` already uses `runcmd`, which would replace ours) to install a small one-off service;
+2. that service waits for the network and clock, then runs `satnogs-setup --install --no-config` (the normal SatNOGS install, without the menu);
+3. writes `config.yml` from `satnogs-seed.yml` and applies it with the same step as *Exit* in `satnogs-setup`;
+4. deletes the seed file, removes the older Docker images the card ships with (about 4 GB), optionally installs the grader and the dashboard, and checks that the client stays running.
+
+`vendor-data` is a cloud-config file rather than a shell script, so it still works if it was saved through Windows Notepad with Windows line endings.
+
+## Tested on
+
+- Raspberry Pi 4 Model B with the SatNOGS stable image (64-bit), December 2026, RTL-SDR, fixed antenna.
+- Reports from Pi 3, Pi 5 and other SDRs are very welcome. Please open an issue with what worked or didn't.
+
+## Never commit secrets
+
+`satnogs-seed.yml` and `config.yml` contain your SatNOGS API tokens. The `.gitignore` here blocks them; please don't attach them to issues either. If a token is ever exposed, regenerate it on network.satnogs.org (and db.satnogs.org for the artifacts token).
+
+## Contributing
+
+Issues and pull requests are welcome, especially hardware test reports, SDR presets with confirmed settings, and fixes after SatNOGS updates.
+
+## Licence and credits
+
+GPL-3.0, the same licence as the SatNOGS setup script. See [LICENSE](LICENSE).
+
+Built by Karl VA6RPI. SatNOGS, its image, client and setup tools are by the [Libre Space Foundation](https://libre.space/) and the SatNOGS community.
