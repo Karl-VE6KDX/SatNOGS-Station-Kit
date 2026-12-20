@@ -885,7 +885,9 @@ bootcmd:
         if not nettok:
             return 0, "No Network API token in this station's settings."
         sid = int(station_id())
-        body = [{"ground_station": sid, "transmitter_uuid": i["tx"], "start": i["start"], "end": i["end"]} for i in items]
+        # SatNOGS Network wants "YYYY-MM-DD HH:MM:SS" (UTC), not ISO "…T…Z"
+        net_t = lambda t: t.replace("T", " ").rstrip("Z")
+        body = [{"ground_station": sid, "transmitter_uuid": i["tx"], "start": net_t(i["start"]), "end": net_t(i["end"])} for i in items]
         st, d = http_json(NET + "/observations/", nettok, body)
         if st in (200, 201):
             n = len(d) if isinstance(d, list) else len(items)
