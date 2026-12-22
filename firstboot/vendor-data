@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.12.23"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.12.24"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -100,9 +100,10 @@ bootcmd:
             return ""
 
 
-    def fetch_json(url, timeout=15, fresh=False):
+    def fetch_json(url, timeout=15, fresh=False, want_next=False, marker=True):
         """GET from SatNOGS Network. Shares one polite budget across the dashboard:
-        after a 429 (too many requests) it stops asking until SatNOGS says it may."""
+        after a 429 (too many requests) it stops asking until SatNOGS says it may.
+        With want_next, returns (data, url of the next page or None) from the Link header."""
         if time.time() < net["backoff_until"]:
             raise RuntimeError("SatNOGS asked us to slow down; next try %s" %
                                time.strftime("%H:%M", time.localtime(net["backoff_until"])))
@@ -111,11 +112,14 @@ bootcmd:
             # SatNOGS answers carry cache-control max-age=3600, so a CDN can hand back an
             # hour-old copy. For live data (station status, upcoming passes) ask for a
             # fresh one: a per-minute marker in the address plus no-cache headers.
-            url += ("&" if "?" in url else "?") + "_t=%d" % (time.time() // 60)
+            # (Next-page links from SatNOGS already carry the first page's marker.)
+            if marker:
+                url += ("&" if "?" in url else "?") + "_t=%d" % (time.time() // 60)
             hdrs.update({"Cache-Control": "no-cache", "Pragma": "no-cache"})
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=timeout) as r:
                 data = json.load(r)
+                link = r.headers.get("Link") or ""
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 try:
@@ -127,7 +131,29 @@ bootcmd:
             raise RuntimeError("SatNOGS HTTP %d" % e.code)
         with lock:
             net["ok_at"], net["error"] = time.time(), None
+        if want_next:
+            m = re.search(r'<([^>]+)>\s*;\s*rel="next"', link)
+            nxt = m.group(1) if m else None
+            if nxt and not nxt.startswith(API + "/"):      # only ever follow links back to SatNOGS Network
+                raise RuntimeError("unexpected next-page link from SatNOGS")
+            return data, nxt
         return data
+
+
+    def fetch_all(url, fresh=False, max_pages=40):
+        """Every page of a SatNOGS Network list. The API gives 25 per page, newest
+        (furthest in the future) first, so the nearest passes are on the LAST page.
+        Any page that fails raises, so callers never act on a partial list."""
+        out, page = [], 0
+        while url:
+            page += 1
+            if page > max_pages:
+                raise RuntimeError("SatNOGS list longer than %d pages" % max_pages)
+            data, url = fetch_json(url, fresh=fresh, want_next=True, marker=(page == 1))
+            if not isinstance(data, list):
+                raise RuntimeError("SatNOGS sent an unexpected answer on page %d" % page)
+            out.extend(data)
+        return out
 
 
     def station_id():
@@ -186,7 +212,8 @@ bootcmd:
 
     # ---------- SatNOGS Network ----------
     def upcoming(sid):
-        data = fetch_json(f"{API}/observations/?ground_station={sid}&status=future&format=json", fresh=True)
+        # all pages: with more than 25 future observations the nearest ones are on the last page
+        data = fetch_all(f"{API}/observations/?ground_station={sid}&status=future&format=json", fresh=True)
         keep = ("id", "start", "end", "tle0", "norad_cat_id", "max_altitude", "transmitter_mode",
                 "transmitter_description")
         out = []
@@ -647,12 +674,25 @@ bootcmd:
         return True
 
 
+    pass_check = {"at": 0, "ups": None, "err": None}
+
+
     def pass_now(sid, ahead=300):
-        """(busy, reason). Busy if an observation is running or starts within `ahead` seconds."""
-        try:
-            ups = upcoming(sid)
-        except Exception as e:
-            return None, "couldn't check the schedule (%s)" % e
+        """(busy, reason). Busy if an observation is running or starts within `ahead` seconds.
+        (None, reason) if the schedule couldn't be read completely: callers treat that as
+        "not safe". Answers are reused for 60 s; a failure is never replaced by an old list."""
+        with lock:
+            fresh = time.time() - pass_check["at"] < 60
+            ups, err = pass_check["ups"], pass_check["err"]
+        if not fresh:
+            try:
+                ups, err = upcoming(sid), None
+            except Exception as e:
+                ups, err = None, str(e)[:200]
+            with lock:
+                pass_check.update(at=time.time(), ups=ups, err=err)
+        if err is not None or ups is None:
+            return None, "couldn't check the schedule (%s)" % err
         now = time.time()
         for p in ups:
             s, e = iso_s(p.get("start")), iso_s(p.get("end"))
@@ -860,10 +900,10 @@ bootcmd:
 
 
     def existing_obs(sid):
-        st, d = http_json("%s/observations/?ground_station=%s&status=future&format=json&_t=%d"
-                          % (NET, sid, time.time() // 60))
-        if st != 200 or not isinstance(d, list):
-            raise RuntimeError("couldn't read this station's scheduled observations (%s)" % st)
+        try:
+            d = fetch_all("%s/observations/?ground_station=%s&status=future&format=json" % (NET, sid), fresh=True)
+        except Exception as e:
+            raise RuntimeError("couldn't read this station's scheduled observations (%s)" % e)
         return [(iso_s(o["start"]), iso_s(o["end"])) for o in d]
 
 
@@ -911,6 +951,7 @@ bootcmd:
             n = len(d) if isinstance(d, list) else len(items)
             with lock:
                 cache.pop("upcoming", None)
+                pass_check["at"] = 0
             return n, "Scheduled %d observation%s." % (n, "" if n == 1 else "s")
         # SatNOGS answers with one entry per observation; name the ones it didn't like
         if isinstance(d, list) and len(d) == len(items):
@@ -933,6 +974,8 @@ bootcmd:
         busy, why = pass_now(station_id())
         if busy:
             return "Not now: " + why + ". Try again after it."
+        if busy is None:                     # couldn't check: safer to wait than to risk a recording
+            return "Not now: " + why + ". Will try again later."
         return None
 
 
@@ -1259,7 +1302,9 @@ bootcmd:
 
 
     def check_satnogs():
-        """What SatNOGS's setup tool pins, and the newest stable client image on Docker Hub."""
+        """What SatNOGS's setup tool pins, and the newest stable client image on Docker Hub.
+        Returns True only if both lookups worked."""
+        ok = True
         try:
             req = urllib.request.Request(SATNOGS_PINS, headers=UA)
             with urllib.request.urlopen(req, timeout=15) as r:
@@ -1269,8 +1314,10 @@ bootcmd:
                 pins.setdefault(m.group(1), m.group(2))
             if pins:
                 latest["pins"] = pins
+            else:
+                ok = False
         except Exception:
-            pass
+            ok = False
         try:
             req = urllib.request.Request(SATNOGS_HUB, headers=UA)
             with urllib.request.urlopen(req, timeout=15) as r:
@@ -1284,8 +1331,11 @@ bootcmd:
             # versions offered in Settings: newest first, builds with a number only
             pick = [t for t in stable + dev if re.search(r"-\d+$", t)]
             latest["hub_tags"] = sorted(set(pick), key=lambda t: (tag_key(t), "unstable" not in t), reverse=True)[:12]
+            if not stable:
+                ok = False
         except Exception:
-            pass
+            ok = False
+        return ok
 
 
     def check_latest():
@@ -1294,7 +1344,7 @@ bootcmd:
         if time.time() - latest["checked"] < 24 * 3600:
             return
         latest["checked"] = time.time()
-        check_satnogs()
+        sat_ok = check_satnogs()
         try:
             req = urllib.request.Request(KIT_REPO + "/VERSION", headers=UA)
             with urllib.request.urlopen(req, timeout=10) as r:
@@ -1304,6 +1354,8 @@ bootcmd:
         except Exception as e:
             latest["error"] = str(e)[:120]
             latest["checked"] = time.time() - 23 * 3600     # try again in an hour
+        if not sat_ok:
+            latest["checked"] = time.time() - 23 * 3600     # SatNOGS lookup failed: try again in an hour
 
 
     def versions():
@@ -1832,7 +1884,8 @@ bootcmd:
       $('verpill').innerHTML = (upd ? `<span class="net update" data-go="updnote" title="Station Kit version ${esc(V.latest)} is available: click for the update command">Update available</span>`
         : V.kit ? `<span class="net ver" title="SatNOGS Station Kit version${V.latest ? ' (up to date)' : ''}">v${esc(V.kit)}</span>` : '')
         + (satUpd ? ` <span class="net update" data-go="satnote" title="Newer SatNOGS software is available: click for details">${S.dev_update ? 'SatNOGS dev update' : 'SatNOGS update'}</span>` : '')
-        + (S.trouble ? ` <span class="net offline" data-go="satnote" title="The client isn't running properly on the chosen version">Client problem</span>` : '');
+        + (S.trouble ? ` <span class="net offline" data-go="satnote" title="The client isn't running properly on the chosen version">Client problem</span>` : '')
+        + (!satUpd && !S.trouble && S.dev_available ? ` <span class="net ver" data-go="health" title="Development build ${esc(S.dev_available)} is published. For testing only: choose it in Settings > SatNOGS software if you want to try it.">Dev build available</span>` : '');
       $('verpill').querySelectorAll('[data-go]').forEach(el => el.onclick = () => $(el.dataset.go).scrollIntoView({behavior: 'smooth', block: 'center'}));
       $('satnote').hidden = !(satUpd || S.trouble);
       let sn = '';
@@ -2264,7 +2317,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.12.23"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.12.24"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -2623,7 +2676,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.12.23"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.12.24"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 

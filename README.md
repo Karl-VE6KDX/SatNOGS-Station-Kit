@@ -91,6 +91,7 @@ The SatNOGS image uses cloud-init, which reads files from the boot partition. Ra
 
 - Raspberry Pi 4 Model B with the SatNOGS stable image (64-bit), December 2026, RTL-SDR, fixed antenna (new station from the wizard and first-boot installer).
 - Raspberry Pi 3 Model B (station 1920) with the SatNOGS stable image, December 2026, RTL-SDR, VHF dipole array, added to an existing station with `install.sh`. The dashboard, Scheduler and grader all run fine on it; LRPT weather-satellite passes can be too heavy for a Pi 3, so leave those to a Pi 4.
+- Raspberry Pi 4 with an Airspy Mini on SatNOGS client 2.2-695 (station 342, reported by EA5WA, who also found and reported the busy-station pass-list bug fixed in 2026.12.24).
 - Reports from Pi 5 and other SDRs are very welcome. Please open an issue with what worked or didn't.
 
 ## Never commit secrets
