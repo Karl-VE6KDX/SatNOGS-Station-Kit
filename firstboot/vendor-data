@@ -51,11 +51,11 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.12.22"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.12.23"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
-                    "roles%2Fsatnogs%2Fdefaults%2Fmain.yml/raw?ref=master")
+                    "roles%2Fsatnogs%2Fdefaults%2Fmain.yml/raw?ref=stable")
     SATNOGS_HUB = "https://hub.docker.com/v2/repositories/librespace/satnogs-client/tags?page_size=50&ordering=last_updated"
     PORT = int(os.environ.get("DASH_PORT", "8080"))
     BIND = os.environ.get("DASH_BIND", "0.0.0.0")
@@ -472,13 +472,17 @@ bootcmd:
         ("satnogs_artifacts_enabled", "Upload artifacts (raw waterfall data)", "bool", "Artifacts", "Needs the SatNOGS DB token"),
         ("satnogs_artifacts_api_token", "SatNOGS DB API token", "token", "Artifacts", "db.satnogs.org: avatar, Settings, API Token"),
         ("satnogs_keep_artifacts", "Keep artifact files on the station", "bool", "Artifacts", ""),
+        ("docker_satnogs_client_image", "SatNOGS client version", "image", "SatNOGS software",
+         "Same as satnogs-setup > Advanced > Development > DOCKER_SATNOGS_CLIENT_IMAGE"),
     ]
+    CLIENT_KEY = "docker_satnogs_client_image"
     KINDS = {f[0]: f[2] for f in FIELDS}
     PATTERNS = {
         "int": r"\d{1,6}", "num": r"-?\d+(\.\d+)?", "rate": r"\d+(\.\d+)?([eE]\d+)?",
         "token": r"[0-9a-fA-F]{40}", "device": r"[A-Za-z0-9_=,.:/ -]{1,120}",
         "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+|\d{1,6}",
         "port": r"[A-Za-z0-9_.:/-]{1,120}", "opts": r"[A-Za-z0-9_.:/= -]{1,200}",
+        "image": r"librespace/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}",
     }
     RANGES = {"satnogs_station_lat": (-90, 90), "satnogs_station_lon": (-180, 180),
               "satnogs_station_elev": (-500, 9000)}
@@ -598,6 +602,10 @@ bootcmd:
                 f["value"] = as_bool(vals.get(k, "false"))
             else:
                 f["value"] = vals.get(k, "")
+            if kind == "image":
+                f["stable"] = (latest.get("pins") or {}).get("librespace/satnogs-client")
+                f["dev"] = latest.get("hub_dev")
+                f["choices"] = latest.get("hub_tags") or []
             fields.append(f)
         other = sorted(k for k in vals if k not in KINDS and not re.search(r"token|pass|secret|api_key|private", k))
         return {"fields": fields, "other_keys": other, "backups": backups()[:10], "apply": apply_state()}
@@ -639,8 +647,8 @@ bootcmd:
         return True
 
 
-    def pass_now(sid):
-        """(busy, reason). Busy if an observation is running or starts within 5 minutes."""
+    def pass_now(sid, ahead=300):
+        """(busy, reason). Busy if an observation is running or starts within `ahead` seconds."""
         try:
             ups = upcoming(sid)
         except Exception as e:
@@ -648,8 +656,9 @@ bootcmd:
         now = time.time()
         for p in ups:
             s, e = iso_s(p.get("start")), iso_s(p.get("end"))
-            if s and e and s - 300 < now < e:
-                return True, "%s pass %s" % (p.get("sat") or "a", "in progress" if s <= now else "starts in under 5 minutes")
+            if s and e and s - ahead < now < e:
+                return True, "%s pass %s" % (p.get("sat") or "a", "in progress" if s <= now
+                                              else "starts in under %d minutes" % (ahead // 60))
         return False, ""
 
 
@@ -1218,7 +1227,7 @@ bootcmd:
 
 
     # ---------- versions ----------
-    latest = {"version": None, "checked": 0, "error": None, "pins": {}, "hub": None}
+    latest = {"version": None, "checked": 0, "error": None, "pins": {}, "hub": None, "hub_dev": None, "hub_tags": []}
     latest_lock = threading.Lock()
 
 
@@ -1238,9 +1247,14 @@ bootcmd:
             return None
 
 
+    STABLE_TAG = r"\d+(?:\.\d+)+(?:-\d+)?"            # 2.1.4-694, 2.2
+    DEV_TAG = r"\d+(?:\.\d+)+-unstable(?:-\d+)?"      # 2.2-unstable-695
+
+
     def tag_key(tag):
-        """Sort key for image tags like 2.1.4-694 or 2.2 (a build number sorts above none)."""
-        m = re.fullmatch(r"(\d+(?:\.\d+)*)(?:-(\d+))?", tag or "")
+        """Sort key for image tags like 2.1.4-694, 2.2 or 2.2-unstable-695
+        (a build number sorts above none)."""
+        m = re.fullmatch(r"(\d+(?:\.\d+)*)(?:-unstable)?(?:-(\d+))?", tag or "")
         return (vtuple(m.group(1)), int(m.group(2) or -1)) if m else ((), -1)
 
 
@@ -1261,9 +1275,15 @@ bootcmd:
             req = urllib.request.Request(SATNOGS_HUB, headers=UA)
             with urllib.request.urlopen(req, timeout=15) as r:
                 tags = [t.get("name", "") for t in json.load(r).get("results", [])]
-            stable = [t for t in tags if re.fullmatch(r"\d+(?:\.\d+)+(?:-\d+)?", t)]
+            stable = [t for t in tags if re.fullmatch(STABLE_TAG, t)]
+            dev = [t for t in tags if re.fullmatch(DEV_TAG, t) and re.search(r"-\d+$", t)]
             if stable:
                 latest["hub"] = max(stable, key=tag_key)
+            if dev:
+                latest["hub_dev"] = max(dev, key=tag_key)
+            # versions offered in Settings: newest first, builds with a number only
+            pick = [t for t in stable + dev if re.search(r"-\d+$", t)]
+            latest["hub_tags"] = sorted(set(pick), key=lambda t: (tag_key(t), "unstable" not in t), reverse=True)[:12]
         except Exception:
             pass
 
@@ -1309,17 +1329,32 @@ bootcmd:
         v["update"] = behind
         # SatNOGS's own software: compare running images with what satnogs-setup would install
         pins, sat = latest.get("pins") or {}, {"behind": [], "client": None}
-        for c in (cached("health", 20, health).get("containers") or []):
+        hl = cached("health", 20, health)
+        override = (read_config()[0].get(CLIENT_KEY) or "").strip()
+        otag = override.rpartition(":")[2] if override else ""
+        sat["track"] = "development" if "unstable" in otag else "fixed" if override else "stable"
+        sat["chosen"] = otag
+        for c in (hl.get("containers") or []):
             repo, _, tag = c.get("image", "").rpartition(":")
-            if repo in pins:
-                if repo.endswith("/satnogs-client"):
-                    sat["client"] = {"running": tag, "pinned": pins[repo]}
-                if tag != pins[repo] and tag_key(pins[repo]) > tag_key(tag) \
-                        and not any(b["image"] == repo for b in sat["behind"]):
-                    sat["behind"].append({"image": repo, "running": tag, "pinned": pins[repo]})
+            if repo.endswith("/satnogs-client"):
+                sat["client"] = {"running": tag, "pinned": pins.get(repo)}
+                if sat["track"] == "development" and latest.get("hub_dev") \
+                        and tag_key(latest["hub_dev"]) > tag_key(tag):
+                    sat["dev_update"] = {"running": tag, "newest": latest["hub_dev"]}
+                if sat["track"] != "stable":
+                    continue                      # an image chosen in Settings: SatNOGS setup's pin doesn't apply
+            if repo in pins and tag != pins[repo] and tag_key(pins[repo]) > tag_key(tag) \
+                    and not any(b["image"] == repo for b in sat["behind"]):
+                sat["behind"].append({"image": repo, "running": tag, "pinned": pins[repo]})
         cl = sat["client"]
-        if cl and latest.get("hub") and tag_key(latest["hub"]) > tag_key(cl["pinned"]):
+        if cl and cl.get("pinned") and latest.get("hub") and tag_key(latest["hub"]) > tag_key(cl["pinned"]):
             sat["published"] = latest["hub"]       # on Docker Hub, but SatNOGS setup doesn't install it yet
+        if sat["track"] == "stable" and latest.get("hub_dev") and cl and tag_key(latest["hub_dev"]) > tag_key(cl["running"]):
+            sat["dev_available"] = latest["hub_dev"]
+        # a chosen version that won't run: offer the way back
+        st = hl.get("client") or {}
+        if override and (st.get("state") not in (None, "running") or (st.get("restarts") or 0) >= 3):
+            sat["trouble"] = True
         sat["checked"] = bool(pins)
         v["satnogs"] = sat
         v["command"] = "curl -fLO %s/install.sh && sudo sh install.sh%s" % (KIT_REPO, "" if "grader" in v else " --dashboard")
@@ -1433,9 +1468,13 @@ bootcmd:
                 if apply_state()["running"]:
                     return self.send(409, {"error": "An apply is already running."})
                 if not body.get("force"):
-                    busy, why = pass_now(station_id())
+                    img_change = path == "/api/settings" and CLIENT_KEY in (body.get("changes") or {})
+                    busy, why = pass_now(station_id(), 1800 if img_change else 300)
                     if busy:
-                        return self.send(409, {"error": "Not now: " + why + ". Applying restarts the client and would spoil it.", "can_force": False})
+                        return self.send(409, {"error": "Not now: " + why + ". " + (
+                            "A version change downloads the new client first (it can take 10-20 minutes), then restarts it; "
+                            "wait until there's a 30-minute gap before the next pass." if img_change else
+                            "Applying restarts the client and would spoil it."), "can_force": False})
                     if busy is None:
                         return self.send(409, {"error": "Couldn't check for a pass in progress: " + why + ".", "can_force": True})
                 if path == "/api/settings":
@@ -1696,7 +1735,7 @@ bootcmd:
         <div class="card"><h2>Other settings in config.yml</h2><p class="sub" id="other"></p></div>
         <div class="bar2 sticky"><button type="button" id="review" class="primary">Review changes</button><span id="emsg" class="bad"></span></div>
         <div id="diff" class="card" hidden><h2>About to change</h2><ul id="difflist"></ul>
-          <p class="sub">Applying restarts the SatNOGS client for a few seconds. The old settings are saved, so Undo can put them back.</p>
+          <p class="sub" id="diffnote">Applying restarts the SatNOGS client for a few seconds. The old settings are saved, so Undo can put them back.</p>
           <button type="button" id="go" class="primary">Apply now</button> <button type="button" id="cancel">Cancel</button>
           <label class="chk" id="forcebox" hidden><input type="checkbox" id="force"> I've checked no observation is running</label></div>
         <div id="applybox" class="card" hidden><h2>Applying</h2><div id="astatus"></div><pre id="alog"></pre></div>
@@ -1754,9 +1793,13 @@ bootcmd:
       if (img) {
         const cl = S.client;
         let extra = '';
-        if (S.behind && S.behind.length) extra = ' <span class="warn">SatNOGS update available</span>';
-        else if (cl && cl.running === cl.pinned) extra = ' <span class="sub">(latest SatNOGS setup version)</span>';
-        if (S.published) extra += `<div class="sub">${esc(S.published)} is published on Docker Hub, but SatNOGS's setup doesn't install it yet</div>`;
+        if (S.track === 'development') extra = S.dev_update ? ' <span class="warn">(Development: newer build available)</span>' : ' <span class="warn">(Development)</span>' + (S.checked ? ' <span class="sub">newest build</span>' : '');
+        else if (S.track === 'fixed') extra = ' <span class="sub">(fixed version chosen in Settings)</span>';
+        else if (S.behind && S.behind.length) extra = ' <span class="warn">SatNOGS update available</span>';
+        else if (cl && cl.running === cl.pinned) extra = ' <span class="sub">(Stable: latest SatNOGS setup version)</span>';
+        if (S.trouble) extra += `<div class="bad">The client isn't running properly on this version. Settings > SatNOGS software > choose Stable and apply to go back.</div>`;
+        if (S.track === 'stable' && S.published) extra += `<div class="sub">${esc(S.published)} is published on Docker Hub, but SatNOGS's setup doesn't install it yet</div>`;
+        if (S.dev_available) extra += `<div class="sub">Development build ${esc(S.dev_available)} is available: Settings > SatNOGS software</div>`;
         rows.push(['Client image', esc(img.image.replace(/^librespace\/satnogs-client:/, '')) + extra]);
       }
       if (st.status === 'Offline' && st.is_connected === true && st.is_available === false)
@@ -1785,15 +1828,20 @@ bootcmd:
       }
       $('health').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
       const upd = V.update && V.update.length;
-      const satUpd = S.behind && S.behind.length;
+      const satUpd = (S.behind && S.behind.length) || S.dev_update;
       $('verpill').innerHTML = (upd ? `<span class="net update" data-go="updnote" title="Station Kit version ${esc(V.latest)} is available: click for the update command">Update available</span>`
         : V.kit ? `<span class="net ver" title="SatNOGS Station Kit version${V.latest ? ' (up to date)' : ''}">v${esc(V.kit)}</span>` : '')
-        + (satUpd ? ` <span class="net update" data-go="satnote" title="SatNOGS's setup now installs newer software: click for details">SatNOGS update</span>` : '');
+        + (satUpd ? ` <span class="net update" data-go="satnote" title="Newer SatNOGS software is available: click for details">${S.dev_update ? 'SatNOGS dev update' : 'SatNOGS update'}</span>` : '')
+        + (S.trouble ? ` <span class="net offline" data-go="satnote" title="The client isn't running properly on the chosen version">Client problem</span>` : '');
       $('verpill').querySelectorAll('[data-go]').forEach(el => el.onclick = () => $(el.dataset.go).scrollIntoView({behavior: 'smooth', block: 'center'}));
-      $('satnote').hidden = !satUpd;
-      if (satUpd) $('satnote').innerHTML = `<b>SatNOGS update available:</b> SatNOGS's setup tool now installs `
+      $('satnote').hidden = !(satUpd || S.trouble);
+      let sn = '';
+      if (S.trouble) sn += `<b>Client problem:</b> the SatNOGS client keeps stopping on the version chosen in Settings (${esc(S.chosen)}). To go back: Settings > SatNOGS software > <b>Stable</b> > Review > Apply.<br>`;
+      if (S.dev_update) sn += `<b>SatNOGS dev update:</b> development build <b>${esc(S.dev_update.newest)}</b> is available (this station runs ${esc(S.dev_update.running)}). To update: Settings > SatNOGS software > <b>Development</b> > Review > Apply, between passes.`;
+      else if (S.behind && S.behind.length) sn += `<b>SatNOGS update available:</b> SatNOGS's setup tool now installs `
         + S.behind.map(b => `${esc(b.image.replace(/^librespace\//, ''))} <b>${esc(b.pinned)}</b> (this station runs ${esc(b.running)})`).join(', ')
         + `. To update, log in to this Pi with PuTTY, run <code>sudo satnogs-setup</code>, choose <b>Update</b>, then <b>Apply</b>. Do it between passes, and read the release notes on community.libre.space first.`;
+      if (sn) $('satnote').innerHTML = sn;
       $('updnote').hidden = !upd;
       if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
 
@@ -1835,7 +1883,7 @@ bootcmd:
 
     // ---------- settings ----------
     const post = (u, b) => fetch(u, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Dash': '1'}, body: JSON.stringify(b || {})}).then(async r => ({ok: r.ok, status: r.status, j: await r.json().catch(() => ({}))}));
-    const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/};
+    const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/, image: /^librespace\/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/};
     const PRESETS = [['', 'SDR presets…'], ['rtl', 'RTL-SDR', 'driver=rtlsdr', '2.048e6', 'RX', '42'], ['rtl3', 'RTL-SDR on a Pi 3', 'driver=rtlsdr', '1.024e6', 'RX', '42'], ['airspyr2', 'Airspy R2', 'driver=airspy', '2.5e6', '', '43'], ['airspymini', 'Airspy Mini', 'driver=airspy', '3e6', '', '43'], ['lime', 'LimeSDR Mini', 'driver=lime', '2.048e6', 'LNAW', '20'], ['pluto', 'PlutoSDR', 'driver=plutosdr', '2e6', 'A_BALANCED', '50'], ['sdrplay', 'SDRplay', 'driver=sdrplay', '2e6', 'Tuner 1 50 ohm', '34'], ['usrp', 'USRP B200/B210', 'driver=uhd', '2e6', 'RX2', '50']];
     let S = null, applyTimer = null;
     function showTab(name) {
@@ -1905,7 +1953,7 @@ bootcmd:
       S.fields.forEach(f => (groups[f.group] = groups[f.group] || []).push(f));
       $('groups').innerHTML = Object.entries(groups).map(([g, fs]) => `<div class="card"><h2>${esc(g)}</h2>`
         + (g === 'Radio' ? `<label>Fill in from a preset<select id="preset">${PRESETS.map(p => `<option value="${p[0]}">${esc(p[1])}</option>`).join('')}</select></label>` : '')
-        + fs.map(f => f.kind === 'bool'
+        + fs.map(f => f.kind === 'image' ? imageField(f) : f.kind === 'bool'
           ? `<label class="chk"><input type="checkbox" data-k="${f.key}" ${f.value ? 'checked' : ''}> ${esc(f.label)}</label>${f.help ? '<small class="sub">' + esc(f.help) + '</small>' : ''}`
           : `<label for="f_${f.key}">${esc(f.label)}<small>${esc(f.help)}</small></label>`
             + (f.kind === 'token'
@@ -1917,8 +1965,27 @@ bootcmd:
         [['satnogs_soapy_rx_device', p[2]], ['satnogs_rx_samp_rate', p[3]], ['satnogs_antenna', p[4]], ['satnogs_rf_gain', p[5]]].forEach(([k, v]) => { const i = document.querySelector(`[data-k="${k}"]`); if (i) i.value = v; });
         $('emsg').textContent = 'Preset filled in device, sample rate, antenna and gain. Check the gain suits your setup before applying.';
       });
+      const img = document.querySelector('[data-k="docker_satnogs_client_image"]');
+      if (img) { img.addEventListener('change', imageNote); imageNote(); }
       const rot = document.querySelector('[data-k="satnogs_rot_enabled"]'), hl = document.querySelector('[data-k="hamlib_utils_rot_enabled"]');
       if (rot && hl) rot.addEventListener('change', () => { hl.checked = rot.checked; });
+    }
+    const IMG = 'librespace/satnogs-client:';
+    function imageField(f) {
+      const cur = f.value || '', opts = [['', 'Stable: what SatNOGS setup installs' + (f.stable ? ' (' + f.stable + ')' : '')]];
+      if (f.dev) opts.push([IMG + f.dev, 'Development: newest test build (' + f.dev + ')']);
+      (f.choices || []).forEach(t => { if (t !== f.dev) opts.push([IMG + t, (t.includes('unstable') ? 'Development build ' : 'Release ') + t]); });
+      if (cur && !opts.some(o => o[0] === cur)) opts.push([cur, 'Current choice: ' + cur.replace(IMG, '')]);
+      return `<label for="f_${f.key}">${esc(f.label)}<small>${esc(f.help)}</small></label>`
+        + `<select id="f_${f.key}" data-k="${f.key}">${opts.map(o => `<option value="${esc(o[0])}" ${o[0] === cur ? 'selected' : ''}>${esc(o[1])}</option>`).join('')}</select>`
+        + `<div class="ferr" id="e_${f.key}"></div><p class="small" id="imgnote"></p>`;
+    }
+    function imageNote() {
+      const v = document.querySelector('[data-k="docker_satnogs_client_image"]').value;
+      $('imgnote').className = 'small ' + (v.includes('unstable') ? 'warn' : 'sub');
+      $('imgnote').textContent = !v ? 'The station follows SatNOGS\'s normal updates (sudo satnogs-setup > Update).'
+        : v.includes('unstable') ? 'Development builds are for testing and can break observations. If the client keeps stopping, choose Stable here again. Applying downloads about 1 GB; on a Pi 3 that can take 10-20 minutes.'
+        : 'The station stays on this release until you change it here; SatNOGS setup updates won\'t change it. Applying may download about 1 GB.';
     }
     function changes() {
       const ch = {}, errs = {};
@@ -1944,9 +2011,13 @@ bootcmd:
       if (!keys.length) { $('emsg').textContent = 'Nothing changed yet.'; return; }
       $('emsg').textContent = '';
       $('difflist').innerHTML = keys.map(k => { const f = S.fields.find(x => x.key === k);
-        const from = f.kind === 'token' ? (f.set ? '(set)' : '(not set)') : f.kind === 'bool' ? (f.value ? 'on' : 'off') : (f.value || '(empty)');
-        const to = f.kind === 'token' ? '(new token)' : f.kind === 'bool' ? (ch[k] ? 'on' : 'off') : (ch[k] || '(removed)');
+        const imgTxt = v => v ? v.replace(IMG, '') : 'Stable (SatNOGS setup default)';
+        const from = f.kind === 'image' ? imgTxt(f.value) : f.kind === 'token' ? (f.set ? '(set)' : '(not set)') : f.kind === 'bool' ? (f.value ? 'on' : 'off') : (f.value || '(empty)');
+        const to = f.kind === 'image' ? imgTxt(ch[k]) : f.kind === 'token' ? '(new token)' : f.kind === 'bool' ? (ch[k] ? 'on' : 'off') : (ch[k] || '(removed)');
         return `<li><span class="chg">${esc(f.label)}</span>: ${esc(from)} → ${esc(to)}</li>`; }).join('');
+      $('diffnote').textContent = keys.includes('docker_satnogs_client_image')
+        ? 'Applying first downloads the chosen SatNOGS client (about 1 GB; 10-20 minutes on a Pi 3), then restarts the client with it. This needs a 30-minute gap before the next pass. The old settings are saved, so Undo can put them back.'
+        : 'Applying restarts the SatNOGS client for a few seconds. The old settings are saved, so Undo can put them back.';
       $('diff').hidden = false; $('forcebox').hidden = true; $('force').checked = false; $('diff').scrollIntoView({behavior: 'smooth'});
     });
     $('cancel').addEventListener('click', () => { $('diff').hidden = true; });
@@ -2193,7 +2264,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.12.22"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.12.23"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -2552,7 +2623,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.12.22"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.12.23"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 
