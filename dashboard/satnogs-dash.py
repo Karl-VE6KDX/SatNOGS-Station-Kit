@@ -27,8 +27,12 @@ import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.12.20"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.12.22"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
+# The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
+SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
+                "roles%2Fsatnogs%2Fdefaults%2Fmain.yml/raw?ref=master")
+SATNOGS_HUB = "https://hub.docker.com/v2/repositories/librespace/satnogs-client/tags?page_size=50&ordering=last_updated"
 PORT = int(os.environ.get("DASH_PORT", "8080"))
 BIND = os.environ.get("DASH_BIND", "0.0.0.0")
 BIND_ROOT = os.environ.get("DASH_BINDMOUNTS", "/var/lib/docker-bindmounts")
@@ -1190,7 +1194,7 @@ def mqtt_test(v):
 
 
 # ---------- versions ----------
-latest = {"version": None, "checked": 0, "error": None}
+latest = {"version": None, "checked": 0, "error": None, "pins": {}, "hub": None}
 latest_lock = threading.Lock()
 
 
@@ -1210,11 +1214,43 @@ def file_version(path):
         return None
 
 
+def tag_key(tag):
+    """Sort key for image tags like 2.1.4-694 or 2.2 (a build number sorts above none)."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)(?:-(\d+))?", tag or "")
+    return (vtuple(m.group(1)), int(m.group(2) or -1)) if m else ((), -1)
+
+
+def check_satnogs():
+    """What SatNOGS's setup tool pins, and the newest stable client image on Docker Hub."""
+    try:
+        req = urllib.request.Request(SATNOGS_PINS, headers=UA)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            text = r.read(20000).decode("utf-8", "replace")
+        pins = {}
+        for m in re.finditer(r"^docker_\w+_image:\s*['\"]?([\w./-]+):([\w.-]+)['\"]?\s*$", text, re.M):
+            pins.setdefault(m.group(1), m.group(2))
+        if pins:
+            latest["pins"] = pins
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(SATNOGS_HUB, headers=UA)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            tags = [t.get("name", "") for t in json.load(r).get("results", [])]
+        stable = [t for t in tags if re.fullmatch(r"\d+(?:\.\d+)+(?:-\d+)?", t)]
+        if stable:
+            latest["hub"] = max(stable, key=tag_key)
+    except Exception:
+        pass
+
+
 def check_latest():
-    """Once a day, read VERSION from the kit's GitHub repo. Failures stay quiet."""
+    """Once a day, read VERSION from the kit's GitHub repo and SatNOGS's current versions.
+    Failures stay quiet."""
     if time.time() - latest["checked"] < 24 * 3600:
         return
     latest["checked"] = time.time()
+    check_satnogs()
     try:
         req = urllib.request.Request(KIT_REPO + "/VERSION", headers=UA)
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -1247,6 +1283,21 @@ def versions():
     if "grader" in v and v["latest"] and (not v["grader"] or vtuple(v["latest"]) > vtuple(v["grader"])):
         behind.append("grader")
     v["update"] = behind
+    # SatNOGS's own software: compare running images with what satnogs-setup would install
+    pins, sat = latest.get("pins") or {}, {"behind": [], "client": None}
+    for c in (cached("health", 20, health).get("containers") or []):
+        repo, _, tag = c.get("image", "").rpartition(":")
+        if repo in pins:
+            if repo.endswith("/satnogs-client"):
+                sat["client"] = {"running": tag, "pinned": pins[repo]}
+            if tag != pins[repo] and tag_key(pins[repo]) > tag_key(tag) \
+                    and not any(b["image"] == repo for b in sat["behind"]):
+                sat["behind"].append({"image": repo, "running": tag, "pinned": pins[repo]})
+    cl = sat["client"]
+    if cl and latest.get("hub") and tag_key(latest["hub"]) > tag_key(cl["pinned"]):
+        sat["published"] = latest["hub"]       # on Docker Hub, but SatNOGS setup doesn't install it yet
+    sat["checked"] = bool(pins)
+    v["satnogs"] = sat
     v["command"] = "curl -fLO %s/install.sh && sudo sh install.sh%s" % (KIT_REPO, "" if "grader" in v else " --dashboard")
     return v
 
@@ -1521,6 +1572,7 @@ button.mini{padding:3px 10px;font-size:13px}tr.clash td{background:color-mix(in 
 <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
 <div id="stale" class="stale" hidden></div>
 <div id="updnote" class="stale" hidden></div>
+<div id="satnote" class="stale" hidden></div>
 <main id="dash">
 <div class="wide grid2"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
 <section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section></div>
@@ -1674,7 +1726,15 @@ function render() {
   if (h.uptime_s != null) rows.push(['Uptime', Math.floor(h.uptime_s / 86400) + ' d ' + Math.floor(h.uptime_s % 86400 / 3600) + ' h']);
   if (h.client) rows.push(['Client', h.client.state === 'running' && !h.client.restarts ? '<span class="ok">running</span>' : `<span class="bad">${esc(h.client.state)}, ${h.client.restarts} restarts</span>`]);
   const img = (h.containers || []).find(c => c.name === 'satnogs_satnogs-client');
-  if (img) rows.push(['Client image', esc(img.image.replace(/^librespace\/satnogs-client:/, ''))]);
+  const S = (data.versions || {}).satnogs || {};
+  if (img) {
+    const cl = S.client;
+    let extra = '';
+    if (S.behind && S.behind.length) extra = ' <span class="warn">SatNOGS update available</span>';
+    else if (cl && cl.running === cl.pinned) extra = ' <span class="sub">(latest SatNOGS setup version)</span>';
+    if (S.published) extra += `<div class="sub">${esc(S.published)} is published on Docker Hub, but SatNOGS's setup doesn't install it yet</div>`;
+    rows.push(['Client image', esc(img.image.replace(/^librespace\/satnogs-client:/, '')) + extra]);
+  }
   if (st.status === 'Offline' && st.is_connected === true && st.is_available === false)
     rows.push(['SatNOGS', '<span class="warn">Connected, but <b>Available</b> is unticked on the station\'s SatNOGS page: observations you schedule still run, but other SatNOGS users can\'t schedule on it.</span>']);
   if (st.client_version || st.last_seen) rows.push(['SatNOGS sees', esc(st.client_version || '?') + (st.last_seen ? ', last heard ' + esc(fmtT(st.last_seen)) : ', never heard from')]);
@@ -1701,10 +1761,15 @@ function render() {
   }
   $('health').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
   const upd = V.update && V.update.length;
-  $('verpill').innerHTML = upd ? `<span class="net update" title="Version ${esc(V.latest)} is available: click for the update command">Update available</span>`
-    : V.kit ? `<span class="net ver" title="SatNOGS Station Kit version${V.latest ? ' (up to date)' : ''}">v${esc(V.kit)}</span>` : '';
-  const up = $('verpill').querySelector('.update');
-  if (up) up.onclick = () => $('updnote').scrollIntoView({behavior: 'smooth', block: 'center'});
+  const satUpd = S.behind && S.behind.length;
+  $('verpill').innerHTML = (upd ? `<span class="net update" data-go="updnote" title="Station Kit version ${esc(V.latest)} is available: click for the update command">Update available</span>`
+    : V.kit ? `<span class="net ver" title="SatNOGS Station Kit version${V.latest ? ' (up to date)' : ''}">v${esc(V.kit)}</span>` : '')
+    + (satUpd ? ` <span class="net update" data-go="satnote" title="SatNOGS's setup now installs newer software: click for details">SatNOGS update</span>` : '');
+  $('verpill').querySelectorAll('[data-go]').forEach(el => el.onclick = () => $(el.dataset.go).scrollIntoView({behavior: 'smooth', block: 'center'}));
+  $('satnote').hidden = !satUpd;
+  if (satUpd) $('satnote').innerHTML = `<b>SatNOGS update available:</b> SatNOGS's setup tool now installs `
+    + S.behind.map(b => `${esc(b.image.replace(/^librespace\//, ''))} <b>${esc(b.pinned)}</b> (this station runs ${esc(b.running)})`).join(', ')
+    + `. To update, log in to this Pi with PuTTY, run <code>sudo satnogs-setup</code>, choose <b>Update</b>, then <b>Apply</b>. Do it between passes, and read the release notes on community.libre.space first.`;
   $('updnote').hidden = !upd;
   if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
 
