@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.12.24"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.12.26"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -108,6 +108,10 @@ bootcmd:
             raise RuntimeError("SatNOGS asked us to slow down; next try %s" %
                                time.strftime("%H:%M", time.localtime(net["backoff_until"])))
         hdrs = dict(UA)
+        nettok = net_token()
+        if nettok and url.startswith(API + "/"):
+            # SatNOGS Network allows 240 requests/hour with a token, only 60 without
+            hdrs["Authorization"] = "Token " + nettok
         if fresh:
             # SatNOGS answers carry cache-control max-age=3600, so a CDN can hand back an
             # hour-old copy. For live data (station status, upcoming passes) ask for a
@@ -138,6 +142,13 @@ bootcmd:
                 raise RuntimeError("unexpected next-page link from SatNOGS")
             return data, nxt
         return data
+
+
+    def net_token():
+        try:
+            return (read_config()[0].get("satnogs_api_token") or "").strip()
+        except Exception:
+            return ""
 
 
     def fetch_all(url, fresh=False, max_pages=40):
@@ -251,7 +262,7 @@ bootcmd:
     last_lookup = [0.0]
 
 
-    def obs_details(ids, budget=5):
+    def obs_details(ids, budget=2):
         """Fill in satellite, mode and timing for graded observations (a few per request)."""
         if time.time() - last_lookup[0] < 60:
             return
@@ -400,7 +411,7 @@ bootcmd:
         return {
             "now": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "station_id": sid,
-            "station": cached("station", 60, lambda: station_info(sid)) if sid else None,
+            "station": cached("station", 300, lambda: station_info(sid)) if sid else None,
             "health": cached("health", 20, health),
             "grader": cached("grader", 15, grader_status),
             "versions": versions(),
@@ -717,13 +728,13 @@ bootcmd:
     DB = "https://db.satnogs.org/api"
     NET = "https://network.satnogs.org/api"
     SCHED_FILE = STATE + "/scheduler.json"
-    sched = {"busy": False, "what": "", "found": None, "found_at": None, "error": None,
-             "log": [], "last_auto": None}
+    sched = {"busy": False, "what": "", "found": None, "found_at": None, "found_station": None,
+             "error": None, "log": [], "last_auto": None}
     sched_cfg_lock = threading.Lock()
 
 
     def sched_cfg():
-        d = {"auto": False, "hours": 2, "min_el": 20, "priorities": []}
+        d = {"auto": False, "hours": 2, "min_el": 20, "priorities": [], "favs": [], "guard_find": None}
         try:
             d.update(json.load(open(SCHED_FILE)))
         except Exception:
@@ -792,21 +803,101 @@ bootcmd:
         return data
 
 
+    def meta_of(d):
+        """What the pass finder needs from a SatNOGS station record."""
+        return {"id": d.get("id"), "name": d.get("name") or "", "owner": d.get("owner") or "",
+                "lat": d["lat"], "lon": d["lng"], "alt": d.get("altitude") or 0,
+                "min_horizon": d.get("min_horizon") or 0, "min_culmination": d.get("min_culmination") or 0,
+                "antennas": [[a["frequency"], a["frequency_max"]] for a in d.get("antenna", [])
+                             if a.get("frequency") and a.get("frequency_max")]}
+
+
     def station_meta(sid):
         def get():
-            st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid))
+            st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid), net_token() or None)
             if st != 200 or not d:
                 raise RuntimeError("couldn't read station %s from SatNOGS Network" % sid)
-            d = d[0]
-            return {"lat": d["lat"], "lon": d["lng"], "alt": d.get("altitude") or 0,
-                    "min_horizon": d.get("min_horizon") or 0, "min_culmination": d.get("min_culmination") or 0,
-                    "antennas": [[a["frequency"], a["frequency_max"]] for a in d.get("antenna", [])]}
-        return cached("station_meta", 3600, get)
+            return meta_of(d[0])
+        return cached("station_meta:%s" % sid, 3600, get)
 
 
-    def candidates():
+    def green_stations():
+        """Stations other SatNOGS users may schedule on: online, available, not testing.
+        One request for all of them (about 300 stations, ~280 KB), kept for 30 minutes."""
+        def get():
+            d = fetch_json(NET + "/stations/?format=json&status=online")
+            if not isinstance(d, list):
+                raise RuntimeError("SatNOGS sent an unexpected station list")
+            out = []
+            for x in d:
+                if x.get("status") != "Online" or not x.get("is_available") or x.get("testing"):
+                    continue
+                try:
+                    m = meta_of(x)
+                except (KeyError, TypeError):
+                    continue
+                if not m["antennas"]:
+                    continue
+                m.update(future=x.get("future_observations") or 0, target=x.get("target_utilization"),
+                         success=x.get("success_rate"), qth=x.get("qthlocator") or "")
+                out.append(m)
+            return out
+        v = cached("green_stations", 1800, get)
+        if isinstance(v, dict) and v.get("error"):
+            raise RuntimeError(v["error"])
+        return v
+
+
+    def km_between(a, b):
+        la1, lo1, la2, lo2 = map(math.radians, (a["lat"], a["lon"], b["lat"], b["lon"]))
+        h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+        return 6371.0 * 2 * math.asin(min(1.0, math.sqrt(h)))
+
+
+    def band_names(ants):
+        names = []
+        for lo, hi in ants:
+            for nm, a, b in (("VHF", 30e6, 300e6), ("UHF", 300e6, 1e9), ("L", 1e9, 2e9), ("S", 2e9, 4e9), ("X", 8e9, 12e9)):
+                if lo < b and hi > a and nm not in names:
+                    names.append(nm)
+        return "/".join(names)
+
+
+    def other_station(sid):
+        """A station you may schedule on, from the green list, or an error explaining why not."""
+        for m in green_stations():
+            if str(m["id"]) == str(sid):
+                return m
+        raise RuntimeError("Station %s isn't available for scheduling right now: SatNOGS only allows "
+                           "stations that are online, available and not in testing." % sid)
+
+
+    def sched_stations():
+        """The drop-down: green stations (favourites first), with distance and bands."""
+        me = station_meta(station_id())
+        if isinstance(me, dict) and me.get("error"):
+            raise RuntimeError(me["error"])
+        green = green_stations()
+        favs = [int(x) for x in sched_cfg().get("favs", [])]
+        rows = []
+        for m in green:
+            if str(m["id"]) == str(station_id()):
+                continue
+            rows.append({"id": m["id"], "name": m["name"], "owner": m["owner"], "km": round(km_between(me, m)),
+                         "bands": band_names(m["antennas"]), "future": m["future"], "target": m["target"],
+                         "success": m["success"], "qth": m["qth"], "fav": m["id"] in favs, "mine": m["owner"] == me["owner"]})
+        rows.sort(key=lambda r: (not r["fav"], r["km"]))
+        # SatNOGS: scheduling on other stations needs one of your own stations online (green)
+        can = any(m["owner"] == me["owner"] for m in green) if me["owner"] else True
+        gone = [f for f in favs if not any(r["id"] == f for r in rows)]
+        return {"stations": rows, "me": me["owner"], "can_others": can, "favs_offline": gone}
+
+
+    def candidates(meta=None):
         """Satellites with an active transmitter in the station's antenna range and a TLE."""
-        meta = station_meta(station_id())
+        other = meta is not None
+        if meta is None:
+            meta = station_meta(station_id())
         if isinstance(meta, dict) and meta.get("error"):
             raise RuntimeError(meta["error"])
         tles = {}
@@ -821,10 +912,13 @@ bootcmd:
                 continue
             if not any(lo <= f <= hi for lo, hi in meta["antennas"]):
                 continue
+            fv = bool(x.get("frequency_violation"))
+            if fv and other:
+                continue                      # SatNOGS won't let you schedule these on other people's stations
             s = sats.setdefault(n, {"norad": n, "name": sat_name({"norad_cat_id": n, "tle0": tles[n].get("tle0")}),
                                     "tle": [tles[n]["tle1"], tles[n]["tle2"]], "tx": []})
-            s["tx"].append({"uuid": x["uuid"], "desc": x.get("description") or "", "mode": x.get("mode") or "",
-                            "freq": round(f / 1e6, 3)})
+            s["tx"].append({"uuid": x["uuid"], "desc": ("frequency violator · " if fv else "") + (x.get("description") or ""),
+                            "mode": x.get("mode") or "", "freq": round(f / 1e6, 3), "fv": fv})
         return meta, sats
 
 
@@ -900,6 +994,12 @@ bootcmd:
 
 
     def existing_obs(sid):
+        if str(sid) == str(station_id()):
+            with lock:
+                fresh = time.time() - pass_check["at"] < 60 and pass_check["err"] is None and pass_check["ups"] is not None
+                ups = pass_check["ups"]
+            if fresh:                         # the pass check read the full list seconds ago: reuse it
+                return [(iso_s(o["start"]), iso_s(o["end"])) for o in ups]
         try:
             d = fetch_all("%s/observations/?ground_station=%s&status=future&format=json" % (NET, sid), fresh=True)
         except Exception as e:
@@ -907,14 +1007,15 @@ bootcmd:
         return [(iso_s(o["start"]), iso_s(o["end"])) for o in d]
 
 
-    def compute_passes(hours, min_el, norads=None):
-        meta, sats = candidates()
+    def compute_passes(hours, min_el, norads=None, target=None):
+        """Passes for this station, or for another station `target` (a green_stations() entry)."""
+        meta, sats = candidates(target)
         if norads is not None:
             sats = {n: s for n, s in sats.items() if n in norads}
         obs = _observer(meta["lat"], meta["lon"], meta["alt"])
         now = time.time()
         t0, t1 = now + 10 * 60, now + hours * 3600
-        busy = existing_obs(station_id())
+        busy = existing_obs(target["id"] if target else station_id())
         min_max = max(min_el, meta["min_culmination"])
         found = []
         for n, s in sats.items():
@@ -937,40 +1038,158 @@ bootcmd:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
-    def schedule_obs(items):
-        """items: [{norad, tx, start, end}] -> (ok_count, message)."""
+    OTHER_FILE = STATE + "/other-observations.json"
+    OTHER_MAX_BATCH = 20                  # be a polite guest: at most this many per Schedule click
+
+
+    other_lock = threading.Lock()
+
+
+    def other_record(add=None):
+        with other_lock:
+            try:
+                rec = json.load(open(OTHER_FILE))
+            except Exception:
+                rec = []
+            if add:
+                rec = (add + rec)[:200]
+                os.makedirs(STATE, exist_ok=True)
+                json.dump(rec, open(OTHER_FILE + ".tmp", "w"))
+                os.replace(OTHER_FILE + ".tmp", OTHER_FILE)
+        return rec
+
+
+    FINAL = ("good", "bad", "failed")
+    other_lookup = [0.0]
+
+
+    def other_obs_view():
+        """Observations scheduled from this dashboard on other stations: recent and upcoming.
+        Only finished ones without a final result are looked up (at most 5 every 10 minutes),
+        and each result is saved, so this costs SatNOGS very few requests."""
+        rec = other_record()
+        now = time.time()
+        if now - other_lookup[0] >= 600:
+            other_lookup[0] = now
+            todo = [r for r in rec if r.get("id") and iso_s(r["end"]) < now - 120
+                    and iso_s(r["end"]) > now - 3 * 86400 and r.get("status") not in FINAL][:5]
+            changed = False
+            for r in todo:
+                try:
+                    d = fetch_json("%s/observations/%s/?format=json" % (NET, r["id"]))
+                    r["status"] = d.get("status") or r.get("status") or ""
+                    changed = True
+                except Exception:
+                    break                         # network trouble or rate limit: try later
+            if changed:
+                with other_lock:
+                    os.makedirs(STATE, exist_ok=True)
+                    json.dump(rec, open(OTHER_FILE + ".tmp", "w"))
+                    os.replace(OTHER_FILE + ".tmp", OTHER_FILE)
+        out = []
+        for r in rec:
+            if iso_s(r["end"]) < now - 3 * 86400:
+                continue
+            row = dict(r)
+            if iso_s(r["end"]) > now - 120 and not r.get("status"):
+                row["status"] = "future"
+            out.append(row)
+        return out[:30]
+
+
+    def _why(err):
+        if isinstance(err, dict):
+            return "; ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v) for v in err.values())
+        return str(err)[:200]
+
+
+    def schedule_obs(items, target=None):
+        """items: [{norad, tx, start, end}] -> (ok_count, message). target: another station.
+        SatNOGS refuses a whole batch if one observation isn't allowed (for example a
+        frequency-violator satellite), so after a refusal the rest are sent again: the
+        ones SatNOGS didn't object to as a batch, or, if it gave no per-pass answer,
+        one at a time (at most OTHER_MAX_BATCH of them)."""
         nettok, _ = tokens()
         if not nettok:
             return 0, "No Network API token in this station's settings."
-        sid = int(station_id())
+        sid = int(target["id"]) if target else int(station_id())
+        if target and len(items) > OTHER_MAX_BATCH:
+            return 0, "At most %d observations at a time on someone else's station." % OTHER_MAX_BATCH
+        names = {(p["norad"], p["start"]): p["name"] for p in (sched.get("found") or [])}
+        label = lambda it: "%s at %s UTC" % (names.get((it["norad"], it["start"]), "NORAD %s" % it["norad"]), it["start"][11:16])
         # SatNOGS Network wants "YYYY-MM-DD HH:MM:SS" (UTC), not ISO "…T…Z"
         net_t = lambda t: t.replace("T", " ").rstrip("Z")
-        body = [{"ground_station": sid, "transmitter_uuid": i["tx"], "start": net_t(i["start"]), "end": net_t(i["end"])} for i in items]
-        st, d = http_json(NET + "/observations/", nettok, body)
+
+        def send(batch):
+            body = [{"ground_station": sid, "transmitter_uuid": i["tx"], "start": net_t(i["start"]),
+                     "end": net_t(i["end"])} for i in batch]
+            return http_json(NET + "/observations/", nettok, body)
+
+        done, refused = [], []                 # done: (item, created observation)
+
+        def took(batch, d):
+            made = d if isinstance(d, list) and len(d) == len(batch) else [{}] * len(batch)
+            done.extend(zip(batch, made))
+
+        st, d = send(items)
         if st in (200, 201):
-            n = len(d) if isinstance(d, list) else len(items)
-            with lock:
-                cache.pop("upcoming", None)
-                pass_check["at"] = 0
-            return n, "Scheduled %d observation%s." % (n, "" if n == 1 else "s")
-        # SatNOGS answers with one entry per observation; name the ones it didn't like
-        if isinstance(d, list) and len(d) == len(items):
-            names = {}
-            for p in (sched.get("found") or []):
-                names[(p["norad"], p["start"])] = p["name"]
-            bad = []
-            for it, err in zip(items, d):
-                if err:
-                    why = "; ".join(" ".join(v) if isinstance(v, list) else str(v) for v in err.values())
-                    bad.append("%s at %s UTC: %s" % (names.get((it["norad"], it["start"]), "NORAD %s" % it["norad"]),
-                                                      it["start"][11:16], why))
-            if bad:
-                return 0, "SatNOGS refused, nothing was scheduled. Untick or fix: " + " | ".join(bad)[:600]
-        return 0, "SatNOGS refused (%s): %s" % (st, json.dumps(d)[:400] if not isinstance(d, str) else d[:400])
+            took(items, d)
+        elif isinstance(d, list) and len(d) == len(items):
+            # one answer per observation: drop the refused ones, send the others again
+            ok = [it for it, err in zip(items, d) if not err]
+            refused += [(it, _why(err)) for it, err in zip(items, d) if err]
+            if ok:
+                st2, d2 = send(ok)
+                if st2 in (200, 201):
+                    took(ok, d2)
+                else:
+                    refused += [(it, _why(d2)) for it in ok]
+        elif len(items) > 1 and st in (400, 403):
+            # refused as a whole without saying which: try them one at a time
+            for it in items[:OTHER_MAX_BATCH]:
+                st1, d1 = send([it])
+                if st1 in (200, 201):
+                    took([it], d1)
+                else:
+                    refused.append((it, _why(d1)))
+                time.sleep(0.3)
+            refused += [(it, "not tried: too many to retry one by one") for it in items[OTHER_MAX_BATCH:]]
+        else:
+            refused += [(it, _why(d) if d else "HTTP %s" % st) for it in items]
+        n = len(done)
+        if n:
+            if target:
+                other_record([{"id": (o or {}).get("id"), "station": sid, "station_name": target["name"],
+                               "owner": target["owner"], "norad": it["norad"], "name": names.get((it["norad"], it["start"]), "NORAD %s" % it["norad"]),
+                               "start": it["start"], "end": it["end"]} for it, o in done])
+            else:
+                with lock:
+                    cache.pop("upcoming", None)
+                    pass_check["at"] = 0
+        where = " on station %s (%s)" % (sid, target["name"]) if target else ""
+        msg = "Scheduled %d observation%s%s." % (n, "" if n == 1 else "s", where) if n else "SatNOGS refused, nothing was scheduled%s." % where
+        if refused:
+            msg += " Refused: " + " | ".join("%s: %s" % (label(it), why) for it, why in refused)[:600]
+        return n, msg
+
+
+    def light_pi():
+        """Pi 3 and older (or unknown): finding passes can disturb a recording, so pause by default."""
+        model = (cached("health", 20, health) or {}).get("model") or ""
+        m = re.search(r"Raspberry Pi (\d+)", model)
+        return not (m and int(m.group(1)) >= 4)
+
+
+    def guard_find():
+        g = sched_cfg().get("guard_find")
+        return light_pi() if g is None else bool(g)
 
 
     def sched_guard():
-        """Never calculate during, or just before, an observation (protects recordings on a Pi 3)."""
+        """Don't calculate passes during, or just before, an observation. On by default on a
+        Pi 3 (it protects recordings); optional on a Pi 4 or 5. Settings' own check is separate."""
+        if not guard_find():
+            return None
         busy, why = pass_now(station_id())
         if busy:
             return "Not now: " + why + ". Try again after it."
@@ -999,18 +1218,48 @@ bootcmd:
         return True
 
 
-    def manual_find(hours, min_el, prio_only):
+    PRETICK_MAX = 10
+
+
+    def first_tx(txs):
+        """Default transmitter: the first one that isn't a frequency violator."""
+        return next((t["uuid"] for t in txs if not t.get("fv")), txs[0]["uuid"])
+
+
+    def pretick(found, pr, limit=PRETICK_MAX):
+        """Best free passes from the priority list, highest priority then highest
+        elevation, never overlapping each other (60 s gap), at most `limit`."""
+        cand = [p for p in found if not p["conflict"] and p["norad"] in pr]
+        cand.sort(key=lambda p: (-pr[p["norad"]]["prio"], -p["max_el"]))
+        chosen = []
+        for p in cand:
+            if len(chosen) >= limit:
+                break
+            a, b = iso_s(p["start"]), iso_s(p["end"])
+            if all(b + 60 <= iso_s(c["start"]) or a >= iso_s(c["end"]) + 60 for c in chosen):
+                chosen.append(p)
+        return chosen
+
+
+    def manual_find(hours, min_el, prio_only, target=None):
         def job():
             cfg = sched_cfg()
             norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
-            found = compute_passes(hours, min_el, norads)
+            found = compute_passes(hours, min_el, norads, target)
             pr = {p["norad"]: p for p in cfg["priorities"]}
             for p in found:
                 p["prio"] = pr.get(p["norad"], {}).get("prio", 0)
-                p["pick"] = pr.get(p["norad"], {}).get("tx") or p["tx"][0]["uuid"]
+                pick = pr.get(p["norad"], {}).get("tx")
+                p["pick"] = pick if any(t["uuid"] == pick for t in p["tx"]) else first_tx(p["tx"])
+                p["preselect"] = False
+            if target:                             # someone else's station: suggest, you confirm
+                for p in pretick(found, pr):
+                    p["preselect"] = True
             with lock:
-                sched.update(found=found, found_at=time.time())
-        return run_job("Finding passes", job)
+                sched.update(found=found, found_at=time.time(),
+                             found_station={"id": target["id"], "name": target["name"], "owner": target["owner"]}
+                             if target else None)
+        return run_job("Finding passes" + (" on station %s" % target["id"] if target else ""), job)
 
 
     def auto_run():
@@ -1030,7 +1279,7 @@ bootcmd:
         if not chosen:
             slog("Auto: no free priority passes in the next %d h." % cfg["hours"])
             return
-        items = [{"norad": p["norad"], "tx": pr[p["norad"]].get("tx") or p["tx"][0]["uuid"],
+        items = [{"norad": p["norad"], "tx": pr[p["norad"]].get("tx") or first_tx(p["tx"]),
                   "start": p["start"], "end": p["end"]} for p in chosen]
         n, msg = schedule_obs(items)
         slog("Auto: " + msg + " " + ", ".join("%s %s" % (p["name"], p["start"][11:16]) for p in chosen))
@@ -1058,8 +1307,8 @@ bootcmd:
         nettok, dbtok = tokens()
         cfg = sched_cfg()
         with lock:
-            s = {k: sched[k] for k in ("busy", "what", "found", "found_at", "error", "log", "last_auto")}
-        s.update(cfg=cfg, have_sgp4=HAVE_SGP4, have_net_token=bool(nettok), have_db_token=bool(dbtok),
+            s = {k: sched[k] for k in ("busy", "what", "found", "found_at", "found_station", "error", "log", "last_auto")}
+        s.update(cfg=cfg, guard_find=guard_find(), light_pi=light_pi(), have_sgp4=HAVE_SGP4, have_net_token=bool(nettok), have_db_token=bool(dbtok),
                  next_auto=(s["last_auto"] + 3600) if (cfg.get("auto") and s["last_auto"]) else None)
         return s
 
@@ -1078,6 +1327,10 @@ bootcmd:
             c["hours"] = max(1, min(6, int(body["hours"])))
         if "min_el" in body:
             c["min_el"] = max(0, min(90, int(body["min_el"])))
+        if "guard_find" in body:
+            c["guard_find"] = bool(body["guard_find"])
+        if "favs" in body:
+            c["favs"] = sorted({int(x) for x in body["favs"][:100] if 0 < int(x) < 10 ** 7})
         if "priorities" in body:
             pl = []
             for p in body["priorities"][:200]:
@@ -1470,6 +1723,17 @@ bootcmd:
                     self.send(200, {"sats": sched_sats()})
                 except Exception as e:
                     self.send(502, {"error": str(e)[:300]})
+            elif path == "/api/sched/stations":
+                if not self.user():
+                    return self.send(401, {"error": "log in first"})
+                try:
+                    self.send(200, sched_stations())
+                except Exception as e:
+                    self.send(502, {"error": str(e)[:300]})
+            elif path == "/api/sched/others":
+                if not self.user():
+                    return self.send(401, {"error": "log in first"})
+                self.send(200, {"obs": other_obs_view()})
             else:
                 self.send(404, "Not found", "text/plain")
 
@@ -1619,9 +1883,16 @@ bootcmd:
                     try:
                         hours = max(1, min(24, int(body.get("hours", 12))))
                         min_el = max(0, min(90, int(body.get("min_el", 20))))
+                        other = int(body.get("station") or 0)
                     except (TypeError, ValueError):
                         return self.send(400, {"error": "bad request"})
-                    if not manual_find(hours, min_el, bool(body.get("prio_only"))):
+                    target = None
+                    if other and str(other) != str(station_id()):
+                        try:
+                            target = other_station(other)
+                        except Exception as e:
+                            return self.send(409, {"error": str(e)[:300]})
+                    if not manual_find(hours, min_el, bool(body.get("prio_only")), target):
                         return self.send(409, {"error": "Already working on something; try again in a moment."})
                     return self.send(200, {"ok": True})
                 items = []
@@ -1638,8 +1909,23 @@ bootcmd:
                         return self.send(400, {"error": "bad pass in request"})
                 if not items:
                     return self.send(400, {"error": "Tick at least one pass."})
-                n, msg = schedule_obs(items)
-                slog("Manual: " + msg)
+                target = None
+                try:
+                    other = int(body.get("station") or 0)
+                except (TypeError, ValueError):
+                    return self.send(400, {"error": "bad station"})
+                if other and str(other) != str(station_id()):
+                    fs = sched.get("found_station") or {}
+                    if str(fs.get("id")) != str(other):
+                        return self.send(409, {"error": "These passes were found for a different station: click Find passes again."})
+                    try:
+                        target = other_station(other)
+                    except Exception as e:
+                        return self.send(409, {"error": str(e)[:300]})
+                if not target and sched.get("found_station"):
+                    return self.send(409, {"error": "These passes were found for another station: click Find passes again."})
+                n, msg = schedule_obs(items, target)
+                slog(("Other station: " if target else "Manual: ") + msg)
                 return self.send(200 if n else 502, {"ok": bool(n), "msg": msg})
 
             self.send(404, {"error": "not found"})
@@ -1721,19 +2007,28 @@ bootcmd:
               <label>Next<select id="f_hours"><option value="6">6 hours</option><option value="12" selected>12 hours</option><option value="24">24 hours</option></select></label>
               <label>Lowest max elevation<input id="f_minel" inputmode="numeric" value="20"></label>
             </div>
+            <label>Station
+              <span class="bar2" style="margin:0;gap:6px;flex-wrap:nowrap">
+                <select id="f_st"><option value="">This station</option></select>
+                <button type="button" class="mini" id="f_fav" title="Star this station as a favourite" hidden>&#9734;</button>
+              </span>
+            </label>
+            <p class="sub small" id="f_stinfo"></p>
             <label class="chk"><input type="checkbox" id="f_prio"> Only satellites in my priority list</label>
-            <p class="sub small">Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.</p>
+            <label class="chk"><input type="checkbox" id="f_guard"> Wait while this station is recording <small id="f_guardhint"></small></label>
+            <p class="sub small" id="f_hint">Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.</p>
             <button type="button" class="primary" id="f_go">Find passes</button> <span id="f_msg" class="sub"></span>
           </div>
         </div>
         <div class="card" id="f_box" hidden>
-          <h2>Passes</h2>
-          <div class="scroll"><table><thead><tr><th></th><th>Time</th><th>Satellite</th><th>Max el</th><th>Len</th><th>Transmitter</th><th>Priority</th><th></th></tr></thead><tbody id="f_rows"></tbody></table></div>
+          <h2 id="f_title">Passes</h2>
+          <p class="sub small" id="f_note" hidden></p>
+          <div class="scroll"><table><thead><tr><th></th><th>Time (yours)</th><th>Satellite</th><th>Max el</th><th>Len</th><th>Transmitter</th><th>Priority</th><th></th></tr></thead><tbody id="f_rows"></tbody></table></div>
           <div class="bar2" style="margin-top:10px"><button type="button" class="primary" id="f_sched">Schedule ticked passes</button><span id="f_smsg"></span></div>
         </div>
         <div class="card">
           <h2>Priority list</h2>
-          <p class="sub small">Used by automatic scheduling: higher numbers win when passes overlap. Pick the transmitter to observe for each satellite.</p>
+          <p class="sub small">Used by automatic scheduling on this station, and to pre-tick passes when you pick another station: higher numbers win when passes overlap. Pick the transmitter to observe for each satellite.</p>
           <div class="scroll"><table><thead><tr><th>Satellite</th><th>Transmitter</th><th>Priority (1&ndash;100)</th><th></th></tr></thead><tbody id="p_rows"></tbody></table></div>
           <div class="bar2" style="margin-top:10px">
             <input id="p_add" list="p_sats" placeholder="Add a satellite: type its name" style="max-width:320px">
@@ -1743,6 +2038,11 @@ bootcmd:
             <button type="button" class="primary" id="p_save">Save list</button>
             <span id="p_msg" class="sub"></span>
           </div>
+        </div>
+        <div class="card" id="o_box" hidden>
+          <h2>My observations on other stations</h2>
+          <p class="sub small">Scheduled from this dashboard, from the last 3 days and upcoming. Your station-side grader only sees your own stations, so vet these on the SatNOGS site.</p>
+          <div class="scroll"><table><thead><tr><th>Time</th><th>Station</th><th>Satellite</th><th>Status</th><th>Obs</th></tr></thead><tbody id="o_rows"></tbody></table></div>
         </div>
         <div class="card"><h2>Scheduler log</h2><div id="s_log" class="sub small"></div></div>
       </div>
@@ -2106,7 +2406,7 @@ bootcmd:
     }
 
     // ---------- scheduler ----------
-    let SS = null, SATS = null, PL = [], PLdirty = false, sTimer = null, afterLogin = null;
+    let SS = null, SATS = null, PL = [], PLdirty = false, sTimer = null, afterLogin = null, STN = null;
     const fmtLocal = t => new Date(t).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'});
     const txLabel = t => (t.mode || '?') + ' · ' + t.freq + (t.desc ? ' · ' + t.desc : '');
     async function openSched() {
@@ -2114,6 +2414,7 @@ bootcmd:
       const r = await fetch('/api/sched/state', {cache: 'no-store'});
       if (r.status === 401) { afterLogin = 'sched'; showTab('set'); return; }
       SS = await r.json(); $('s_login').hidden = true; $('s_main').hidden = false;
+      if (!STN) { STN = {stations: []}; loadStations(); loadOthers(); }
       const w = [];
       if (!SS.have_sgp4) w.push('The scheduler needs python3-sgp4 on this Pi: run sudo apt install python3-sgp4, then re-run the installer.');
       if (!SS.have_net_token) w.push('No Network API token in Settings.');
@@ -2126,22 +2427,30 @@ bootcmd:
         : 'Automatic scheduling is off.';
       $('s_log').innerHTML = SS.log.length ? SS.log.map(l => '<div>' + esc(new Date(l[0]).toLocaleString()) + ' &middot; ' + esc(l[1]) + '</div>').join('') : 'Nothing yet.';
       $('f_go').disabled = SS.busy;
+      $('f_guard').checked = !!SS.guard_find;
+      $('f_guardhint').textContent = SS.light_pi ? '(recommended on this Pi: it protects recordings)' : '(optional on a Pi 4 or 5; also applies to automatic scheduling)';
       $('f_msg').textContent = SS.busy ? SS.what + '…' : (SS.error ? SS.error : (SS.found_at ? 'Found ' + SS.found.length + ' passes at ' + new Date(SS.found_at * 1000).toLocaleTimeString() + '.' : ''));
       $('f_msg').className = SS.error && !SS.busy ? 'bad' : 'sub';
       if (SS.found && !SS.busy) drawFound();
       if (SS.busy) sTimer = setTimeout(openSched, 2000);
     }
     function drawFound() {
-      const F = SS.found;
+      const F = SS.found, FS = SS.found_station;
       $('f_box').hidden = false;
+      $('f_title').textContent = FS ? `Passes for station ${FS.id} · ${FS.name}` + (FS.owner ? ` (${FS.owner})` : '') : 'Passes for this station';
+      $('f_note').hidden = !FS;
+      if (FS) $('f_note').textContent = F.some(p => p.preselect)
+        ? 'Pre-ticked: the best free passes from your priority list (highest priority, then highest elevation, up to 10, never overlapping). Check them before scheduling. The station owner can delete observations on their station.'
+        : 'Nothing pre-ticked: none of your priority satellites has a free pass there. Tick passes yourself. The station owner can delete observations on their station.';
       $('f_rows').innerHTML = F.length ? F.map((p, i) => `<tr${p.conflict ? ' class="dim"' : ''}>
-        <td><input type="checkbox" data-i="${i}" ${p.conflict ? 'disabled' : ''}></td>
+        <td><input type="checkbox" data-i="${i}" ${p.conflict ? 'disabled' : ''} ${p.preselect && !p.conflict ? 'checked' : ''}></td>
         <td>${esc(fmtLocal(p.start))}&ndash;${esc(new Date(p.end).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</td><td><b>${esc(p.name)}</b><div class="clashnote" id="cl_${i}"></div></td>
         <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td>${esc(p.mins)} min</td>
         <td><select data-tx="${i}">${p.tx.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')}</select></td>
         <td>${p.prio ? esc(p.prio) : ''}</td>
-        <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? '<span class="sub">overlaps a scheduled pass</span> ' : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
+        <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? `<span class="sub">${FS ? 'already taken on that station' : 'overlaps a scheduled pass'}</span> ` : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
         : '<tr><td colspan="8" class="empty">No passes found. Try more hours or a lower elevation.</td></tr>';
+      markClashes();
     }
     function markClashes() {
       const F = SS.found || [], on = [...document.querySelectorAll('#f_rows input[type=checkbox]:checked')].map(c => +c.dataset.i);
@@ -2158,7 +2467,7 @@ bootcmd:
     });
     $('f_go').addEventListener('click', async () => {
       $('f_msg').className = 'sub'; $('f_msg').textContent = 'Starting…';
-      const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: $('f_prio').checked});
+      const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: $('f_prio').checked, station: $('f_st').value});
       if (r.status === 401) return openSched();
       if (!r.ok) { $('f_msg').className = 'bad'; $('f_msg').textContent = r.j.error || 'Failed'; return; }
       setTimeout(openSched, 800);
@@ -2168,11 +2477,14 @@ bootcmd:
         return {norad: p.norad, tx: document.querySelector(`[data-tx="${c.dataset.i}"]`).value, start: p.start, end: p.end}; });
       if (!picks.length) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Tick at least one pass.'; return; }
       if (markClashes()) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Passes marked in red overlap: untick one of each pair.'; return; }
-      if (!confirm('Schedule ' + picks.length + ' observation' + (picks.length > 1 ? 's' : '') + ' on SatNOGS Network for this station?')) return;
+      const FS = SS.found_station;
+      if (FS && picks.length > 20) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'At most 20 at a time on someone else\'s station: untick some.'; return; }
+      if (!confirm('Schedule ' + picks.length + ' observation' + (picks.length > 1 ? 's' : '') + ' on SatNOGS Network for '
+        + (FS ? 'station ' + FS.id + ' (' + FS.name + (FS.owner ? ', owner ' + FS.owner : '') + ')' : 'this station') + '?')) return;
       $('f_sched').disabled = true; $('f_smsg').className = 'sub'; $('f_smsg').textContent = 'Scheduling…';
-      const r = await post('/api/sched/schedule', {passes: picks}); $('f_sched').disabled = false;
+      const r = await post('/api/sched/schedule', {passes: picks, station: FS ? FS.id : ''}); $('f_sched').disabled = false;
       $('f_smsg').className = r.ok ? 'ok' : 'bad'; $('f_smsg').textContent = r.j.msg || r.j.error || 'Failed';
-      if (r.ok) { SS.found.forEach((p, i) => { if (picks.some(x => x.start === p.start && x.norad === p.norad)) { p.conflict = true; p.scheduled = true; } }); drawFound(); load(); }
+      if (r.ok) { SS.found.forEach((p, i) => { if (picks.some(x => x.start === p.start && x.norad === p.norad)) { p.conflict = true; p.scheduled = true; p.preselect = false; } }); drawFound(); load(); if (FS) loadOthers(); }
     });
     $('s_saveauto').addEventListener('click', async () => {
       const r = await post('/api/sched/config', {auto: $('s_auto').checked, hours: +$('s_hours').value, min_el: +$('s_minel').value || 0});
@@ -2218,6 +2530,56 @@ bootcmd:
       $('p_msg').className = r.ok ? 'ok' : 'bad'; $('p_msg').textContent = r.ok ? 'Priority list saved (' + PL.length + ').' : (r.j.error || 'Failed');
     });
     $('s_gologin').addEventListener('click', () => { afterLogin = 'sched'; showTab('set'); });
+    // ---------- other people's stations ----------
+    const stLabel = x => `${x.id} · ${x.name} · ${x.km.toLocaleString()} km · ${x.bands}` + (x.mine ? ' (yours)' : '');
+    async function loadStations() {
+      $('f_stinfo').textContent = 'Loading SatNOGS stations…';
+      const r = await fetch('/api/sched/stations', {cache: 'no-store'}); const j = await r.json().catch(() => ({}));
+      if (!r.ok) { $('f_stinfo').className = 'bad small'; $('f_stinfo').textContent = 'Other stations: ' + (j.error || 'couldn\'t load the list'); return; }
+      STN = j; const keep = $('f_st').value, F = j.stations.filter(x => x.fav), A = j.stations.filter(x => !x.fav);
+      $('f_st').innerHTML = '<option value="">This station' + (SS && SS.cfg ? '' : '') + '</option>'
+        + (F.length ? '<optgroup label="&#9733; Favourites">' + F.map(x => `<option value="${x.id}">&#9733; ${esc(stLabel(x))}</option>`).join('') + '</optgroup>' : '')
+        + `<optgroup label="Other green stations, nearest first (${A.length})">` + A.map(x => `<option value="${x.id}">${esc(stLabel(x))}</option>`).join('') + '</optgroup>';
+      [...$('f_st').options].forEach(o => o.disabled = !!o.value && !j.can_others);
+      $('f_st').value = j.stations.some(x => String(x.id) === keep) && j.can_others ? keep : '';
+      stationInfo();
+    }
+    function stationInfo() {
+      const id = $('f_st').value, x = STN && STN.stations.find(s => String(s.id) === id);
+      $('f_fav').hidden = !x; $('f_stinfo').className = 'sub small';
+      const off = STN && STN.favs_offline && STN.favs_offline.length ? ' Not green right now: favourite ' + STN.favs_offline.join(', ') + '.' : '';
+      if (STN && STN.stations.length && !STN.can_others) {
+        $('f_stinfo').className = 'warn small';
+        $('f_stinfo').textContent = 'SatNOGS only lets you schedule on other people\'s stations while one of your own stations is online (green, not testing).' + off;
+      } else if (x) {
+        $('f_fav').innerHTML = x.fav ? '&#9733;' : '&#9734;'; $('f_fav').title = x.fav ? 'Remove from favourites' : 'Star this station as a favourite';
+        $('f_stinfo').textContent = `Owner ${x.owner || '?'}` + (x.qth ? ` · ${x.qth}` : '') + ` · ${x.km.toLocaleString()} km away · antenna ${x.bands} · ${x.future} observations scheduled`
+          + (x.target != null ? ` · owner's target use ${x.target}%` : '') + (x.success != null ? ` · success ${x.success}%` : '') + '.' + off;
+      } else $('f_stinfo').textContent = STN && STN.stations.length ? 'Pick another station to schedule on it: ' + STN.stations.length + ' green stations.' + off : '';
+      $('f_hint').textContent = x ? `Lists satellites station ${x.id}'s antenna can hear. Your best free priority passes are pre-ticked; passes already taken there can't be ticked.`
+        : 'Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.';
+    }
+    $('f_st').addEventListener('change', stationInfo);
+    $('f_guard').addEventListener('change', async () => {
+      const r = await post('/api/sched/config', {guard_find: $('f_guard').checked});
+      $('f_msg').className = r.ok ? 'sub' : 'bad';
+      $('f_msg').textContent = r.ok ? ($('f_guard').checked ? 'Finding passes now waits while this station records.' : 'Finding passes no longer waits for this station\'s passes.') : (r.j.error || 'Failed');
+    });
+    $('f_fav').addEventListener('click', async () => {
+      const id = +$('f_st').value; if (!id || !STN) return;
+      const favs = STN.stations.filter(x => x.fav).map(x => x.id).concat(STN.favs_offline || []);
+      const next = favs.includes(id) ? favs.filter(f => f !== id) : favs.concat(id);
+      const r = await post('/api/sched/config', {favs: next});
+      if (r.ok) loadStations(); else { $('f_stinfo').className = 'bad small'; $('f_stinfo').textContent = r.j.error || 'Couldn\'t save the favourite.'; }
+    });
+    async function loadOthers() {
+      const r = await fetch('/api/sched/others', {cache: 'no-store'}); if (!r.ok) return;
+      const O = (await r.json()).obs || []; $('o_box').hidden = !O.length;
+      const cls = {good: 'ok', bad: 'bad', failed: 'bad', future: 'sub', unknown: 'warn'};
+      $('o_rows').innerHTML = O.map(o => `<tr><td>${esc(fmtLocal(o.start))}</td><td>${esc(o.station)} · ${esc(o.station_name)}</td><td><b>${esc(o.name)}</b></td>
+        <td><span class="${cls[o.status] || 'sub'}">${esc(o.status === 'future' ? 'upcoming' : o.status || '')}</span></td>
+        <td>${o.id ? `<a href="https://network.satnogs.org/observations/${esc(o.id)}/" target="_blank" rel="noopener">${esc(o.id)}</a>` : ''}</td></tr>`).join('');
+    }
 
     load(); setInterval(load, 60000); setInterval(() => data && renderPasses(), 30000);
     </script></body></html>
@@ -2317,7 +2679,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.12.24"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.12.26"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -2676,7 +3038,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.12.24"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.12.26"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 
