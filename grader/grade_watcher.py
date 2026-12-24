@@ -35,9 +35,11 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
-KIT_VERSION = "2026.12.27"   # SatNOGS Station Kit version
+KIT_VERSION = "2026.12.28"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
+KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
+KEEP_N = int(os.getenv("WATERFALL_KEEP", "10"))       # how many recent waterfall pictures to keep
 
 SENT = os.path.join(GRADES_DIR, "sent")
 ID_RE = re.compile(r"waterfall_(\d+)_")
@@ -119,6 +121,32 @@ def publish_pending():
             say("error publishing %s: %r" % (path, e))
 
 
+def keep_waterfall(obs_id, path):
+    """Copy the waterfall picture out of the container before the client uploads and deletes
+    it, so the station dashboard can show the last pass. Keeps only the newest KEEP_N."""
+    if KEEP_N <= 0:
+        return
+    try:
+        os.makedirs(KEEP_DIR, exist_ok=True)
+        dst = os.path.join(KEEP_DIR, obs_id + ".png")
+        tmp = os.path.join(KEEP_DIR, ".%s.png.tmp" % obs_id)
+        r = subprocess.run([DOCKER, "cp", "%s:%s" % (CONTAINER, path), tmp],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and os.path.getsize(tmp) > 0:
+            os.replace(tmp, dst)
+            os.utime(dst, None)          # newest pass = newest file
+        else:
+            say("couldn't keep waterfall for %s: %s" % (obs_id, (r.stderr or r.stdout).strip()[-200:]))
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        pics = sorted((f for f in os.listdir(KEEP_DIR) if f.endswith(".png") and not f.startswith(".")),
+                      key=lambda f: os.path.getmtime(os.path.join(KEEP_DIR, f)), reverse=True)
+        for f in pics[KEEP_N:]:
+            os.remove(os.path.join(KEEP_DIR, f))
+    except Exception as e:               # a picture is nice to have; never stop grading over it
+        say("couldn't keep waterfall for %s: %r" % (obs_id, e))
+
+
 def main():
     os.makedirs(SENT, exist_ok=True)
     note(last_err=None, err_at=None, watcher_version=KIT_VERSION)   # settings may have changed: start clean
@@ -144,6 +172,7 @@ def main():
                 if last_size.get(path) != size or size == 0:
                     continue  # still being written; check again next poll
                 say("grading obs %s (%s)" % (obs_id, path))
+                keep_waterfall(obs_id, path)
                 r = dexec(["python3", GRADER, "--grade", obs_id, path], timeout=180)
                 if r.returncode != 0:
                     say("grader failed for %s: %s" % (obs_id, (r.stderr or r.stdout).strip()[-500:]))

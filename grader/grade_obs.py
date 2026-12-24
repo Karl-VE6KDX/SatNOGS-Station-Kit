@@ -32,7 +32,7 @@ OUTPUT_PATH = os.getenv("SATNOGS_OUTPUT_PATH", os.path.join(APP_PATH, "data"))
 STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
 WAIT_SECONDS = 180
 POLL_SECONDS = 3
-KIT_VERSION = "2026.12.27"   # SatNOGS Station Kit version (shown on the station dashboard)
+KIT_VERSION = "2026.12.28"   # SatNOGS Station Kit version (shown on the station dashboard)
 EDGE_ROWS = 25
 
 

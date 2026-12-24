@@ -67,4 +67,6 @@ Without `MQTT_HOST`, nothing is published and the results simply stay in the `gr
 
 ## Load
 
+Before grading, the watcher also copies the waterfall picture to `/var/lib/satnogs-grader/waterfalls/<obs id>.png` for the dashboard's **Last pass waterfall** box, keeping the newest 10 (set `WATERFALL_KEEP=0` in the settings file to turn this off).
+
 The watcher checks for new waterfalls every 5 seconds with one `docker exec`, and grading one waterfall takes a few seconds. On a Pi 3 you can set `POLL_SECONDS=15` in the file above to make it lighter still.

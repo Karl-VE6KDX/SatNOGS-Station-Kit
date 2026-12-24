@@ -27,7 +27,7 @@ import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.12.27"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.12.28"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -39,6 +39,7 @@ BIND_ROOT = os.environ.get("DASH_BINDMOUNTS", "/var/lib/docker-bindmounts")
 CONF = BIND_ROOT + "/ansible_ansible/etc/ansible/host_vars/ansible/config.yml"
 GRADES = BIND_ROOT + "/satnogs_satnogs-client/opt/satnogs-non-free/grades"
 STATE = os.environ.get("DASH_STATE", "/var/lib/satnogs-dash")
+WATERFALLS = os.environ.get("DASH_WATERFALLS", "/var/lib/satnogs-grader/waterfalls")   # kept by the grader
 API = "https://network.satnogs.org/api"
 UA = {"User-Agent": "satnogs-dash/1 (station dashboard)"}
 
@@ -373,6 +374,16 @@ def enrich(g):
             "note": note}
 
 
+def waterfall_ids():
+    """Observation ids whose waterfall picture the grader kept (newest first)."""
+    try:
+        fs = [f for f in os.listdir(WATERFALLS) if re.fullmatch(r"\d+\.png", f)]
+    except OSError:
+        return []
+    fs.sort(key=lambda f: os.path.getmtime(os.path.join(WATERFALLS, f)), reverse=True)
+    return [int(f[:-4]) for f in fs]
+
+
 def status():
     sid = station_id()
     grades = read_grades()
@@ -392,6 +403,7 @@ def status():
         "grader": cached("grader", 15, grader_status),
         "versions": versions(),
         "grsat": grsat_state(),
+        "waterfalls": waterfall_ids(),
         "upcoming": ups,
         "grades": [enrich(g) for g in grades] if grades is not None else None,
         "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
@@ -494,6 +506,104 @@ FIELDS = [
      "(satnogs-setup > Advanced > Addons, plus the signal feed it needs)."),
 ]
 GRSAT_KEY, GRSAT_FEED = "gr_satellites_enabled", "127.0.0.1"   # radio -> gr-satellites, inside the client container
+
+# Satellites gr-satellites can decode, with the downlink frequencies (kHz) it decodes them on
+# (CW left out). From gr-satellites 5.9.0, the version in the SatNOGS client image. gr-satellites
+# finds satellites by NORAD number and only hears the slice of radio the station tuned to, so the
+# GR tick picks the transmitter on one of these frequencies.
+GRSAT_VERSION = "5.9.0"
+GRSAT_FREQS = {
+    22825: (436795,), 25397: (435225,435325), 26609: (2400200,), 30776: (435103,), 32789: (145867,),
+    35933: (435950,), 37224: (437305,), 37855: (437493,), 39090: (437568,), 39136: (435950,), 39381:
+    (437425,), 39417: (437356,), 39428: (145870,), 39430: (437250,), 39433: (437325,), 39440:
+    (437445,), 39444: (145935,), 39446: (437384,437385), 39472: (437480,), 40012: (437421,), 40014:
+    (437445,), 40024: (145865,), 40042: (437675,437676), 40043: (435000,), 40054: (437250,), 40074:
+    (145840,), 40377: (437397,), 40378: (437220,), 40379: (437481,), 40654: (145825,), 40903:
+    (145640,), 40906: (145770,), 40907: (145835,), 40908: (437200,437225), 40909: (145890,), 40910:
+    (145955,), 40911: (145705,), 40912: (145475,), 40926: (435645,), 40927: (437645,), 40928:
+    (435645,), 40949: (437250,), 40974: (437375,), 41168: (437485,), 41170: (436400,), 41459:
+    (437485,), 41460: (437425,), 41474: (437345,), 41477: (437100,2401200), 41478: (437100,2401200),
+    41557: (436445,), 41619: (435950,), 41732: (145970,), 41847: (436500,), 41909: (436200,), 41915:
+    (437600,), 42017: (145940,), 42702: (437055,), 42706: (436915,), 42707: (437020,), 42708:
+    (435800,), 42714: (436030,), 42718: (437740,), 42721: (437505,), 42723: (436525,), 42724:
+    (436420,), 42725: (436510,), 42726: (435900,), 42731: (436330,), 42732: (436600,), 42734:
+    (436705,), 42737: (436388,), 42759: (145893,), 42761: (145836,), 42765: (435975,), 42768:
+    (437265,), 42775: (437216,), 42776: (435950,), 42784: (436670,), 42789: (437100,), 42790:
+    (437240,), 42792: (437325,), 42794: (437505,), 42829: (435950,), 43019: (437095,), 43116:
+    (435080,), 43132: (435525,), 43155: (435350,), 43156: (436420,), 43158: (436100,), 43186:
+    (435950,), 43187: (435950,), 43188: (435950,), 43189: (435950,), 43192: (435350,), 43199:
+    (436375,), 43466: (437300,), 43467: (437325,), 43468: (436500,), 43485: (437250,), 43551:
+    (437050,), 43595: (435570,), 43596: (435670,), 43597: (437050,), 43616: (437475,), 43617:
+    (437450,), 43666: (436990,), 43669: (435925,), 43693: (437800,), 43700: (10489750,), 43721:
+    (437350,), 43728: (437250,), 43738: (437450,), 43743: (437775,), 43758: (437250,), 43768:
+    (436600,), 43784: (437275,), 43786: (145860,), 43790: (435200,435800), 43792: (437000,), 43793:
+    (437250,), 43798: (437150,), 43803: (145840,), 43804: (437775,), 43805: (436500,), 43814:
+    (435275,), 43855: (437560,), 43879: (435700,), 43880: (435600,), 43881: (435700,), 43908:
+    (437060,), 43937: (435900,), 44030: (437500,), 44045: (435775,), 44083: (437175,), 44103:
+    (436730,), 44109: (437265,), 44332: (436200,), 44352: (437525,), 44355: (145825,437600), 44356:
+    (437485,), 44359: (437485,437535), 44365: (437475,), 44369: (437200,), 44392: (436500,), 44393:
+    (435700,), 44394: (436250,), 44404: (436000,), 44406: (437525,), 44412: (435950,), 44419:
+    (435700,), 44420: (437025,), 44426: (435500,), 44427: (435500,), 44429: (436950,), 44530:
+    (435840,), 44830: (437175,), 44832: (437150,), 44854: (436400,), 44878: (437200,), 44881:
+    (145890,), 44885: (145900,436100), 45115: (436350,), 45258: (437300,), 45263: (437350,), 45598:
+    (437200,), 45857: (436200,), 46274: (437515,), 46276: (437405,), 46280: (435612,), 46287:
+    (436100,), 46312: (435450,), 46489: (436600,), 46493: (437000,), 46494: (436700,), 46495:
+    (435950,), 46504: (435600,), 46505: (435600,), 46506: (435600,), 46507: (435600,), 46839:
+    (437600,), 46921: (437350,), 46922: (436600,), 46923: (435300,), 47309: (437325,), 47314:
+    (437800,), 47319: (437150,), 47438: (437020,), 47439: (436250,), 47445: (435600,), 47448:
+    (400575,), 47458: (437345,), 47926: (436400,), 47927: (437375,), 47941: (435310,), 47945:
+    (437425,), 47950: (145865,), 47951: (437050,), 47952: (435650,), 47954: (437130,), 47959:
+    (437025,), 47960: (437850,), 47962: (435800,), 47963: (437125,), 47964: (437345,), 48041:
+    (435635,), 48850: (436300,), 48851: (401725,), 48868: (436925,), 48900: (435950,), 48912:
+    (437515,), 48943: (436500,), 49016: (436908,), 49017: (437405,), 49069: (435190,), 49263:
+    (437250,), 49272: (435810,), 49275: (437075,), 50466: (435725,), 50988: (436400,), 50989:
+    (436400,), 50998: (436400,), 50999: (436400,), 51013: (436400,), 51025: (435675,), 51031:
+    (436235,), 51044: (436915,), 51062: (436400,), 51063: (436400,), 51069: (436400,), 51074:
+    (436650,), 51085: (437325,), 51439: (437365,), 51440: (437285,), 51509: (437710,), 51510:
+    (437175,), 51657: (437500,), 51658: (435080,), 52017: (436500,), 52160: (437100,), 52175:
+    (436025,), 52188: (437240,), 52191: (437250,), 52192: (437230,), 52738: (436680,), 52766:
+    (437125,), 52897: (437485,), 52898: (436028,), 52899: (437490,), 52900: (436500,), 52950:
+    (437250,), 53106: (435310,), 53107: (435600,), 53108: (435612,), 53109: (436750,), 53111:
+    (436500,), 53308: (437088,), 53310: (437088,), 53311: (437088,), 53312: (437025,), 53313:
+    (437012,), 53321: (437088,), 53373: (436050,), 53374: (437550,), 53375: (437700,), 53376:
+    (435670,), 53377: (437900,), 53378: (435665,), 53379: (435000,), 53380: (435000,), 53381:
+    (437650,), 53382: (435380,), 53383: (435570,), 53384: (437750,), 53385: (436200,), 53386:
+    (437800,), 53462: (437280,), 53464: (436680,), 53771: (437365,), 53807: (437500,), 53951:
+    (437500,), 54365: (435080,), 54684: (435650,), 55098: (436025,), 55104: (437325,), 55123:
+    (437485,), 55124: (436850,), 55181: (145825,), 55182: (437275,), 55563: (437275,), 56181:
+    (436900,), 56184: (435800,), 56188: (437250,), 56211: (435200,437410), 56212: (436825,), 56221:
+    (436915,), 56315: (436050,), 56744: (437800,), 56745: (436000,), 56746: (436950,), 56749:
+    (435450,), 56991: (437500,), 56993: (436720,), 57167: (435870,), 57172: (437625,), 57174:
+    (435790,), 57175: (436990,), 57178: (436570,), 57180: (435290,), 57182: (436080,), 57184:
+    (435815,), 57187: (437875,), 57189: (437825,), 57190: (437000,), 57195: (435615,), 57203:
+    (435485,), 57205: (437600,), 57206: (437050,), 57217: (437100,), 57315: (436250,), 57482:
+    (437125,), 57484: (437500,), 57486: (436400,), 58261: (436680,), 58265: (435390,), 58317:
+    (435835,), 58342: (435310,), 58470: (436500,), 58471: (437020,), 58472: (437100,), 58595:
+    (145980,), 58613: (435130,), 58755: (435950,), 58810: (435950,), 59112: (437025,), 59508:
+    (437375,), 60237: (436785,), 60240: (435950,), 60243: (436750,), 60246: (437185,), 60469:
+    (400650,), 60527: (400650,), 60952: (437925,), 60956: (437700,), 60957: (437850,), 61045:
+    (434100,), 61046: (430500,), 61047: (439500,), 61048: (435900,), 61049: (432300,), 61502:
+    (436825,), 61746: (436835,), 61749: (436870,), 61757: (435430,), 61762: (435890,), 61765:
+    (435750,437100), 61766: (435750,437050), 61772: (436540,), 61781: (435400,), 61782: (437730,),
+    61783: (435750,437050), 61785: (436200,), 62394: (436775,), 62616: (435950,), 62690: (436888,),
+    62692: (437780,), 63211: (436200,), 63490: (437780,), 64535: (435400,), 64549: (435400,), 64878:
+    (435830,), 64879: (436940,), 64880: (435970,), 64881: (436270,), 64890: (436160,), 64891:
+    (436660,), 64892: (435335,), 64893: (435740,), 64894: (436436,), 65732: (437050,), 65942:
+    (437375,), 66650: (436500,), 98467: (437125,), 98470: (436300,), 98488: (436300,), 98489:
+    (437180,), 98490: (437665,), 98492: (436650,), 98496: (436460,), 98497: (436788,), 98512:
+    (436850,), 98537: (437390,), 98563: (436300,), 98639: (436400,), 98640: (436400,), 98641:
+    (436400,), 98642: (436400,), 98643: (436400,), 98644: (436400,), 98645: (436400,), 98646:
+    (436400,), 98647: (436400,), 98650: (435185,), 98737: (435400,), 98864: (437325,), 99355:
+    (437400,), 99504: (436980,), 99505: (436900,), 99999: (435775,)
+}
+
+
+def gr_tx_ok(norad, freq_mhz, mode):
+    """Would gr-satellites decode this transmitter? Same frequency (within 5 kHz), not CW."""
+    fs = GRSAT_FREQS.get(norad)
+    if not fs or not freq_mhz or (mode or "").upper().startswith("CW"):
+        return False
+    return any(abs(freq_mhz * 1000 - f) <= 5 for f in fs)
 CLIENT_KEY = "docker_satnogs_client_image"
 KINDS = {f[0]: f[2] for f in FIELDS}
 PATTERNS = {
@@ -908,7 +1018,8 @@ def candidates(meta=None):
         s = sats.setdefault(n, {"norad": n, "name": sat_name({"norad_cat_id": n, "tle0": tles[n].get("tle0")}),
                                 "tle": [tles[n]["tle1"], tles[n]["tle2"]], "tx": []})
         s["tx"].append({"uuid": x["uuid"], "desc": ("frequency violator · " if fv else "") + (x.get("description") or ""),
-                        "mode": x.get("mode") or "", "freq": round(f / 1e6, 3), "fv": fv})
+                        "mode": x.get("mode") or "", "freq": round(f / 1e6, 3), "fv": fv,
+                        "gr": gr_tx_ok(n, f / 1e6, x.get("mode"))})
     return meta, sats
 
 
@@ -1226,6 +1337,25 @@ def first_tx(txs):
     return next((t["uuid"] for t in txs if not t.get("fv")), txs[0]["uuid"])
 
 
+def choose_tx(txs, entry, gr_on):
+    """Transmitter for a pass. With the satellite's GR tick on (the default) and gr-satellites
+    usable, the one gr-satellites decodes; otherwise the saved one, else the first in range."""
+    saved = (entry or {}).get("tx")
+    if gr_on and (entry or {}).get("gr", True) is not False:
+        good = [t for t in txs if t.get("gr") and not t.get("fv")] or [t for t in txs if t.get("gr")]
+        if good:
+            return saved if any(t["uuid"] == saved for t in good) else good[0]["uuid"]
+    return saved if any(t["uuid"] == saved for t in txs) else first_tx(txs)
+
+
+def gr_on_for(target):
+    """On your own station the GR tick needs gr-satellites switched on in Settings. On someone
+    else's station it only picks the frequency (whether they run gr-satellites is up to them)."""
+    if target:
+        return True
+    return bool((grsat_state() or {}).get("on"))
+
+
 def pretick(found, pr, limit=PRETICK_MAX):
     """Best free passes from the priority list, highest priority then highest
     elevation, never overlapping each other (60 s gap), at most `limit`."""
@@ -1247,10 +1377,10 @@ def manual_find(hours, min_el, prio_only, target=None):
         norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
         found = compute_passes(hours, min_el, norads, target)
         pr = {p["norad"]: p for p in cfg["priorities"]}
+        gr_on = gr_on_for(target)
         for p in found:
             p["prio"] = pr.get(p["norad"], {}).get("prio", 0)
-            pick = pr.get(p["norad"], {}).get("tx")
-            p["pick"] = pick if any(t["uuid"] == pick for t in p["tx"]) else first_tx(p["tx"])
+            p["pick"] = choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
             p["preselect"] = False
         if target:                             # someone else's station: suggest, you confirm
             for p in pretick(found, pr):
@@ -1279,7 +1409,8 @@ def auto_run():
     if not chosen:
         slog("Auto: no free priority passes in the next %d h." % cfg["hours"])
         return
-    items = [{"norad": p["norad"], "tx": pr[p["norad"]].get("tx") or first_tx(p["tx"]),
+    gr_on = gr_on_for(None)
+    items = [{"norad": p["norad"], "tx": choose_tx(p["tx"], pr[p["norad"]], gr_on),
               "start": p["start"], "end": p["end"]} for p in chosen]
     n, msg = schedule_obs(items)
     slog("Auto: " + msg + " " + ", ".join("%s %s" % (p["name"], p["start"][11:16]) for p in chosen))
@@ -1308,6 +1439,7 @@ def sched_state():
     cfg = sched_cfg()
     with lock:
         s = {k: sched[k] for k in ("busy", "what", "found", "found_at", "found_station", "error", "log", "last_auto")}
+    s.update(grsat_on=gr_on_for(None), gr_norads=sorted(GRSAT_FREQS), gr_version=GRSAT_VERSION)
     s.update(cfg=cfg, guard_find=guard_find(), light_pi=light_pi(), have_sgp4=HAVE_SGP4, have_net_token=bool(nettok), have_db_token=bool(dbtok),
              next_auto=(s["last_auto"] + 3600) if (cfg.get("auto") and s["last_auto"]) else None)
     return s
@@ -1338,7 +1470,10 @@ def clean_cfg(body):
             tx = str(p.get("tx") or "")
             if tx and not re.fullmatch(r"[A-Za-z0-9]{6,40}", tx):
                 tx = ""
-            pl.append({"norad": n, "name": str(p.get("name", ""))[:60], "prio": max(1, min(100, int(p.get("prio", 50)))), "tx": tx})
+            e = {"norad": n, "name": str(p.get("name", ""))[:60], "prio": max(1, min(100, int(p.get("prio", 50)))), "tx": tx}
+            if p.get("gr") is False:
+                e["gr"] = False              # GR tick off; missing means on (the default)
+            pl.append(e)
         c["priorities"] = pl
     return c
 
@@ -1730,6 +1865,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, sched_stations())
             except Exception as e:
                 self.send(502, {"error": str(e)[:300]})
+        elif re.fullmatch(r"/waterfall/\d{1,12}\.png", path):
+            f = os.path.join(WATERFALLS, path.rsplit("/", 1)[1])
+            try:
+                with open(f, "rb") as fh:
+                    data = fh.read(8 * 1024 * 1024)
+            except OSError:
+                return self.send(404, "Not found", "text/plain")
+            self.send(200, data, "image/png")
         elif path == "/api/sched/others":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -1953,6 +2096,10 @@ th{color:var(--mute);font-weight:600}tr.now td{background:color-mix(in srgb,var(
 .bar div{height:12px;border-radius:6px;background:color-mix(in srgb,var(--mute) 14%,transparent)}.bar i{display:block;height:12px;border-radius:6px;background:var(--ok)}.bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scroll{max-height:420px;overflow:auto}a{color:inherit}button{font:inherit;padding:6px 16px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
 .empty{color:var(--mute)}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}.wfcard{flex:1;display:flex;flex-direction:column}
+#wf{flex:1;display:flex;flex-direction:column;min-height:0}#wfbox{position:relative;flex:1;min-height:240px;border-radius:8px;overflow:hidden;background:#000;cursor:zoom-in}
+#wfbox canvas{position:absolute;inset:0;width:100%;height:100%}.wfcap{display:flex;justify-content:space-between;gap:8px;font-size:13px;margin-top:6px}
+.gr{display:inline-block;margin-left:6px;padding:0 6px;border-radius:6px;font-size:11px;font-weight:700;background:#6f42c1;color:#fff;vertical-align:1px}
 .net{display:inline-block;padding:2px 10px;border-radius:6px;font-size:13px;font-weight:700;color:#fff}
 .net.update{background:#fd7e14;cursor:pointer}.net.ver{background:transparent;color:var(--mute);border:1px solid var(--line);font-weight:600}.net.online{background:#28a745}.net.testing{background:#fd7e14}.net.offline{background:#dc3545}.net.na{background:#343a40;border:1px solid #6c757d}
 nav{margin-left:auto;display:flex;gap:6px}.tab.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
@@ -1976,7 +2123,8 @@ button.mini{padding:3px 10px;font-size:13px}tr.clash td{background:color-mix(in 
 <div id="satnote" class="stale" hidden></div>
 <main id="dash">
 <div class="wide grid2"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
-<section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section></div>
+<div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
+<section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
 <section class="card wide"><h2>Upcoming passes</h2><div class="scroll" id="passes"></div></section>
 <section class="card wide"><h2>Grade history</h2><div class="scroll" id="history"></div></section>
 <section class="card wide"><h2>Signal % by satellite</h2><div id="bysat"></div></section>
@@ -2029,7 +2177,8 @@ button.mini{padding:3px 10px;font-size:13px}tr.clash td{background:color-mix(in 
     <div class="card">
       <h2>Priority list</h2>
       <p class="sub small">Used by automatic scheduling on this station, and to pre-tick passes when you pick another station: higher numbers win when passes overlap. Pick the transmitter to observe for each satellite.</p>
-      <div class="scroll"><table><thead><tr><th>Satellite</th><th>Transmitter</th><th>Priority (1&ndash;100)</th><th></th></tr></thead><tbody id="p_rows"></tbody></table></div>
+      <p class="sub small" id="p_grnote"></p>
+      <div class="scroll"><table><thead><tr><th>Satellite</th><th>Transmitter</th><th title="Use the transmitter gr-satellites can decode">GR</th><th>Priority (1&ndash;100)</th><th></th></tr></thead><tbody id="p_rows"></tbody></table></div>
       <div class="bar2" style="margin-top:10px">
         <input id="p_add" list="p_sats" placeholder="Add a satellite: type its name" style="max-width:320px">
         <datalist id="p_sats"></datalist>
@@ -2202,6 +2351,8 @@ function render() {
   if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
 
   const G = data.grades;
+  WFK = new Set(data.waterfalls || []);
+  showWF(G);
   if (G === null) {
     $('latest').innerHTML = '<span class="empty">The station-side grader isn\'t installed on this station, so there are no grades to show.</span>';
     $('history').innerHTML = $('bysat').innerHTML = '<span class="empty">No grader installed.</span>';
@@ -2214,8 +2365,9 @@ function render() {
       <div class="sub">${esc(fmtT(g.start))}${g.max_alt != null ? ' · max ' + esc(g.max_alt) + '°' : ''}${g.mode ? ' · ' + esc(g.mode) : ''}</div>
       <div style="margin-top:8px"><span class="pill ${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</span> ${g.confidence ? '<span class="sub">' + esc(g.confidence) + ' confidence</span>' : ''} <span class="sub">· ${g.packets.length} packets</span></div>
       ${strip(g)}${g.note ? '<div class="warn" style="margin-top:6px">' + esc(g.note) + '</div>' : ''}`;
-    $('history').innerHTML = '<table><thead><tr><th>When</th><th>Satellite</th><th>Max el</th><th>Verdict</th><th>Packets</th><th>Notes</th></tr></thead><tbody>'
-      + G.map(g => `<tr><td>${esc(fmtT(g.start || g.graded_at))}</td><td><a href="https://network.satnogs.org/observations/${esc(g.obs_id)}/" target="_blank" rel="noopener">${esc(g.sat || '#' + g.obs_id)}</a></td><td>${g.max_alt != null ? esc(g.max_alt) + '°' : ''}</td><td class="${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</td><td>${g.packets.length}</td><td>${esc(g.note)}</td></tr>`).join('') + '</tbody></table>';
+    $('history').innerHTML = '<table><thead><tr><th>When</th><th>Satellite</th><th>Max el</th><th>Verdict</th><th>Packets</th><th>Notes</th><th></th></tr></thead><tbody>'
+      + G.map(g => `<tr><td>${esc(fmtT(g.start || g.graded_at))}</td><td><a href="https://network.satnogs.org/observations/${esc(g.obs_id)}/" target="_blank" rel="noopener">${esc(g.sat || '#' + g.obs_id)}</a></td><td>${g.max_alt != null ? esc(g.max_alt) + '°' : ''}</td><td class="${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</td><td>${g.packets.length}</td><td>${esc(g.note)}</td>`
+        + `<td>${WFK.has(+g.obs_id) ? `<button type="button" class="mini" data-wf="${esc(g.obs_id)}" title="Show this waterfall in the Last pass waterfall box">waterfall</button>` : ''}</td></tr>`).join('') + '</tbody></table>';
     const by = {};
     G.filter(g => g.sat).forEach(g => { const k = g.sat; (by[k] = by[k] || {n: 0, s: 0}).n++; if (g.verdict === 'signal') by[k].s++; });
     const pend = G.filter(g => !g.sat).length;
@@ -2231,6 +2383,89 @@ function renderPasses() {
     + U.map(p => { const c = countdown(p.start, p.end); return `<tr class="${c.now ? 'now' : ''}"><td>${esc(fmtT(p.start))}</td><td>${esc(c.txt)}</td><td><a href="https://network.satnogs.org/observations/${esc(p.id)}/" target="_blank" rel="noopener">${esc(p.sat || '#' + p.id)}</a></td><td class="${p.max_altitude >= 35 ? 'hi' : ''}">${esc(p.max_altitude)}°</td><td>${esc(p.transmitter_mode)}</td></tr>`; }).join('') + '</tbody></table>'
     : '<span class="empty">No passes scheduled.</span>';
 }
+// ---------- last pass waterfall (the picture the grader kept) ----------
+let WFK = new Set(), WFsel = null, WFshown = null, WFG = null;
+function showWF(G) {
+  WFG = G;
+  if (G === null) { WFshown = null; $('wf').className = 'empty'; $('wf').textContent = 'Needs the station-side grader: it keeps a copy of each waterfall.'; return; }
+  let g = WFsel && (G || []).find(x => +x.obs_id === WFsel && WFK.has(+x.obs_id));
+  if (!g) { WFsel = null; g = (G || []).find(x => WFK.has(+x.obs_id)); }
+  if (!g) { WFshown = null; $('wf').className = 'empty'; $('wf').textContent = 'The waterfall of the next graded pass will show here. The grader keeps the last 10.'; return; }
+  const key = g.obs_id + '|' + g.verdict + '|' + g.packets.length;
+  if (key === WFshown) return;
+  WFshown = key; $('wf').className = '';
+  const latest = +g.obs_id === +(G[0] || {}).obs_id;
+  $('wf').innerHTML = `<div id="wfbox" title="Click to open the full waterfall"><canvas id="wfc"></canvas></div>
+    <div class="wfcap"><span><b>${esc(g.sat || '#' + g.obs_id)}</b> <span class="sub">#${esc(g.obs_id)}${latest ? '' : ' (not the latest pass)'}</span></span>
+    <span class="${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</span></div>
+    <div class="sub small">Time runs upward (start at the bottom). The satellite's signal is near the centre line${g.packets.length ? '; green marks: packets the grader found' : ''}.${latest ? '' : ' <a href="#" id="wflatest">Back to the latest</a>'}</div>`;
+  $('wfbox').onclick = () => window.open('/waterfall/' + g.obs_id + '.png', '_blank', 'noopener');
+  if ($('wflatest')) $('wflatest').onclick = e => { e.preventDefault(); WFsel = null; WFshown = null; showWF(WFG); };
+  const img = new Image();
+  img.onload = () => { WFimg = {img, g}; drawWF(); };
+  img.onerror = () => { $('wf').className = 'empty'; $('wf').textContent = 'Couldn\'t load the waterfall picture.'; WFshown = null; };
+  img.src = '/waterfall/' + g.obs_id + '.png';
+}
+let WFimg = null;
+function drawWF() {
+  const c = $('wfc'); if (!c || !WFimg) return;
+  const {img, g} = WFimg, box = $('wfbox'), dpr = window.devicePixelRatio || 1;
+  const W = Math.max(50, Math.round(box.clientWidth * dpr)), H = Math.max(50, Math.round(box.clientHeight * dpr));
+  c.width = W; c.height = H;
+  // plot area of a SatNOGS waterfall picture (832 x 1603: x 75-677, y 10-1590), scaled if the size differs
+  const sx = img.naturalWidth / 832, sy = img.naturalHeight / 1603;
+  let x0 = Math.round(75 * sx), x1 = Math.round(677 * sx), y0 = Math.round(10 * sy), y1 = Math.round(1590 * sy);
+  const src = document.createElement('canvas'); src.width = img.naturalWidth; src.height = img.naturalHeight;
+  const sc = src.getContext('2d', {willReadFrequently: true}); sc.drawImage(img, 0, 0);
+  // some pictures' plot ends a little short of those lines: trim any white border left inside
+  const isW = p => p[0] > 235 && p[1] > 235 && p[2] > 235;
+  const rowW = y => { const p = sc.getImageData(x0, y, x1 - x0, 1).data; let n = 0; for (let i = 0; i < p.length; i += 4) n += isW(p.subarray(i, i + 3)); return n * 4 > p.length / 2; };
+  const colW = x => { const p = sc.getImageData(x, y0, 1, y1 - y0).data; let n = 0; for (let i = 0; i < p.length; i += 4) n += isW(p.subarray(i, i + 3)); return n * 4 > p.length / 2; };
+  while (y1 - y0 > 100 && rowW(y1 - 1)) y1--;
+  while (y1 - y0 > 100 && rowW(y0)) y0++;
+  while (x1 - x0 > 100 && colW(x1 - 1)) x1--;
+  while (x1 - x0 > 100 && colW(x0)) x0++;
+  const d = sc.getImageData(x0, y0, x1 - x0, y1 - y0).data, PW = x1 - x0, PH = y1 - y0;
+  // smooth each row a little (3 pixels across) so wide packets stand out of the speckle, then
+  // squeeze the pass into the box: each output pixel is the average of its group of rows, unless
+  // the group holds something much brighter than the noise (a packet or CW line), which is kept,
+  // so short bursts don't vanish and the background doesn't get brighter
+  const sm = new Float32Array(PW * PH * 3);
+  for (let r = 0; r < PH; r++) for (let x = 0; x < PW; x++) for (let ch = 0; ch < 3; ch++) {
+    const k = (r * PW + x) * 4 + ch; let t = d[k], n = 1;
+    if (x > 0) { t += d[k - 4]; n++; } if (x < PW - 1) { t += d[k + 4]; n++; }
+    sm[(r * PW + x) * 3 + ch] = t / n;
+  }
+  const N = W * H, avg = new Float32Array(N * 3), mx = new Int32Array(N), jump = new Float32Array(N);
+  for (let y = 0; y < H; y++) {
+    const ra = Math.floor(y * PH / H), rb = Math.max(ra + 1, Math.floor((y + 1) * PH / H));
+    for (let x = 0; x < W; x++) {
+      const px = Math.min(PW - 1, Math.floor(x * PW / W));
+      let best = -1, bk = 0, r0 = 0, g0 = 0, b0 = 0, lsum = 0;
+      for (let r = ra; r < rb; r++) { const k = (r * PW + px) * 3, l = 3 * sm[k] + 6 * sm[k + 1] + sm[k + 2];
+        r0 += sm[k]; g0 += sm[k + 1]; b0 += sm[k + 2]; lsum += l; if (l > best) { best = l; bk = k; } }
+      const n = rb - ra, i = y * W + x;
+      avg[i * 3] = r0 / n; avg[i * 3 + 1] = g0 / n; avg[i * 3 + 2] = b0 / n; mx[i] = bk; jump[i] = best - lsum / n;
+    }
+  }
+  const sorted = Float32Array.from(jump).sort(), med = sorted[N >> 1];
+  const mad = Float32Array.from(jump, v => Math.abs(v - med)).sort()[N >> 1] || 1, lim = med + 4 * 1.4826 * mad;
+  const ctx = c.getContext('2d'), out = ctx.createImageData(W, H), o = out.data;
+  for (let i = 0; i < N; i++) {
+    const q = i * 4;
+    if (jump[i] > lim) { const k = mx[i]; o[q] = sm[k]; o[q + 1] = sm[k + 1]; o[q + 2] = sm[k + 2]; }
+    else { o[q] = avg[i * 3]; o[q + 1] = avg[i * 3 + 1]; o[q + 2] = avg[i * 3 + 2]; }
+    o[q + 3] = 255;
+  }
+  ctx.putImageData(out, 0, 0);
+  ctx.fillStyle = 'rgba(255,255,255,.55)';
+  ctx.fillRect(Math.round(W / 2), 0, Math.max(1, dpr), 6 * dpr); ctx.fillRect(Math.round(W / 2), H - 6 * dpr, Math.max(1, dpr), 6 * dpr);
+  ctx.fillStyle = '#5fd38d';
+  ;(g.packets || []).forEach(f => { const y = Math.round(H * ((1590 - f * 1580) * sy - y0) / (y1 - y0));  /* grader positions use rows 10-1590 */ ctx.fillRect(0, y - dpr, 7 * dpr, 2 * dpr); ctx.fillRect(W - 7 * dpr, y - dpr, 7 * dpr, 2 * dpr); });
+}
+window.addEventListener('resize', () => { clearTimeout(drawWF.t); drawWF.t = setTimeout(drawWF, 150); });
+$('history').addEventListener('click', e => { const id = e.target.dataset.wf; if (!id) return;
+  WFsel = +id; WFshown = null; showWF(WFG); $('wf').scrollIntoView({behavior: 'smooth', block: 'center'}); });
 async function load() {
   try { const r = await fetch('/api/status', {cache: 'no-store'}); data = await r.json(); render(); }
   catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
@@ -2411,7 +2646,9 @@ async function pollApply() {
 // ---------- scheduler ----------
 let SS = null, SATS = null, PL = [], PLdirty = false, sTimer = null, afterLogin = null, STN = null;
 const fmtLocal = t => new Date(t).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'});
-const txLabel = t => (t.mode || '?') + ' · ' + t.freq + (t.desc ? ' · ' + t.desc : '');
+const txLabel = t => (t.mode || '?') + ' · ' + t.freq + (t.desc ? ' · ' + t.desc : '') + (t.gr ? ' · GR' : '');
+const GRN = () => new Set((SS && SS.gr_norads) || []);
+const grTx = (txs, fallback) => { const g = txs.filter(t => t.gr && !t.fv).concat(txs.filter(t => t.gr && t.fv)); return g.length ? g[0].uuid : fallback; };
 async function openSched() {
   clearTimeout(sTimer);
   const r = await fetch('/api/sched/state', {cache: 'no-store'});
@@ -2423,6 +2660,9 @@ async function openSched() {
   if (!SS.have_net_token) w.push('No Network API token in Settings.');
   if (!SS.have_db_token) w.push('No SatNOGS DB API token: add it in Settings under Artifacts (it is needed for orbit data).');
   $('s_warn').hidden = !w.length; $('s_warn').textContent = w.join(' ');
+  $('p_grnote').innerHTML = SS.grsat_on
+    ? '<b>GR</b> ticked: passes use the transmitter gr-satellites ' + esc(SS.gr_version) + ' decodes (marked GR), so extra frames go to SatNOGS. Only satellites gr-satellites knows can be ticked.'
+    : '<b>GR</b> ticks are greyed out: switch on <b>Decode with gr-satellites</b> in Settings to use them on this station. On other people\'s stations they still pick the gr-satellites frequency.';
   if (!PLdirty) { PL = JSON.parse(JSON.stringify(SS.cfg.priorities || [])); drawPL(); }
   if (document.activeElement !== $('s_minel')) { $('s_auto').checked = !!SS.cfg.auto; $('s_hours').value = String(SS.cfg.hours); $('s_minel').value = SS.cfg.min_el; }
   $('s_autostate').textContent = SS.cfg.auto
@@ -2447,13 +2687,17 @@ function drawFound() {
     : 'Nothing pre-ticked: none of your priority satellites has a free pass there. Tick passes yourself. The station owner can delete observations on their station.';
   $('f_rows').innerHTML = F.length ? F.map((p, i) => `<tr${p.conflict ? ' class="dim"' : ''}>
     <td><input type="checkbox" data-i="${i}" ${p.conflict ? 'disabled' : ''} ${p.preselect && !p.conflict ? 'checked' : ''}></td>
-    <td>${esc(fmtLocal(p.start))}&ndash;${esc(new Date(p.end).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</td><td><b>${esc(p.name)}</b><div class="clashnote" id="cl_${i}"></div></td>
+    <td>${esc(fmtLocal(p.start))}&ndash;${esc(new Date(p.end).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</td><td><b>${esc(p.name)}</b><span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
     <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td>${esc(p.mins)} min</td>
     <td><select data-tx="${i}">${p.tx.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')}</select></td>
     <td>${p.prio ? esc(p.prio) : ''}</td>
     <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? `<span class="sub">${FS ? 'already taken on that station' : 'overlaps a scheduled pass'}</span> ` : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
     : '<tr><td colspan="8" class="empty">No passes found. Try more hours or a lower elevation.</td></tr>';
   markClashes();
+}
+function grBadge(p, uuid) {   // only on your own station, with gr-satellites switched on
+  if (SS.found_station || !SS.grsat_on) return false;
+  const t = p.tx.find(x => x.uuid === uuid); return !!(t && t.gr);
 }
 function markClashes() {
   const F = SS.found || [], on = [...document.querySelectorAll('#f_rows input[type=checkbox]:checked')].map(c => +c.dataset.i);
@@ -2462,11 +2706,12 @@ function markClashes() {
     tr.classList.toggle('clash', others.length > 0); $('cl_' + i).textContent = others.length ? 'overlaps ' + others.join(', ') : ''; });
   return on.some(i => document.querySelector(`[data-i="${i}"]`).closest('tr').classList.contains('clash'));
 }
-$('f_rows').addEventListener('change', e => { if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap: untick one of each pair.' : ''; } });
+$('f_rows').addEventListener('change', e => { if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value); }
+  if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap: untick one of each pair.' : ''; } });
 $('f_rows').addEventListener('click', e => {
   const i = e.target.dataset.star; if (i === undefined) return;
   const p = SS.found[+i], tx = document.querySelector(`[data-tx="${i}"]`).value;
-  if (!PL.some(x => x.norad === p.norad)) { PL.push({norad: p.norad, name: p.name, prio: 50, tx: tx, txs: p.tx}); PLdirty = true; drawPL(); $('p_msg').textContent = p.name + ' added: click Save list.'; }
+  if (!PL.some(x => x.norad === p.norad)) { PL.push({norad: p.norad, name: p.name, prio: 50, tx: (p.tx.find(t => t.uuid === tx) || {}).gr ? tx : grTx(p.tx, tx), txs: p.tx}); PLdirty = true; drawPL(); $('p_msg').textContent = p.name + ' added: click Save list.'; }
 });
 $('f_go').addEventListener('click', async () => {
   $('f_msg').className = 'sub'; $('f_msg').textContent = 'Starting…';
@@ -2498,18 +2743,32 @@ $('s_saveauto').addEventListener('click', async () => {
 function drawPL() {
   $('p_rows').innerHTML = PL.length ? PL.map((p, i) => {
     const txs = p.txs || (SATS && (SATS.find(s => s.norad === p.norad) || {}).tx) || [];
+    // GR ticked: show the transmitter that will actually be used (the scheduler picks the GR one)
+    if (SS && SS.grsat_on && p.gr !== false && GRN().has(p.norad) && txs.length && !(txs.find(t => t.uuid === p.tx) || {}).gr) p.tx = grTx(txs, p.tx);
     const opts = txs.length ? txs.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.tx ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')
       : `<option value="${esc(p.tx)}">${p.tx ? 'saved transmitter' : 'first in range'}</option>`;
+    const grc = GRN().has(p.norad)
+      ? `<input type="checkbox" data-pgr="${i}" ${p.gr !== false ? 'checked' : ''} title="${SS && SS.grsat_on ? 'Use the transmitter gr-satellites decodes' : 'gr-satellites is off on this station (Settings). Still used on other people\'s stations.'}">`
+      : '<span class="sub" title="gr-satellites doesn\'t know this satellite">&ndash;</span>';
     return `<tr><td><b>${esc(p.name)}</b> <span class="sub">${esc(p.norad)}</span></td>
       <td><select data-ptx="${i}">${opts}</select></td>
+      <td style="${SS && SS.grsat_on ? '' : 'opacity:.5'}">${grc}</td>
       <td><input data-pp="${i}" inputmode="numeric" value="${esc(p.prio)}" style="max-width:90px"></td>
       <td><button type="button" class="mini" data-del="${i}">Remove</button></td></tr>`; }).join('')
-    : '<tr><td colspan="4" class="empty">No satellites yet. Use "+ priority" on a found pass, or add one by name.</td></tr>';
+    : '<tr><td colspan="5" class="empty">No satellites yet. Use "+ priority" on a found pass, or add one by name.</td></tr>';
 }
 $('p_rows').addEventListener('change', e => {
   PLdirty = true;
   if (e.target.dataset.ptx !== undefined) PL[+e.target.dataset.ptx].tx = e.target.value;
   if (e.target.dataset.pp !== undefined) PL[+e.target.dataset.pp].prio = Math.max(1, Math.min(100, parseInt(e.target.value) || 50));
+  if (e.target.dataset.pgr !== undefined) {
+    const p = PL[+e.target.dataset.pgr]; p.gr = e.target.checked;
+    // ticking GR switches the transmitter to one gr-satellites decodes, so what you see is what gets scheduled
+    const txs = p.txs || (SATS && (SATS.find(s => s.norad === p.norad) || {}).tx) || [];
+    const cur = txs.find(t => t.uuid === p.tx), good = txs.filter(t => t.gr && !t.fv).concat(txs.filter(t => t.gr && t.fv));
+    if (p.gr && good.length && !(cur && cur.gr)) { p.tx = good[0].uuid; drawPL(); }
+    $('p_msg').className = 'sub'; $('p_msg').textContent = (p.gr ? 'GR on' : 'GR off') + ' for ' + p.name + ': click Save list.';
+  }
 });
 $('p_rows').addEventListener('click', e => { if (e.target.dataset.del !== undefined) { PL.splice(+e.target.dataset.del, 1); PLdirty = true; drawPL(); $('p_msg').textContent = 'Removed: click Save list.'; } });
 $('p_load').addEventListener('click', async () => {
@@ -2524,11 +2783,11 @@ $('p_addbtn').addEventListener('click', () => {
   const v = $('p_add').value.trim(), m = /\((\d+)\)\s*$/.exec(v);
   const s = SATS.find(x => m ? x.norad === +m[1] : x.name.toLowerCase() === v.toLowerCase());
   if (!s) { $('p_msg').className = 'bad'; $('p_msg').textContent = 'Not found in range: pick a name from the list.'; return; }
-  if (!PL.some(x => x.norad === s.norad)) { PL.push({norad: s.norad, name: s.name, prio: 50, tx: s.tx[0].uuid, txs: s.tx}); PLdirty = true; }
+  if (!PL.some(x => x.norad === s.norad)) { PL.push({norad: s.norad, name: s.name, prio: 50, tx: grTx(s.tx, s.tx[0].uuid), txs: s.tx}); PLdirty = true; }
   $('p_add').value = ''; $('p_msg').className = 'sub'; $('p_msg').textContent = s.name + ' added: click Save list.'; drawPL();
 });
 $('p_save').addEventListener('click', async () => {
-  const r = await post('/api/sched/config', {priorities: PL.map(p => ({norad: p.norad, name: p.name, prio: p.prio, tx: p.tx}))});
+  const r = await post('/api/sched/config', {priorities: PL.map(p => ({norad: p.norad, name: p.name, prio: p.prio, tx: p.tx, gr: p.gr !== false}))});
   if (r.ok) PLdirty = false;
   $('p_msg').className = r.ok ? 'ok' : 'bad'; $('p_msg').textContent = r.ok ? 'Priority list saved (' + PL.length + ').' : (r.j.error || 'Failed');
 });
