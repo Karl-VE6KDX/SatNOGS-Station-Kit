@@ -50,6 +50,7 @@ If a setting is wrong (a typo in your longitude, say), the log ends with `PROBLE
 ## Station dashboard
 
 ![Dashboard](docs/images/dashboard.png)
+*Dashboard tab on station 2009 (Pi 4, UHF).*
 
 - **Dashboard tab** (anyone on your home network): CPU temperature, power/under-voltage flags, disk, memory, containers and client state; the station's status on SatNOGS Network and when it last checked in; upcoming passes with countdowns; latest grade with packet and burst markers; grade history; signal % per satellite.
 - **Scheduler tab**: find upcoming passes your antenna can hear and schedule the ones you tick on SatNOGS Network, and/or switch on automatic hourly scheduling from a priority list (it fills the next 1–6 hours without overlapping anything already scheduled, and never runs during an observation). Uses the same login as Settings, the station's own Network API token, and the SatNOGS DB token for orbit data.
@@ -61,7 +62,11 @@ If a setting is wrong (a typo in your longitude, say), the log ends with `PROBLE
 - **SatNOGS client version** (Settings → SatNOGS software): stay on **Stable** (what SatNOGS's setup installs), switch to **Development** (the newest test build, e.g. `2.2-unstable-695`) or pick a specific release. It sets the same `DOCKER_SATNOGS_CLIENT_IMAGE` value as `satnogs-setup` → Advanced → Development. On Development the header shows **SatNOGS dev update** when a newer test build appears; if the client keeps stopping on a chosen version, the dashboard says so and Stable takes you back. Version changes download about 1 GB, so they're only allowed with a 30-minute gap before the next pass.
 - **Grade publishing (MQTT)** card in Settings: turn sending grades to your MQTT broker on or off, set the broker, port, topic and an optional login, and **Send test message** to check it reaches Node-RED. Saving restarts only the grader, never the SatNOGS client. The dashboard's Station health shows whether the grader is running, where grades go and when the last one was sent (or why sending failed).
 
+![Scheduler](docs/images/scheduler.png)
+*Scheduler tab: passes for another station, EA5WA's 342 in Spain, picked from the Station drop-down and starred. Passes already taken there are greyed out.*
+
 ![Settings](docs/images/settings.png)
+*Settings tab: station, radio, rotator and artifact settings, the SatNOGS client version and the Grade publishing (MQTT) card.*
 
 **On an existing station**, use `install.sh` (see [Add it to an existing station](#add-it-to-an-existing-station)), or install just the dashboard by hand:
 ```
