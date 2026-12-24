@@ -27,7 +27,7 @@ import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.12.26"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.12.27"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -391,6 +391,7 @@ def status():
         "health": cached("health", 20, health),
         "grader": cached("grader", 15, grader_status),
         "versions": versions(),
+        "grsat": grsat_state(),
         "upcoming": ups,
         "grades": [enrich(g) for g in grades] if grades is not None else None,
         "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
@@ -488,7 +489,11 @@ FIELDS = [
     ("satnogs_keep_artifacts", "Keep artifact files on the station", "bool", "Artifacts", ""),
     ("docker_satnogs_client_image", "SatNOGS client version", "image", "SatNOGS software",
      "Same as satnogs-setup > Advanced > Development > DOCKER_SATNOGS_CLIENT_IMAGE"),
+    ("gr_satellites_enabled", "Decode with gr-satellites", "bool", "SatNOGS software",
+     "Decodes extra satellites during each pass and uploads the frames to SatNOGS "
+     "(satnogs-setup > Advanced > Addons, plus the signal feed it needs)."),
 ]
+GRSAT_KEY, GRSAT_FEED = "gr_satellites_enabled", "127.0.0.1"   # radio -> gr-satellites, inside the client container
 CLIENT_KEY = "docker_satnogs_client_image"
 KINDS = {f[0]: f[2] for f in FIELDS}
 PATTERNS = {
@@ -554,6 +559,14 @@ def validate(changes):
             errors[k] = "out of range"
             continue
         clean[k] = v
+    if GRSAT_KEY in clean and not errors:
+        # gr-satellites only receives the signal if the flowgraph sends it (UDP_DUMP_HOST);
+        # SatNOGS's default is empty. Set it with the switch; leave a value someone chose themselves.
+        cur = (read_config()[0].get("udp_dump_host") or "").strip()
+        if clean[GRSAT_KEY] == "true" and not cur:
+            clean["udp_dump_host"] = GRSAT_FEED
+        elif clean[GRSAT_KEY] == "false" and cur == GRSAT_FEED:
+            clean["udp_dump_host"] = None
     return clean, errors
 
 
@@ -621,7 +634,8 @@ def settings_view():
             f["dev"] = latest.get("hub_dev")
             f["choices"] = latest.get("hub_tags") or []
         fields.append(f)
-    other = sorted(k for k in vals if k not in KINDS and not re.search(r"token|pass|secret|api_key|private", k))
+    other = sorted(k for k in vals if k not in KINDS and not re.search(r"token|pass|secret|api_key|private", k)
+                   and not (k == "udp_dump_host" and vals.get(k) == GRSAT_FEED))
     return {"fields": fields, "other_keys": other, "backups": backups()[:10], "apply": apply_state()}
 
 
@@ -1147,6 +1161,16 @@ def schedule_obs(items, target=None):
     if refused:
         msg += " Refused: " + " | ".join("%s: %s" % (label(it), why) for it, why in refused)[:600]
     return n, msg
+
+
+def grsat_state():
+    """Is the gr-satellites add-on on, and will it actually get the radio's signal?"""
+    try:
+        v = read_config()[0]
+    except Exception:
+        return None
+    on = as_bool(v.get(GRSAT_KEY, "false"))
+    return {"on": on, "feed": bool((v.get("udp_dump_host") or "").strip())}
 
 
 def light_pi():
@@ -2133,6 +2157,9 @@ function render() {
   if (st.status === 'Offline' && st.is_connected === true && st.is_available === false)
     rows.push(['SatNOGS', '<span class="warn">Connected, but <b>Available</b> is unticked on the station\'s SatNOGS page: observations you schedule still run, but other SatNOGS users can\'t schedule on it.</span>']);
   if (st.client_version || st.last_seen) rows.push(['SatNOGS sees', esc(st.client_version || '?') + (st.last_seen ? ', last heard ' + esc(fmtT(st.last_seen)) : ', never heard from')]);
+  const GS = data.grsat;
+  if (GS) rows.push(['gr-satellites', GS.on ? (GS.feed ? '<span class="ok">on</span> <span class="sub">(extra frames go to SatNOGS)</span>'
+      : '<span class="warn">on, but no signal feed (udp_dump_host is empty): switch it off and on in Settings</span>') : '<span class="sub">off</span>']);
   const gr = data.grader;
   if (gr && gr.installed) {
     rows.push(['Grader', gr.active === 'active' ? '<span class="ok">running</span>' : `<span class="bad">${esc(gr.active)}</span>`]);

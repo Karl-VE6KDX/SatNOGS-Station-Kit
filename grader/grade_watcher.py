@@ -35,7 +35,7 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
-KIT_VERSION = "2026.12.26"   # SatNOGS Station Kit version
+KIT_VERSION = "2026.12.27"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 
