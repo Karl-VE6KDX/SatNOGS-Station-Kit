@@ -35,11 +35,16 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
-KIT_VERSION = "2027.01.01"   # SatNOGS Station Kit version
+KIT_VERSION = "2027.01.02"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
 KEEP_N = int(os.getenv("WATERFALL_KEEP", "10"))       # how many recent waterfall pictures to keep
+# decoded pictures (SSTV, weather images, ...) the client writes as data_<obs>_*.png/.jpg before uploading
+PIC_GLOB = os.getenv("PICTURE_GLOB", "/tmp/.satnogs/data/data_*.png /tmp/.satnogs/data/data_*.jpg")
+PIC_DIR = os.getenv("PICTURE_KEEP_DIR", "/var/lib/satnogs-grader/pictures")
+PIC_N = int(os.getenv("PICTURE_KEEP", "40"))
+PIC_RE = re.compile(r"^data_(\d+)_[A-Za-z0-9._-]*\.(png|jpg)$")
 
 SENT = os.path.join(GRADES_DIR, "sent")
 ID_RE = re.compile(r"waterfall_(\d+)_")
@@ -54,9 +59,9 @@ def dexec(args, timeout=120):
                           capture_output=True, text=True, timeout=timeout)
 
 
-def list_waterfalls():
-    """Return {path: size} for waterfall PNGs currently in the container."""
-    r = dexec(["sh", "-c", "for f in %s; do [ -f \"$f\" ] && stat -c '%%s %%n' \"$f\"; done" % WF_GLOB],
+def list_waterfalls(glob=None):
+    """Return {path: size} for files matching the glob (default: waterfall PNGs) in the container."""
+    r = dexec(["sh", "-c", "for f in %s; do [ -f \"$f\" ] && stat -c '%%s %%n' \"$f\"; done" % (glob or WF_GLOB)],
               timeout=30)
     out = {}
     if r.returncode != 0:
@@ -149,6 +154,32 @@ def keep_waterfall(obs_id, path):
         say("couldn't keep waterfall for %s: %r" % (obs_id, e))
 
 
+def keep_picture(path):
+    """Copy a decoded picture out of the container for the dashboard's Pictures box (newest PIC_N)."""
+    name = os.path.basename(path)
+    if PIC_N <= 0 or not PIC_RE.match(name):
+        return
+    try:
+        os.makedirs(PIC_DIR, exist_ok=True)
+        dst = os.path.join(PIC_DIR, name)
+        if os.path.exists(dst):
+            return
+        r = subprocess.run([DOCKER, "exec", CONTAINER, "cat", path], capture_output=True, timeout=60)
+        head = r.stdout[:8]
+        if r.returncode == 0 and (head == b"\x89PNG\r\n\x1a\n" or head[:3] == b"\xff\xd8\xff"):
+            tmp = os.path.join(PIC_DIR, "." + name + ".tmp")
+            with open(tmp, "wb") as f:
+                f.write(r.stdout)
+            os.replace(tmp, dst)
+            say("kept picture %s" % name)
+        pics = sorted((f for f in os.listdir(PIC_DIR) if PIC_RE.match(f)),
+                      key=lambda f: os.path.getmtime(os.path.join(PIC_DIR, f)), reverse=True)
+        for f in pics[PIC_N:]:
+            os.remove(os.path.join(PIC_DIR, f))
+    except Exception as e:               # nice to have; never stop grading over it
+        say("couldn't keep picture %s: %r" % (name, e))
+
+
 def main():
     os.makedirs(SENT, exist_ok=True)
     note(last_err=None, err_at=None, watcher_version=KIT_VERSION)   # settings may have changed: start clean
@@ -157,6 +188,7 @@ def main():
         % (CONTAINER, WF_GLOB, ("mqtt://%s:%s/%s" % (MQTT_HOST, MQTT_PORT, MQTT_TOPIC)) if MQTT_HOST else GRADES_DIR))
     last_size = {}      # path -> size seen on previous poll
     graded = set()      # paths already handled this run
+    pic_size, pic_done = {}, set()
     while True:
         try:
             current = list_waterfalls()
@@ -186,6 +218,14 @@ def main():
             last_size = current
             # forget paths the client has already uploaded and removed
             graded &= set(current)
+            if PIC_N > 0:
+                pics = list_waterfalls(PIC_GLOB)
+                for path, size in pics.items():
+                    if path not in pic_done and size > 0 and pic_size.get(path) == size:
+                        keep_picture(path)       # same size on two polls: finished writing
+                        pic_done.add(path)
+                pic_size = pics
+                pic_done &= set(pics)
         except subprocess.TimeoutExpired:
             say("docker exec timed out")
         except Exception as e:
