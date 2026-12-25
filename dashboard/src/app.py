@@ -1,0 +1,2496 @@
+#!/usr/bin/env python3
+"""SatNOGS station dashboard and settings page.
+
+A small web page on the station Pi:
+  Dashboard: station health, upcoming passes, latest grade, grade history,
+             signal % per satellite. Open to anyone on your home network.
+  Scheduler: find passes and schedule them on SatNOGS Network by hand, and/or
+             let it fill the next hours from a priority list every hour
+             (needs python3-sgp4 and the SatNOGS DB token; login required).
+  Settings:  change the station's SatNOGS settings and apply them (the same
+             apply step as Exit in satnogs-setup). Log in with the Pi's own
+             SSH user name and password (a user in the sudo group).
+             Also turns MQTT publishing of grades on/off (station-side grader).
+
+  Install / update:  sudo python3 satnogs-dash.py --install
+  Remove:            sudo python3 /usr/local/sbin/satnogs-dash --uninstall
+  Page:              http://<pi-address>:8080
+
+Safety: tokens are never sent to the browser, only replaced; only known
+settings keys can be changed and every value is checked; the old config.yml is
+saved before each change (last 10 kept, Undo restores the newest); applying is
+refused while an observation is running or about to start; the Settings page
+only accepts requests from itself. Keep it on your home network: never forward
+port 8080 on your router. Python standard library only.
+"""
+import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from statistics import median
+
+KIT_VERSION = "2026.33.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
+# The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
+SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
+                "roles%2Fsatnogs%2Fdefaults%2Fmain.yml/raw?ref=stable")
+SATNOGS_HUB = "https://hub.docker.com/v2/repositories/librespace/satnogs-client/tags?page_size=50&ordering=last_updated"
+PORT = int(os.environ.get("DASH_PORT", "8080"))
+BIND = os.environ.get("DASH_BIND", "0.0.0.0")
+BIND_ROOT = os.environ.get("DASH_BINDMOUNTS", "/var/lib/docker-bindmounts")
+CONF = BIND_ROOT + "/ansible_ansible/etc/ansible/host_vars/ansible/config.yml"
+GRADES = BIND_ROOT + "/satnogs_satnogs-client/opt/satnogs-non-free/grades"
+STATE = os.environ.get("DASH_STATE", "/var/lib/satnogs-dash")
+WATERFALLS = os.environ.get("DASH_WATERFALLS", "/var/lib/satnogs-grader/waterfalls")   # kept by the grader
+PICTURES = os.environ.get("DASH_PICTURES", "/var/lib/satnogs-grader/pictures")         # decoded pictures, kept by the grader
+API = "https://network.satnogs.org/api"
+UA = {"User-Agent": "satnogs-dash/1 (station dashboard)"}
+
+lock = threading.Lock()
+cache = {}          # key -> (time, value)
+obs_cache = {}      # obs id -> observation details from the SatNOGS API
+
+
+net = {"ok_at": None, "error": None, "error_at": None, "backoff_until": 0}
+
+
+def cached(key, ttl, fn):
+    """Return a cached value; refresh it after ttl seconds. If a refresh fails,
+    keep showing the last good value, but record the failure so the page can say
+    the data is out of date (and retry after ttl, not on every request)."""
+    with lock:
+        hit = cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+    try:
+        val = fn()
+    except Exception as e:
+        with lock:
+            net["error"], net["error_at"] = str(e)[:200], time.time()
+        val = hit[1] if hit else {"error": str(e)[:200]}
+    with lock:
+        cache[key] = (time.time(), val)
+    return val
+
+
+def run(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def fetch_json(url, timeout=15, fresh=False, want_next=False, marker=True):
+    """GET from SatNOGS Network. Shares one polite budget across the dashboard:
+    after a 429 (too many requests) it stops asking until SatNOGS says it may.
+    With want_next, returns (data, url of the next page or None) from the Link header."""
+    if time.time() < net["backoff_until"]:
+        raise RuntimeError("SatNOGS asked us to slow down; next try %s" %
+                           time.strftime("%H:%M", time.localtime(net["backoff_until"])))
+    hdrs = dict(UA)
+    nettok = net_token()
+    if nettok and url.startswith(API + "/"):
+        # SatNOGS Network allows 240 requests/hour with a token, only 60 without
+        hdrs["Authorization"] = "Token " + nettok
+    if fresh:
+        # SatNOGS answers carry cache-control max-age=3600, so a CDN can hand back an
+        # hour-old copy. For live data (station status, upcoming passes) ask for a
+        # fresh one: a per-minute marker in the address plus no-cache headers.
+        # (Next-page links from SatNOGS already carry the first page's marker.)
+        if marker:
+            url += ("&" if "?" in url else "?") + "_t=%d" % (time.time() // 60)
+        hdrs.update({"Cache-Control": "no-cache", "Pragma": "no-cache"})
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=timeout) as r:
+            data = json.load(r)
+            link = r.headers.get("Link") or ""
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            try:
+                wait = int(e.headers.get("Retry-After", "600"))
+            except ValueError:
+                wait = 600
+            net["backoff_until"] = time.time() + min(max(wait, 60), 3600)
+            raise RuntimeError("SatNOGS rate limit (HTTP 429)")
+        raise RuntimeError("SatNOGS HTTP %d" % e.code)
+    with lock:
+        net["ok_at"], net["error"] = time.time(), None
+    if want_next:
+        m = re.search(r'<([^>]+)>\s*;\s*rel="next"', link)
+        nxt = m.group(1) if m else None
+        if nxt and not nxt.startswith(API + "/"):      # only ever follow links back to SatNOGS Network
+            raise RuntimeError("unexpected next-page link from SatNOGS")
+        return data, nxt
+    return data
+
+
+def net_token():
+    try:
+        return (read_config()[0].get("satnogs_api_token") or "").strip()
+    except Exception:
+        return ""
+
+
+def fetch_all(url, fresh=False, max_pages=40):
+    """Every page of a SatNOGS Network list. The API gives 25 per page, newest
+    (furthest in the future) first, so the nearest passes are on the LAST page.
+    Any page that fails raises, so callers never act on a partial list."""
+    out, page = [], 0
+    while url:
+        page += 1
+        if page > max_pages:
+            raise RuntimeError("SatNOGS list longer than %d pages" % max_pages)
+        data, url = fetch_json(url, fresh=fresh, want_next=True, marker=(page == 1))
+        if not isinstance(data, list):
+            raise RuntimeError("SatNOGS sent an unexpected answer on page %d" % page)
+        out.extend(data)
+    return out
+
+
+def station_id():
+    try:
+        with open(CONF) as f:
+            for line in f:
+                m = re.match(r"\s*satnogs_station_id\s*:\s*['\"]?(\d+)", line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+# ---------- health ----------
+THROTTLE_BITS = {0: "under-voltage now", 1: "frequency capped now", 2: "throttled now",
+                 3: "soft temperature limit now", 16: "under-voltage since boot",
+                 17: "frequency capped since boot", 18: "throttled since boot",
+                 19: "soft temperature limit since boot"}
+
+
+def health():
+    h = {}
+    try:
+        h["temp_c"] = round(int(open("/sys/class/thermal/thermal_zone0/temp").read()) / 1000, 1)
+    except Exception:
+        h["temp_c"] = None
+    out = run(["vcgencmd", "get_throttled"])
+    m = re.search(r"0x([0-9a-fA-F]+)", out)
+    if m:
+        v = int(m.group(1), 16)
+        h["throttled"] = "0x%x" % v
+        h["throttle_flags"] = [t for b, t in THROTTLE_BITS.items() if v & (1 << b)]
+    du = shutil.disk_usage("/")
+    h["disk_free_gb"] = round(du.free / 1e9, 1)
+    h["disk_used_pct"] = round(100 * du.used / du.total)
+    try:
+        h["load"] = float(open("/proc/loadavg").read().split()[0])
+        h["uptime_s"] = int(float(open("/proc/uptime").read().split()[0]))
+        mem = dict(l.split(":", 1) for l in open("/proc/meminfo"))
+        tot, avail = int(mem["MemTotal"].split()[0]), int(mem["MemAvailable"].split()[0])
+        h["mem_used_pct"] = round(100 * (tot - avail) / tot)
+        h["model"] = open("/proc/device-tree/model").read().strip("\x00\n")
+    except Exception:
+        pass
+    cont = []
+    for line in run(["docker", "ps", "-a", "--format", "{{.Names}}|{{.Status}}|{{.Image}}"]).splitlines():
+        p = line.split("|")
+        if len(p) == 3:
+            cont.append({"name": p[0], "status": p[1], "image": p[2]})
+    h["containers"] = cont
+    st = run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "satnogs_satnogs-client"]).split()
+    h["client"] = {"state": st[0], "restarts": int(st[1])} if len(st) == 2 else None
+    return h
+
+
+# ---------- SatNOGS Network ----------
+def upcoming(sid):
+    # all pages: with more than 25 future observations the nearest ones are on the last page
+    data = fetch_all(f"{API}/observations/?ground_station={sid}&status=future&format=json", fresh=True)
+    keep = ("id", "start", "end", "tle0", "norad_cat_id", "max_altitude", "transmitter_mode",
+            "transmitter_description", "observer")
+    out = []
+    for o in data:
+        p = {k: o.get(k) for k in keep}
+        p["sat"], p["max_altitude"] = sat_name(o), deg(o.get("max_altitude"))
+        out.append(p)
+    return sorted(out, key=lambda o: o["start"] or "")
+
+
+def station_info(sid):
+    d = fetch_json(f"{API}/stations/?id={sid}&format=json", fresh=True)
+    d = d[0] if d else {}
+    return {k: d.get(k) for k in ("id", "name", "status", "last_seen", "client_version",
+                                  "is_connected", "is_available", "testing", "owner")}
+
+
+# ---------- who uses this station: finished observations kept on the Pi ----------
+# SatNOGS lists observations 25 at a time, newest first. A year on a busy station is
+# ~220 pages, so the history is filled in slowly in the background (USAGE_PAGES per
+# round, a round every USAGE_EVERY seconds) and then topped up with the newest pages.
+USAGE_FILE = STATE + "/usage.json"
+USAGE_DAYS, USAGE_PAGES, USAGE_EVERY, USAGE_RECENT = 366, 8, 1200, 2 * 86400
+USAGE_V = 2                                 # 2: also keeps decoded pictures (SSTV etc.) per observation
+usage = {"v": USAGE_V, "sid": None, "obs": {}, "pics": {}, "next": None, "done": False, "err": None, "at": 0}
+PIC_EXT = re.compile(r"\.(png|jpe?g|gif|bmp)$", re.I)
+
+
+def iso_ts(t):
+    try:
+        return calendar.timegm(time.strptime(t[:19], "%Y-%m-%dT%H:%M:%S"))
+    except Exception:
+        return None
+
+
+def load_usage():
+    try:
+        u = json.load(open(USAGE_FILE))
+        if isinstance(u.get("obs"), dict) and u.get("v") == USAGE_V:
+            usage.update(u)                 # an older file is collected again (it has no pictures)
+    except Exception:
+        pass
+
+
+def save_usage():
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        tmp = USAGE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({k: usage[k] for k in ("v", "sid", "obs", "pics", "next", "done")}, f, separators=(",", ":"))
+        os.replace(tmp, USAGE_FILE)
+    except Exception:
+        pass
+
+
+def usage_take(rows, now):
+    """Store finished observations: id -> [start, end, observer, status]. Returns the
+    oldest start seen on the page."""
+    oldest = None
+    for o in rows:
+        a, b = iso_ts(o.get("start") or ""), iso_ts(o.get("end") or "")
+        if a is None or b is None:
+            continue
+        oldest = a if oldest is None else min(oldest, a)
+        if b <= now and (o.get("status") or "") != "future":
+            usage["obs"][str(o["id"])] = [int(a), int(b), str(o.get("observer") or "?")[:40], str(o.get("status") or "")[:10]]
+            img = [d.get("payload_demod") for d in (o.get("demoddata") or [])
+                   if isinstance(d, dict) and str(d.get("payload_demod") or "").startswith(PIC_HOST + "/")
+                   and PIC_EXT.search(str(d.get("payload_demod")))]
+            if img:
+                usage["pics"][str(o["id"])] = {"t": int(a), "sat": (sat_name(o) or "")[:60], "who": str(o.get("observer") or "")[:40], "img": img[:12]}
+    return oldest
+
+
+def usage_round():
+    sid = station_id()
+    if not sid:
+        return
+    if usage["sid"] != sid:                 # station changed: start again
+        usage.update(sid=sid, obs={}, pics={}, next=None, done=False)
+    now, cut = time.time(), time.time() - USAGE_DAYS * 86400
+    first = f"{API}/observations/?ground_station={sid}&format=json"
+    # 1. newest pages until two days back: new passes, and grades that changed recently
+    url, pages = first, 0
+    while url and pages < 6:
+        rows, nxt = fetch_json(url, fresh=True, want_next=True, marker=url == first)
+        pages += 1
+        oldest = usage_take(rows, now)
+        if oldest is None or oldest < now - USAGE_RECENT:
+            break
+        url = nxt
+    if usage["next"] is None and not usage["done"]:
+        usage["next"] = nxt                 # first run: the backfill carries on from here
+        if not nxt:
+            usage["done"] = True
+    # 2. a few older pages, until a year back
+    n = 0
+    while usage["next"] and not usage["done"] and n < USAGE_PAGES:
+        rows, nxt = fetch_json(usage["next"], want_next=True)
+        n += 1
+        oldest = usage_take(rows, now)
+        usage["next"] = nxt
+        if not nxt or (oldest is not None and oldest < cut):
+            usage["done"], usage["next"] = True, None
+    for k in [k for k, v in usage["obs"].items() if v[1] < cut]:
+        del usage["obs"][k]
+        usage["pics"].pop(k, None)
+    usage["at"], usage["err"] = time.time(), None
+    save_usage()
+
+
+def usage_loop():
+    load_usage()
+    time.sleep(30)
+    while True:
+        try:
+            usage_round()
+        except Exception as e:
+            usage["err"] = str(e)[:200]
+        # quicker while the year is still being filled in, then hourly
+        time.sleep(USAGE_EVERY if not usage["done"] else 3600)
+
+
+PIC_HOST = "https://s3.eu-central-1.wasabisys.com"   # where SatNOGS keeps observation files
+
+
+def pictures_report(limit=30):
+    """Newest decoded pictures for this station: copies the grader kept on the Pi, plus pictures
+    attached to the station's observations on SatNOGS (also ones uploaded by someone else)."""
+    by = {}
+    try:
+        for f in os.listdir(PICTURES):
+            m = re.fullmatch(r"data_(\d+)_[A-Za-z0-9._-]*\.(png|jpg)", f)
+            if m:
+                by.setdefault(m.group(1), {"obs": int(m.group(1)), "local": [], "img": [],
+                                           "t": int(os.path.getmtime(os.path.join(PICTURES, f)))})["local"].append(f)
+    except OSError:
+        pass
+    for k, v in usage.get("pics", {}).items():
+        e = by.setdefault(k, {"obs": int(k), "local": [], "img": [], "t": v["t"]})
+        e.update(sat=v.get("sat"), who=v.get("who"), img=v.get("img", []), t=v["t"])
+    out = []
+    for e in sorted(by.values(), key=lambda e: e["t"], reverse=True):
+        local = sorted(e["local"])
+        # a picture kept on the Pi is shown from the Pi; SatNOGS copies cover the rest
+        names = {u.rsplit("/", 1)[-1] for u in e["img"]}
+        urls = ["/picture/" + f for f in local] + [u for u in e["img"] if u.rsplit("/", 1)[-1] not in set(local)]
+        if not local and not names:
+            continue
+        if not e.get("sat"):                # picture kept on the Pi before SatNOGS lists it: name from the grades
+            c = obs_cache.get(str(e["obs"]))
+            if c:
+                e["sat"] = sat_name(c) or ""
+                t = iso_ts(c.get("start") or "")
+                e["t"] = int(t) if t else e["t"]
+        for u in urls:
+            out.append({"obs": e["obs"], "t": e["t"], "sat": e.get("sat") or "", "who": e.get("who") or "", "url": u})
+        if len(out) >= limit:
+            break
+    return {"pictures": out[:limit]}
+
+
+def to_grade(sid):
+    """Finished observations on this station that SatNOGS still lists as not graded (only ones
+    with a waterfall: without one they can't be graded). Read at most 8 pages; cached 30 min."""
+    if not sid:
+        return None
+    n, pages, url, now = 0, 0, f"{API}/observations/?ground_station={sid}&status=unknown&format=json", time.time()
+    first = url
+    while url and pages < 8:
+        rows, url = fetch_json(url, fresh=True, want_next=True, marker=url == first)
+        pages += 1
+        for o in rows:
+            e = iso_ts(o.get("end") or "")
+            if o.get("waterfall") and e and e < now:
+                n += 1
+    return {"n": n, "more": bool(url),
+            "link": f"https://network.satnogs.org/observations/?station={sid}&future=0&good=0&bad=0&failed=0"}
+
+
+def usage_report():
+    now = time.time()
+    obs = list(usage["obs"].values())
+    first = min((o[0] for o in obs), default=None)
+    out = {"periods": {}, "done": usage["done"], "since": first, "err": usage["err"], "at": usage["at"]}
+    for name, days in (("week", 7), ("month", 30), ("year", 365)):
+        t0 = now - days * 86400
+        by = {}
+        busy = 0
+        for a, b, who, st in obs:
+            if a < t0:
+                continue
+            r = by.setdefault(who, {"user": who, "passes": 0, "secs": 0, "good": 0, "rated": 0})
+            r["passes"] += 1
+            r["secs"] += b - a
+            busy += b - a
+            if st in ("good", "bad", "failed"):
+                r["rated"] += 1
+                r["good"] += st == "good"
+        rows = sorted(by.values(), key=lambda r: (-r["secs"], -r["passes"], r["user"]))
+        complete = usage["done"] or (first is not None and first <= t0)
+        out["periods"][name] = {"rows": rows, "busy": busy, "span": days * 86400, "complete": complete,
+                                "have_days": round((now - first) / 86400) if first else 0}
+    return out
+
+
+def load_obs_cache():
+    try:
+        obs_cache.update(json.load(open(STATE + "/obs-cache.json")))
+    except Exception:
+        pass
+
+
+def save_obs_cache():
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        tmp = STATE + "/obs-cache.json.tmp"
+        json.dump(obs_cache, open(tmp, "w"))
+        os.replace(tmp, STATE + "/obs-cache.json")
+    except Exception:
+        pass
+
+
+last_lookup = [0.0]
+
+
+def obs_details(ids, budget=2):
+    """Fill in satellite, mode and timing for graded observations (a few per request)."""
+    if time.time() - last_lookup[0] < 60:
+        return
+    last_lookup[0] = time.time()
+    changed = False
+    for oid in ids:
+        if str(oid) in obs_cache or budget <= 0:
+            continue
+        budget -= 1
+        try:
+            o = fetch_json(f"{API}/observations/{oid}/?format=json")
+            obs_cache[str(oid)] = {k: o.get(k) for k in
+                                   ("tle0", "norad_cat_id", "start", "end", "max_altitude",
+                                    "transmitter_mode", "status")}
+            changed = True
+        except Exception:
+            break  # network trouble: try again on the next refresh
+    if changed:
+        save_obs_cache()
+
+
+# ---------- grades ----------
+def read_grades(limit=200):
+    files = []
+    for d in (GRADES, GRADES + "/sent"):
+        try:
+            files += [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".json")]
+        except OSError:
+            pass
+    if not files and not os.path.isdir(GRADES):
+        return None  # grader not installed on this station
+    files.sort(key=os.path.getmtime, reverse=True)
+    out, seen = [], set()
+    for f in files:
+        try:
+            g = json.load(open(f))
+        except Exception:
+            continue
+        if g.get("obs_id") in seen:
+            continue
+        seen.add(g.get("obs_id"))
+        out.append(g)
+        if len(out) >= limit:
+            break
+    return out
+
+
+# Satellite names as SatNOGS DB has them (e.g. "HOD-HOD"), looked up once per
+# satellite and refreshed weekly. Until looked up, the tracking-data name is used.
+DB_API = "https://db.satnogs.org/api"
+sat_names = {}          # norad id (str) -> [name, fetched_at]
+last_name_lookup = [0.0]
+
+
+def load_sat_names():
+    try:
+        sat_names.update(json.load(open(STATE + "/sat-names.json")))
+    except Exception:
+        pass
+
+
+def resolve_names(norads, budget=5):
+    if time.time() - last_name_lookup[0] < 60:
+        return
+    last_name_lookup[0] = time.time()
+    changed = False
+    for n in norads:
+        n = str(n)
+        hit = sat_names.get(n)
+        if (hit and time.time() - hit[1] < 7 * 86400) or budget <= 0 or not n.isdigit():
+            continue
+        budget -= 1
+        try:
+            d = fetch_json(f"{DB_API}/satellites/?norad_cat_id={n}&format=json")
+            name = (d[0].get("name") or "").strip() if d else ""
+            sat_names[n] = [name, time.time()]
+            changed = True
+        except Exception:
+            break
+    if changed:
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            tmp = STATE + "/sat-names.json.tmp"
+            json.dump(sat_names, open(tmp, "w"))
+            os.replace(tmp, STATE + "/sat-names.json")
+        except Exception:
+            pass
+
+
+# The whole SatNOGS DB satellite list, read once a day in the background (about 1.6 MB) and kept
+# compactly: norad -> [name, [other names]]. Space-Track's orbit data often still calls a new
+# satellite "OBJECT F"; this gives it its real name (JAMX01) everywhere.
+CATALOG_FILE = STATE + "/sat-catalog.json"
+catalog = {"at": 0, "names": {}}
+
+
+def load_catalog():
+    try:
+        c = json.load(open(CATALOG_FILE))
+        if isinstance(c.get("names"), dict):
+            catalog.update(c)
+    except Exception:
+        pass
+
+
+def refresh_catalog():
+    d = fetch_json(f"{DB_API}/satellites/?format=json", timeout=120)
+    names = {}
+    for x in d if isinstance(d, list) else []:
+        n, nm = x.get("norad_cat_id"), (x.get("name") or "").strip()
+        if not n or not nm:
+            continue
+        alt = [a.strip() for a in re.split(r"[,;\n]", x.get("names") or "") if a.strip() and a.strip() != nm][:6]
+        names[str(n)] = [nm[:60], alt]
+    if len(names) < 100:                       # something odd came back: keep what we have
+        raise RuntimeError("satellite list looks incomplete (%d)" % len(names))
+    catalog.update(at=time.time(), names=names)
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(CATALOG_FILE + ".tmp", "w") as f:
+            json.dump(catalog, f, separators=(",", ":"))
+        os.replace(CATALOG_FILE + ".tmp", CATALOG_FILE)
+    except Exception:
+        pass
+
+
+def catalog_loop():
+    load_catalog()
+    time.sleep(20)
+    while True:
+        wait = 3600
+        if time.time() - catalog["at"] > 24 * 3600:
+            try:
+                refresh_catalog()
+            except Exception:
+                wait = 3600                    # try again in an hour
+        time.sleep(wait)
+
+
+def sat_name(o):
+    c = catalog["names"].get(str(o.get("norad_cat_id") or ""))
+    if c:
+        return c[0]
+    hit = sat_names.get(str(o.get("norad_cat_id") or ""))
+    if hit and hit[0]:
+        return hit[0]
+    n = (o.get("tle0") or "").strip()
+    n = re.sub(r"^0\s+", "", n)          # TLE line-0 names start with "0 "
+    if n:
+        return n
+    return ("NORAD %s" % o["norad_cat_id"]) if o.get("norad_cat_id") else None
+
+
+def sat_aka(norad, tle0=None):
+    """Other names a satellite goes by: DB alternative names and the orbit data's name."""
+    c = catalog["names"].get(str(norad))
+    out = list(c[1]) if c else []
+    t = re.sub(r"^0\s+", "", (tle0 or "").strip())
+    if t and c and t not in out and t != c[0]:      # without a DB name, the orbit-data name is the name
+        out.append(t)
+    return out[:6]
+
+
+def deg(v):
+    try:
+        return round(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def iso_s(t):
+    return calendar.timegm(time.strptime(t[:19], "%Y-%m-%dT%H:%M:%S")) if t else None
+
+
+def enrich(g):
+    o = obs_cache.get(str(g.get("obs_id")), {})
+    ch = g.get("checks", {}) or {}
+    dur = None
+    if o.get("start") and o.get("end"):
+        dur = iso_s(o["end"]) - iso_s(o["start"])
+    # waterfall rows -> fraction of the pass (time runs bottom to top, plot y 10..1590)
+    pos = lambda y: max(0.0, min(1.0, (1590 - y) / 1580))
+    packets = [round(pos(p[0]), 4) for p in (ch.get("both", []) + ch.get("cw", [])) if p]
+    bursts = [round(pos(b[0]), 4) for b in ch.get("wide_bursts", []) if b]
+    note = ""
+    if dur and len(bursts) >= 3:
+        secs = sorted(b * dur for b in bursts)
+        gaps = [b - a for a, b in zip(secs, secs[1:])]
+        if gaps and 14 <= median(gaps) <= 20:
+            note = "Bursts every ~%.0f s: likely a local 433 MHz sensor" % median(gaps)
+    return {"obs_id": g.get("obs_id"), "url": g.get("url"), "verdict": g.get("verdict"),
+            "confidence": g.get("confidence"), "graded_at": g.get("graded_at"),
+            "sat": sat_name(o), "mode": o.get("transmitter_mode"), "max_alt": deg(o.get("max_altitude")),
+            "start": o.get("start"), "duration_s": dur, "packets": packets, "bursts": bursts,
+            "note": note}
+
+
+def waterfall_ids():
+    """Observation ids whose waterfall picture the grader kept (newest first)."""
+    try:
+        fs = [f for f in os.listdir(WATERFALLS) if re.fullmatch(r"\d+\.png", f)]
+    except OSError:
+        return []
+    fs.sort(key=lambda f: os.path.getmtime(os.path.join(WATERFALLS, f)), reverse=True)
+    return [int(f[:-4]) for f in fs]
+
+
+def status():
+    sid = station_id()
+    grades = read_grades()
+    if grades:
+        obs_details([g.get("obs_id") for g in grades[:100] if g.get("obs_id")])
+    ups = cached("upcoming", 900, lambda: upcoming(sid)) if sid else []
+    if isinstance(ups, list):
+        norads = [p.get("norad_cat_id") for p in ups]
+        norads += [obs_cache.get(str(g.get("obs_id")), {}).get("norad_cat_id") for g in (grades or [])[:100]]
+        resolve_names(list(dict.fromkeys(n for n in norads if n)))
+        ups = [dict(p, sat=sat_name(p)) for p in ups]
+    return {
+        "now": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "station_id": sid,
+        "station": cached("station", 300, lambda: station_info(sid)) if sid else None,
+        "health": cached("health", 20, health),
+        "grader": cached("grader", 15, grader_status),
+        "versions": versions(),
+        "grsat": grsat_state(),
+        "waterfalls": waterfall_ids(),
+        "to_grade": cached("to_grade", 1800, lambda: to_grade(sid)),
+        "upcoming": ups,
+        "grades": [enrich(g) for g in grades] if grades is not None else None,
+        "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
+    }
+
+
+# ---------- web ----------
+# ---------- settings: login with the Pi's own password ----------
+import ctypes, grp, hmac, secrets
+
+SESSION_MIN = 30
+sessions = {}       # token -> (user, expires)
+fails = {}          # client ip -> [count, locked_until]
+SHADOW = os.environ.get("DASH_SHADOW", "/etc/shadow")
+ADMIN_GROUP = os.environ.get("DASH_GROUP", "sudo")
+
+
+def _crypt(pw, salt):
+    try:
+        lib = ctypes.CDLL("libcrypt.so.1")
+    except OSError:
+        lib = ctypes.CDLL("libcrypt.so.2")
+    lib.crypt.restype = ctypes.c_char_p
+    lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    r = lib.crypt(pw.encode(), salt.encode())
+    return r.decode() if r else ""
+
+
+def check_password(user, pw):
+    """True if pw is user's login password and user may use sudo (like the pi account)."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user or "") or not pw:
+        return False
+    try:
+        if user not in grp.getgrnam(ADMIN_GROUP).gr_mem:
+            return False
+    except KeyError:
+        return False
+    try:
+        for line in open(SHADOW):
+            p = line.split(":")
+            if p[0] == user:
+                h = p[1]
+                if not h or h[0] in "!*":
+                    return False
+                return hmac.compare_digest(_crypt(pw, h), h)
+    except OSError:
+        pass
+    return False
+
+
+def new_session(user):
+    tok = secrets.token_urlsafe(32)
+    with lock:
+        now = time.time()
+        for t in [t for t, (_, e) in sessions.items() if e < now]:
+            del sessions[t]
+        sessions[tok] = (user, now + SESSION_MIN * 60)
+    return tok
+
+
+def session_user(cookie_header):
+    m = re.search(r"(?:^|;\s*)sdsess=([A-Za-z0-9_-]+)", cookie_header or "")
+    if not m:
+        return None
+    with lock:
+        s = sessions.get(m.group(1))
+        if not s or s[1] < time.time():
+            return None
+        sessions[m.group(1)] = (s[0], time.time() + SESSION_MIN * 60)   # sliding expiry
+        return s[0]
+
+
+# ---------- settings: config.yml ----------
+# Only keys seen on working SatNOGS stations are editable here. Anything else in
+# config.yml is kept exactly as it is.
+FIELDS = [
+    # key, label, kind, group, help
+    ("satnogs_station_id", "Station ID", "int", "Station", "Number from your station page on network.satnogs.org"),
+    ("satnogs_station_lat", "Latitude", "num", "Station", "Decimal degrees, north +"),
+    ("satnogs_station_lon", "Longitude", "num", "Station", "Decimal degrees, east +"),
+    ("satnogs_station_elev", "Elevation (m)", "num", "Station", "Metres above sea level"),
+    ("satnogs_api_token", "Network API token", "token", "Station", "network.satnogs.org: avatar, Dashboard, API key"),
+    ("satnogs_soapy_rx_device", "SDR device", "device", "Radio", "e.g. driver=rtlsdr"),
+    ("satnogs_rx_samp_rate", "Sample rate", "rate", "Radio", "e.g. 2.048e6 (1.024e6 on a Pi 3 with RTL-SDR)"),
+    ("satnogs_antenna", "Antenna port", "word", "Radio", "e.g. RX for RTL-SDR"),
+    ("satnogs_rf_gain", "Gain", "num", "Radio", "e.g. 32.8"),
+    ("satnogs_rot_enabled", "Rotator in use", "bool", "Rotator", "Off for a fixed antenna"),
+    ("hamlib_utils_rot_enabled", "Start the rotator helper (rotctld)", "bool", "Rotator", "Normally the same as above"),
+    ("satnogs_rot_model", "Rotator model", "rotmodel", "Rotator", "e.g. ROT_MODEL_NETROTCTL"),
+    ("satnogs_rot_port", "Rotator port", "port", "Rotator", "e.g. 192.168.0.100:4533 or /dev/ttyUSB0"),
+    ("satnogs_rot_flip", "Flip (for 180° elevation rotators)", "bool", "Rotator", ""),
+    ("hamlib_utils_rot_opts", "rotctld options", "opts", "Rotator", "e.g. -m 2 -r 192.168.0.100:4533"),
+    ("satnogs_artifacts_enabled", "Upload artifacts (raw waterfall data)", "bool", "Artifacts", "Needs the SatNOGS DB token"),
+    ("satnogs_artifacts_api_token", "SatNOGS DB API token", "token", "Artifacts", "db.satnogs.org: avatar, Settings, API Token"),
+    ("satnogs_keep_artifacts", "Keep artifact files on the station", "bool", "Artifacts", ""),
+    ("docker_satnogs_client_image", "SatNOGS client version", "image", "SatNOGS software",
+     "Same as satnogs-setup > Advanced > Development > DOCKER_SATNOGS_CLIENT_IMAGE"),
+    ("gr_satellites_enabled", "Decode with gr-satellites", "bool", "SatNOGS software",
+     "Decodes extra satellites during each pass and uploads the frames to SatNOGS "
+     "(satnogs-setup > Advanced > Addons, plus the signal feed it needs)."),
+]
+GRSAT_KEY, GRSAT_FEED = "gr_satellites_enabled", "127.0.0.1"   # radio -> gr-satellites, inside the client container
+
+# Satellites gr-satellites can decode, with the downlink frequencies (kHz) it decodes them on
+# (CW left out). From gr-satellites 5.9.0, the version in the SatNOGS client image. gr-satellites
+# finds satellites by NORAD number and only hears the slice of radio the station tuned to, so the
+# GR tick picks the transmitter on one of these frequencies.
+GRSAT_VERSION = "5.9.0"
+GRSAT_FREQS = {
+    22825: (436795,), 25397: (435225,435325), 26609: (2400200,), 30776: (435103,), 32789: (145867,),
+    35933: (435950,), 37224: (437305,), 37855: (437493,), 39090: (437568,), 39136: (435950,), 39381:
+    (437425,), 39417: (437356,), 39428: (145870,), 39430: (437250,), 39433: (437325,), 39440:
+    (437445,), 39444: (145935,), 39446: (437384,437385), 39472: (437480,), 40012: (437421,), 40014:
+    (437445,), 40024: (145865,), 40042: (437675,437676), 40043: (435000,), 40054: (437250,), 40074:
+    (145840,), 40377: (437397,), 40378: (437220,), 40379: (437481,), 40654: (145825,), 40903:
+    (145640,), 40906: (145770,), 40907: (145835,), 40908: (437200,437225), 40909: (145890,), 40910:
+    (145955,), 40911: (145705,), 40912: (145475,), 40926: (435645,), 40927: (437645,), 40928:
+    (435645,), 40949: (437250,), 40974: (437375,), 41168: (437485,), 41170: (436400,), 41459:
+    (437485,), 41460: (437425,), 41474: (437345,), 41477: (437100,2401200), 41478: (437100,2401200),
+    41557: (436445,), 41619: (435950,), 41732: (145970,), 41847: (436500,), 41909: (436200,), 41915:
+    (437600,), 42017: (145940,), 42702: (437055,), 42706: (436915,), 42707: (437020,), 42708:
+    (435800,), 42714: (436030,), 42718: (437740,), 42721: (437505,), 42723: (436525,), 42724:
+    (436420,), 42725: (436510,), 42726: (435900,), 42731: (436330,), 42732: (436600,), 42734:
+    (436705,), 42737: (436388,), 42759: (145893,), 42761: (145836,), 42765: (435975,), 42768:
+    (437265,), 42775: (437216,), 42776: (435950,), 42784: (436670,), 42789: (437100,), 42790:
+    (437240,), 42792: (437325,), 42794: (437505,), 42829: (435950,), 43019: (437095,), 43116:
+    (435080,), 43132: (435525,), 43155: (435350,), 43156: (436420,), 43158: (436100,), 43186:
+    (435950,), 43187: (435950,), 43188: (435950,), 43189: (435950,), 43192: (435350,), 43199:
+    (436375,), 43466: (437300,), 43467: (437325,), 43468: (436500,), 43485: (437250,), 43551:
+    (437050,), 43595: (435570,), 43596: (435670,), 43597: (437050,), 43616: (437475,), 43617:
+    (437450,), 43666: (436990,), 43669: (435925,), 43693: (437800,), 43700: (10489750,), 43721:
+    (437350,), 43728: (437250,), 43738: (437450,), 43743: (437775,), 43758: (437250,), 43768:
+    (436600,), 43784: (437275,), 43786: (145860,), 43790: (435200,435800), 43792: (437000,), 43793:
+    (437250,), 43798: (437150,), 43803: (145840,), 43804: (437775,), 43805: (436500,), 43814:
+    (435275,), 43855: (437560,), 43879: (435700,), 43880: (435600,), 43881: (435700,), 43908:
+    (437060,), 43937: (435900,), 44030: (437500,), 44045: (435775,), 44083: (437175,), 44103:
+    (436730,), 44109: (437265,), 44332: (436200,), 44352: (437525,), 44355: (145825,437600), 44356:
+    (437485,), 44359: (437485,437535), 44365: (437475,), 44369: (437200,), 44392: (436500,), 44393:
+    (435700,), 44394: (436250,), 44404: (436000,), 44406: (437525,), 44412: (435950,), 44419:
+    (435700,), 44420: (437025,), 44426: (435500,), 44427: (435500,), 44429: (436950,), 44530:
+    (435840,), 44830: (437175,), 44832: (437150,), 44854: (436400,), 44878: (437200,), 44881:
+    (145890,), 44885: (145900,436100), 45115: (436350,), 45258: (437300,), 45263: (437350,), 45598:
+    (437200,), 45857: (436200,), 46274: (437515,), 46276: (437405,), 46280: (435612,), 46287:
+    (436100,), 46312: (435450,), 46489: (436600,), 46493: (437000,), 46494: (436700,), 46495:
+    (435950,), 46504: (435600,), 46505: (435600,), 46506: (435600,), 46507: (435600,), 46839:
+    (437600,), 46921: (437350,), 46922: (436600,), 46923: (435300,), 47309: (437325,), 47314:
+    (437800,), 47319: (437150,), 47438: (437020,), 47439: (436250,), 47445: (435600,), 47448:
+    (400575,), 47458: (437345,), 47926: (436400,), 47927: (437375,), 47941: (435310,), 47945:
+    (437425,), 47950: (145865,), 47951: (437050,), 47952: (435650,), 47954: (437130,), 47959:
+    (437025,), 47960: (437850,), 47962: (435800,), 47963: (437125,), 47964: (437345,), 48041:
+    (435635,), 48850: (436300,), 48851: (401725,), 48868: (436925,), 48900: (435950,), 48912:
+    (437515,), 48943: (436500,), 49016: (436908,), 49017: (437405,), 49069: (435190,), 49263:
+    (437250,), 49272: (435810,), 49275: (437075,), 50466: (435725,), 50988: (436400,), 50989:
+    (436400,), 50998: (436400,), 50999: (436400,), 51013: (436400,), 51025: (435675,), 51031:
+    (436235,), 51044: (436915,), 51062: (436400,), 51063: (436400,), 51069: (436400,), 51074:
+    (436650,), 51085: (437325,), 51439: (437365,), 51440: (437285,), 51509: (437710,), 51510:
+    (437175,), 51657: (437500,), 51658: (435080,), 52017: (436500,), 52160: (437100,), 52175:
+    (436025,), 52188: (437240,), 52191: (437250,), 52192: (437230,), 52738: (436680,), 52766:
+    (437125,), 52897: (437485,), 52898: (436028,), 52899: (437490,), 52900: (436500,), 52950:
+    (437250,), 53106: (435310,), 53107: (435600,), 53108: (435612,), 53109: (436750,), 53111:
+    (436500,), 53308: (437088,), 53310: (437088,), 53311: (437088,), 53312: (437025,), 53313:
+    (437012,), 53321: (437088,), 53373: (436050,), 53374: (437550,), 53375: (437700,), 53376:
+    (435670,), 53377: (437900,), 53378: (435665,), 53379: (435000,), 53380: (435000,), 53381:
+    (437650,), 53382: (435380,), 53383: (435570,), 53384: (437750,), 53385: (436200,), 53386:
+    (437800,), 53462: (437280,), 53464: (436680,), 53771: (437365,), 53807: (437500,), 53951:
+    (437500,), 54365: (435080,), 54684: (435650,), 55098: (436025,), 55104: (437325,), 55123:
+    (437485,), 55124: (436850,), 55181: (145825,), 55182: (437275,), 55563: (437275,), 56181:
+    (436900,), 56184: (435800,), 56188: (437250,), 56211: (435200,437410), 56212: (436825,), 56221:
+    (436915,), 56315: (436050,), 56744: (437800,), 56745: (436000,), 56746: (436950,), 56749:
+    (435450,), 56991: (437500,), 56993: (436720,), 57167: (435870,), 57172: (437625,), 57174:
+    (435790,), 57175: (436990,), 57178: (436570,), 57180: (435290,), 57182: (436080,), 57184:
+    (435815,), 57187: (437875,), 57189: (437825,), 57190: (437000,), 57195: (435615,), 57203:
+    (435485,), 57205: (437600,), 57206: (437050,), 57217: (437100,), 57315: (436250,), 57482:
+    (437125,), 57484: (437500,), 57486: (436400,), 58261: (436680,), 58265: (435390,), 58317:
+    (435835,), 58342: (435310,), 58470: (436500,), 58471: (437020,), 58472: (437100,), 58595:
+    (145980,), 58613: (435130,), 58755: (435950,), 58810: (435950,), 59112: (437025,), 59508:
+    (437375,), 60237: (436785,), 60240: (435950,), 60243: (436750,), 60246: (437185,), 60469:
+    (400650,), 60527: (400650,), 60952: (437925,), 60956: (437700,), 60957: (437850,), 61045:
+    (434100,), 61046: (430500,), 61047: (439500,), 61048: (435900,), 61049: (432300,), 61502:
+    (436825,), 61746: (436835,), 61749: (436870,), 61757: (435430,), 61762: (435890,), 61765:
+    (435750,437100), 61766: (435750,437050), 61772: (436540,), 61781: (435400,), 61782: (437730,),
+    61783: (435750,437050), 61785: (436200,), 62394: (436775,), 62616: (435950,), 62690: (436888,),
+    62692: (437780,), 63211: (436200,), 63490: (437780,), 64535: (435400,), 64549: (435400,), 64878:
+    (435830,), 64879: (436940,), 64880: (435970,), 64881: (436270,), 64890: (436160,), 64891:
+    (436660,), 64892: (435335,), 64893: (435740,), 64894: (436436,), 65732: (437050,), 65942:
+    (437375,), 66650: (436500,), 98467: (437125,), 98470: (436300,), 98488: (436300,), 98489:
+    (437180,), 98490: (437665,), 98492: (436650,), 98496: (436460,), 98497: (436788,), 98512:
+    (436850,), 98537: (437390,), 98563: (436300,), 98639: (436400,), 98640: (436400,), 98641:
+    (436400,), 98642: (436400,), 98643: (436400,), 98644: (436400,), 98645: (436400,), 98646:
+    (436400,), 98647: (436400,), 98650: (435185,), 98737: (435400,), 98864: (437325,), 99355:
+    (437400,), 99504: (436980,), 99505: (436900,), 99999: (435775,)
+}
+
+
+def gr_tx_ok(norad, freq_mhz, mode):
+    """Would gr-satellites decode this transmitter? Same frequency (within 5 kHz), not CW."""
+    fs = GRSAT_FREQS.get(norad)
+    if not fs or not freq_mhz or (mode or "").upper().startswith("CW"):
+        return False
+    return any(abs(freq_mhz * 1000 - f) <= 5 for f in fs)
+CLIENT_KEY = "docker_satnogs_client_image"
+KINDS = {f[0]: f[2] for f in FIELDS}
+PATTERNS = {
+    "int": r"\d{1,6}", "num": r"-?\d+(\.\d+)?", "rate": r"\d+(\.\d+)?([eE]\d+)?",
+    "token": r"[0-9a-fA-F]{40}", "device": r"[A-Za-z0-9_=,.:/ -]{1,120}",
+    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+|\d{1,6}",
+    "port": r"[A-Za-z0-9_.:/-]{1,120}", "opts": r"[A-Za-z0-9_.:/= -]{1,200}",
+    "image": r"librespace/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}",
+}
+RANGES = {"satnogs_station_lat": (-90, 90), "satnogs_station_lon": (-180, 180),
+          "satnogs_station_elev": (-500, 9000)}
+
+
+def yaml_value(raw):
+    raw = raw.strip()
+    if raw[:1] == "'" and raw[-1:] == "'" and len(raw) >= 2:
+        return raw[1:-1].replace("''", "'")
+    if raw[:1] == '"' and raw[-1:] == '"' and len(raw) >= 2:
+        return raw[1:-1]
+    return raw.split(" #", 1)[0].strip()
+
+
+def read_config():
+    vals, lines = {}, []
+    try:
+        lines = open(CONF).read().splitlines()
+    except OSError:
+        pass
+    for l in lines:
+        m = re.match(r"([a-z0-9_]+)\s*:\s*(.*)$", l)
+        if m:
+            vals[m.group(1)] = yaml_value(m.group(2))
+    return vals, lines
+
+
+def as_bool(v):
+    return str(v).strip().lower() in ("true", "yes", "on", "1")
+
+
+def validate(changes):
+    """changes: {key: value or None (= remove)}. Returns (clean, errors)."""
+    clean, errors = {}, {}
+    for k, v in changes.items():
+        kind = KINDS.get(k)
+        if not kind:
+            errors[k] = "not editable here"
+            continue
+        if kind == "bool":
+            clean[k] = "true" if (v is True or as_bool(v)) else "false"
+            continue
+        if v is None or str(v).strip() == "":
+            if k in ("satnogs_station_id", "satnogs_station_lat", "satnogs_station_lon",
+                     "satnogs_station_elev", "satnogs_soapy_rx_device", "satnogs_rx_samp_rate"):
+                errors[k] = "needed"
+            else:
+                clean[k] = None
+            continue
+        v = str(v).strip()
+        if not re.fullmatch(PATTERNS[kind], v):
+            errors[k] = "invalid value"
+            continue
+        if k in RANGES and not (RANGES[k][0] <= float(v) <= RANGES[k][1]):
+            errors[k] = "out of range"
+            continue
+        clean[k] = v
+    if GRSAT_KEY in clean and not errors:
+        # gr-satellites only receives the signal if the flowgraph sends it (UDP_DUMP_HOST);
+        # SatNOGS's default is empty. Set it with the switch; leave a value someone chose themselves.
+        cur = (read_config()[0].get("udp_dump_host") or "").strip()
+        if clean[GRSAT_KEY] == "true" and not cur:
+            clean["udp_dump_host"] = GRSAT_FEED
+        elif clean[GRSAT_KEY] == "false" and cur == GRSAT_FEED:
+            clean["udp_dump_host"] = None
+    return clean, errors
+
+
+def write_config(clean):
+    _, lines = read_config()
+    out, done = [], set()
+    for l in lines:
+        m = re.match(r"([a-z0-9_]+)\s*:", l)
+        k = m.group(1) if m else None
+        if k in clean:
+            done.add(k)
+            if clean[k] is None:
+                continue
+            l = "%s: %s" % (k, fmt(k, clean[k]))
+        out.append(l)
+    for k, v in clean.items():
+        if k not in done and v is not None:
+            out.append("%s: %s" % (k, fmt(k, v)))
+    d = os.path.dirname(CONF)
+    os.makedirs(STATE + "/backups", exist_ok=True)
+    if os.path.exists(CONF):
+        bk = STATE + "/backups/config-%s.yml" % time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(CONF, bk)
+        os.chmod(bk, 0o600)
+        old = sorted(os.listdir(STATE + "/backups"))
+        for f in old[:-10]:                                   # keep the last 10
+            os.remove(os.path.join(STATE + "/backups", f))
+    tmp = os.path.join(d, ".config.yml.dash")
+    with open(tmp, "w") as f:
+        f.write("\n".join(out) + "\n")
+    try:
+        os.chown(tmp, 500, 500)
+    except (PermissionError, OSError):
+        pass
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, CONF)
+
+
+def fmt(k, v):
+    if KINDS.get(k) == "bool":
+        return v
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def backups():
+    try:
+        return sorted(os.listdir(STATE + "/backups"), reverse=True)
+    except OSError:
+        return []
+
+
+def settings_view():
+    vals, _ = read_config()
+    fields = []
+    for k, label, kind, group, hlp in FIELDS:
+        f = {"key": k, "label": label, "kind": kind, "group": group, "help": hlp}
+        if kind == "token":
+            f["set"] = bool(vals.get(k))            # never send the token itself
+        elif kind == "bool":
+            f["value"] = as_bool(vals.get(k, "false"))
+        else:
+            f["value"] = vals.get(k, "")
+        if kind == "image":
+            f["stable"] = (latest.get("pins") or {}).get("librespace/satnogs-client")
+            f["dev"] = latest.get("hub_dev")
+            f["choices"] = latest.get("hub_tags") or []
+        fields.append(f)
+    other = sorted(k for k in vals if k not in KINDS and not re.search(r"token|pass|secret|api_key|private", k)
+                   and not (k == "udp_dump_host" and vals.get(k) == GRSAT_FEED))
+    return {"fields": fields, "other_keys": other, "backups": backups()[:10], "apply": apply_state()}
+
+
+# ---------- settings: apply (same step as Exit in satnogs-setup) ----------
+APPLY_CMD = "cd /root/.ansible/pull/ansible && ansible-playbook -i /etc/ansible -t config local.yml"
+apply = {"running": False, "lines": [], "rc": None, "started": None, "finished": None, "what": ""}
+
+
+def apply_state():
+    with lock:
+        return dict(apply, lines=apply["lines"][-300:])
+
+
+def _apply_worker(what):
+    def go(extra):
+        p = subprocess.Popen(["docker", "exec", "ansible_ansible", "sh", "-c", APPLY_CMD + extra],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in p.stdout:
+            with lock:
+                apply["lines"].append(line.rstrip())
+        return p.wait()
+    rc = go(" -e docker_pull_policy=never")
+    if rc != 0:
+        with lock:
+            apply["lines"].append("--- retrying with image downloads allowed ---")
+        rc = go("")
+    with lock:
+        apply.update(running=False, rc=rc, finished=time.time())
+
+
+def start_apply(what):
+    with lock:
+        if apply["running"]:
+            return False
+        apply.update(running=True, lines=[], rc=None, started=time.time(), finished=None, what=what)
+    threading.Thread(target=_apply_worker, args=(what,), daemon=True).start()
+    return True
+
+
+pass_check = {"at": 0, "ups": None, "err": None}
+
+
+def pass_now(sid, ahead=300):
+    """(busy, reason). Busy if an observation is running or starts within `ahead` seconds.
+    (None, reason) if the schedule couldn't be read completely: callers treat that as
+    "not safe". Answers are reused for 60 s; a failure is never replaced by an old list."""
+    with lock:
+        fresh = time.time() - pass_check["at"] < 60
+        ups, err = pass_check["ups"], pass_check["err"]
+    if not fresh:
+        try:
+            ups, err = upcoming(sid), None
+        except Exception as e:
+            ups, err = None, str(e)[:200]
+        with lock:
+            pass_check.update(at=time.time(), ups=ups, err=err)
+    if err is not None or ups is None:
+        return None, "couldn't check the schedule (%s)" % err
+    now = time.time()
+    for p in ups:
+        s, e = iso_s(p.get("start")), iso_s(p.get("end"))
+        if s and e and s - ahead < now < e:
+            return True, "%s pass %s" % (p.get("sat") or "a", "in progress" if s <= now
+                                          else "starts in under %d minutes" % (ahead // 60))
+    return False, ""
+
+
+# ---------- scheduler: find passes and schedule them on SatNOGS Network ----------
+# Pass prediction uses SGP4 (Debian package python3-sgp4) with TLEs and transmitters
+# from SatNOGS DB (needs the DB API token, the same one used for artifacts).
+# Observations are created with the station's own Network API token. Both tokens are
+# read from config.yml on the Pi and never sent to the browser.
+import math
+try:
+    from sgp4.api import Satrec, jday
+    HAVE_SGP4 = True
+except Exception:  # pragma: no cover
+    HAVE_SGP4 = False
+
+DB = "https://db.satnogs.org/api"
+NET = "https://network.satnogs.org/api"
+SCHED_FILE = STATE + "/scheduler.json"
+sched = {"busy": False, "what": "", "found": None, "found_at": None, "found_station": None,
+         "error": None, "log": [], "last_auto": None}
+sched_cfg_lock = threading.Lock()
+
+
+def sched_cfg():
+    d = {"auto": False, "hours": 2, "min_el": 20, "priorities": [], "favs": [], "guard_find": None}
+    try:
+        d.update(json.load(open(SCHED_FILE)))
+    except Exception:
+        pass
+    return d
+
+
+def save_sched_cfg(c):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = SCHED_FILE + ".tmp"
+    json.dump(c, open(tmp, "w"))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SCHED_FILE)
+
+
+def slog(msg):
+    with lock:
+        sched["log"].insert(0, [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg])
+        del sched["log"][50:]
+
+
+def http_json(url, token=None, body=None, timeout=60):
+    """GET (or POST JSON) with an optional SatNOGS token. Returns (status, data)."""
+    hdrs = dict(UA)
+    if token:
+        hdrs["Authorization"] = "Token " + token
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, raw.decode("utf-8", "replace")[:500]
+
+
+def tokens():
+    vals, _ = read_config()
+    return vals.get("satnogs_api_token", ""), vals.get("satnogs_artifacts_api_token", "")
+
+
+def db_cached(name, path, max_age=6 * 3600):
+    """SatNOGS DB data cached on the Pi for 6 hours."""
+    f = STATE + "/db-%s.json" % name
+    try:
+        if time.time() - os.path.getmtime(f) < max_age:
+            return json.load(open(f))
+    except Exception:
+        pass
+    _, dbtok = tokens()
+    if not dbtok:
+        raise RuntimeError("No SatNOGS DB API token. Add it in Settings (Artifacts, SatNOGS DB API token).")
+    st, data = http_json(DB + path, dbtok, timeout=120)
+    if st != 200 or not isinstance(data, list):
+        raise RuntimeError("SatNOGS DB %s answered %s" % (name, st))
+    os.makedirs(STATE, exist_ok=True)
+    json.dump(data, open(f + ".tmp", "w"))
+    os.replace(f + ".tmp", f)
+    return data
+
+
+def meta_of(d):
+    """What the pass finder needs from a SatNOGS station record."""
+    return {"id": d.get("id"), "name": d.get("name") or "", "owner": d.get("owner") or "",
+            "lat": d["lat"], "lon": d["lng"], "alt": d.get("altitude") or 0,
+            "min_horizon": d.get("min_horizon") or 0, "min_culmination": d.get("min_culmination") or 0,
+            "antennas": [[a["frequency"], a["frequency_max"]] for a in d.get("antenna", [])
+                         if a.get("frequency") and a.get("frequency_max")]}
+
+
+def station_meta(sid):
+    def get():
+        st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid), net_token() or None)
+        if st != 200 or not d:
+            raise RuntimeError("couldn't read station %s from SatNOGS Network" % sid)
+        return meta_of(d[0])
+    return cached("station_meta:%s" % sid, 3600, get)
+
+
+def green_stations():
+    """Stations other SatNOGS users may schedule on: online, available, not testing.
+    One request for all of them (about 300 stations, ~280 KB), kept for 30 minutes."""
+    def get():
+        d = fetch_json(NET + "/stations/?format=json&status=online")
+        if not isinstance(d, list):
+            raise RuntimeError("SatNOGS sent an unexpected station list")
+        out = []
+        for x in d:
+            if x.get("status") != "Online" or not x.get("is_available") or x.get("testing"):
+                continue
+            try:
+                m = meta_of(x)
+            except (KeyError, TypeError):
+                continue
+            if not m["antennas"]:
+                continue
+            m.update(future=x.get("future_observations") or 0, target=x.get("target_utilization"),
+                     success=x.get("success_rate"), qth=x.get("qthlocator") or "")
+            out.append(m)
+        return out
+    v = cached("green_stations", 1800, get)
+    if isinstance(v, dict) and v.get("error"):
+        raise RuntimeError(v["error"])
+    return v
+
+
+def km_between(a, b):
+    la1, lo1, la2, lo2 = map(math.radians, (a["lat"], a["lon"], b["lat"], b["lon"]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 6371.0 * 2 * math.asin(min(1.0, math.sqrt(h)))
+
+
+def band_names(ants):
+    names = []
+    for lo, hi in ants:
+        for nm, a, b in (("VHF", 30e6, 300e6), ("UHF", 300e6, 1e9), ("L", 1e9, 2e9), ("S", 2e9, 4e9), ("X", 8e9, 12e9)):
+            if lo < b and hi > a and nm not in names:
+                names.append(nm)
+    return "/".join(names)
+
+
+def other_station(sid):
+    """A station you may schedule on, from the green list, or an error explaining why not."""
+    for m in green_stations():
+        if str(m["id"]) == str(sid):
+            return m
+    raise RuntimeError("Station %s isn't available for scheduling right now: SatNOGS only allows "
+                       "stations that are online, available and not in testing." % sid)
+
+
+def sched_stations():
+    """The drop-down: green stations (favourites first), with distance and bands."""
+    me = station_meta(station_id())
+    if isinstance(me, dict) and me.get("error"):
+        raise RuntimeError(me["error"])
+    green = green_stations()
+    favs = [int(x) for x in sched_cfg().get("favs", [])]
+    rows = []
+    for m in green:
+        if str(m["id"]) == str(station_id()):
+            continue
+        rows.append({"id": m["id"], "name": m["name"], "owner": m["owner"], "km": round(km_between(me, m)),
+                     "bands": band_names(m["antennas"]), "future": m["future"], "target": m["target"],
+                     "success": m["success"], "qth": m["qth"], "fav": m["id"] in favs, "mine": m["owner"] == me["owner"]})
+    rows.sort(key=lambda r: (not r["fav"], r["km"]))
+    # SatNOGS: scheduling on other stations needs one of your own stations online (green)
+    can = any(m["owner"] == me["owner"] for m in green) if me["owner"] else True
+    gone = [f for f in favs if not any(r["id"] == f for r in rows)]
+    return {"stations": rows, "me": me["owner"], "can_others": can, "favs_offline": gone}
+
+
+def candidates(meta=None):
+    """Satellites with an active transmitter in the station's antenna range and a TLE."""
+    other = meta is not None
+    if meta is None:
+        meta = station_meta(station_id())
+    if isinstance(meta, dict) and meta.get("error"):
+        raise RuntimeError(meta["error"])
+    tles = {}
+    for t in db_cached("tle", "/tle/?format=json"):
+        if t.get("norad_cat_id") and t.get("tle1") and t.get("tle2"):
+            tles[t["norad_cat_id"]] = t
+    sats = {}
+    for x in db_cached("transmitters", "/transmitters/?format=json"):
+        f, n = x.get("downlink_low"), x.get("norad_cat_id")
+        if (not f or n not in tles or not x.get("alive") or x.get("status") != "active"
+                or x.get("type") not in ("Transmitter", "Transceiver")):
+            continue
+        if not any(lo <= f <= hi for lo, hi in meta["antennas"]):
+            continue
+        fv = bool(x.get("frequency_violation"))
+        if fv and other:
+            continue                      # SatNOGS won't let you schedule these on other people's stations
+        s = sats.setdefault(n, {"norad": n, "name": sat_name({"norad_cat_id": n, "tle0": tles[n].get("tle0")}),
+                                "aka": sat_aka(n, tles[n].get("tle0")),
+                                "tle": [tles[n]["tle1"], tles[n]["tle2"]], "tx": []})
+        s["tx"].append({"uuid": x["uuid"], "desc": ("frequency violator · " if fv else "") + (x.get("description") or ""),
+                        "mode": x.get("mode") or "", "freq": round(f / 1e6, 3), "fv": fv,
+                        "gr": gr_tx_ok(n, f / 1e6, x.get("mode"))})
+    return meta, sats
+
+
+def _gmst(jd, fr):
+    t = ((jd - 2451545.0) + fr) / 36525.0
+    g = (67310.54841 + (876600.0 * 3600 + 8640184.812866) * t + 0.093104 * t * t - 6.2e-6 * t ** 3)
+    return math.radians((g % 86400) / 240.0)
+
+
+def _observer(lat, lon, alt_m):
+    a, f = 6378.137, 1 / 298.257223563
+    e2 = f * (2 - f)
+    la, lo = math.radians(lat), math.radians(lon)
+    n = a / math.sqrt(1 - e2 * math.sin(la) ** 2)
+    h = alt_m / 1000.0
+    return (la, lo, ((n + h) * math.cos(la) * math.cos(lo), (n + h) * math.cos(la) * math.sin(lo),
+                     (n * (1 - e2) + h) * math.sin(la)))
+
+
+def elevation(sat, obs, t):
+    """Elevation in degrees of a satellite at unix time t (None if SGP4 fails)."""
+    tm = time.gmtime(t)
+    jd, fr = jday(tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec + (t % 1))
+    e, r, _ = sat.sgp4(jd, fr)
+    if e:
+        return None
+    g = _gmst(jd, fr)
+    x = r[0] * math.cos(g) + r[1] * math.sin(g)
+    y = -r[0] * math.sin(g) + r[1] * math.cos(g)
+    z = r[2]
+    la, lo, (ox, oy, oz) = obs
+    dx, dy, dz = x - ox, y - oy, z - oz
+    east = -math.sin(lo) * dx + math.cos(lo) * dy
+    north = -math.sin(la) * math.cos(lo) * dx - math.sin(la) * math.sin(lo) * dy + math.cos(la) * dz
+    up = math.cos(la) * math.cos(lo) * dx + math.cos(la) * math.sin(lo) * dy + math.sin(la) * dz
+    return math.degrees(math.atan2(up, math.hypot(east, north)))
+
+
+def find_sat_passes(tle, obs, t0, t1, horizon, step=60):
+    sat = Satrec.twoline2rv(tle[0], tle[1])
+    out, t, prev = [], t0, None
+    rise = None
+    while t <= t1:
+        el = elevation(sat, obs, t)
+        if el is None:
+            return out
+        up = el >= horizon
+        if up and rise is None:
+            rise = _edge(sat, obs, t - step, t, horizon, True) if prev is not None else t
+        if not up and rise is not None:
+            setv = _edge(sat, obs, t - step, t, horizon, False)
+            out.append((rise, setv))
+            rise = None
+        prev, t = el, t + step
+    if rise is not None:
+        out.append((rise, t1))
+    res = []
+    for a, b in out:
+        mx = max(elevation(sat, obs, a + k * (b - a) / 20.0) or 0 for k in range(21))
+        res.append((a, b, mx))
+    return res
+
+
+def _edge(sat, obs, a, b, horizon, rising):
+    for _ in range(6):                       # bisect to ~1 s
+        m = (a + b) / 2
+        up = (elevation(sat, obs, m) or -90) >= horizon
+        if up == rising:
+            b = m
+        else:
+            a = m
+    return b if rising else a
+
+
+def existing_obs(sid):
+    if str(sid) == str(station_id()):
+        with lock:
+            fresh = time.time() - pass_check["at"] < 60 and pass_check["err"] is None and pass_check["ups"] is not None
+            ups = pass_check["ups"]
+        if fresh:                         # the pass check read the full list seconds ago: reuse it
+            return [(iso_s(o["start"]), iso_s(o["end"])) for o in ups]
+    try:
+        d = fetch_all("%s/observations/?ground_station=%s&status=future&format=json" % (NET, sid), fresh=True)
+    except Exception as e:
+        raise RuntimeError("couldn't read this station's scheduled observations (%s)" % e)
+    return [(iso_s(o["start"]), iso_s(o["end"])) for o in d]
+
+
+def compute_passes(hours, min_el, norads=None, target=None):
+    """Passes for this station, or for another station `target` (a green_stations() entry)."""
+    meta, sats = candidates(target)
+    if norads is not None:
+        sats = {n: s for n, s in sats.items() if n in norads}
+    obs = _observer(meta["lat"], meta["lon"], meta["alt"])
+    now = time.time()
+    t0, t1 = now + 10 * 60, now + hours * 3600
+    busy = existing_obs(target["id"] if target else station_id())
+    min_max = max(min_el, meta["min_culmination"])
+    found = []
+    for n, s in sats.items():
+        try:
+            ps = find_sat_passes(s["tle"], obs, t0 - 1800, t1, meta["min_horizon"])
+        except Exception:
+            continue
+        for a, b, mx in ps:
+            a, b = a + 10, b - 10            # a little inside SatNOGS's own pass window
+            if a < t0 or b - a < 180 or mx < min_max or a > t1:   # SatNOGS needs at least 3 minutes
+                continue
+            clash = any(a < e + 60 and b > s0 - 60 for s0, e in busy)
+            found.append({"norad": n, "name": s["name"], "tx": s["tx"], "start": iso(a), "end": iso(b),
+                          "max_el": round(mx), "mins": round((b - a) / 60), "conflict": clash})
+    found.sort(key=lambda p: p["start"])
+    return found
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+OTHER_FILE = STATE + "/other-observations.json"
+OTHER_MAX_BATCH = 20                  # be a polite guest: at most this many per Schedule click
+
+
+other_lock = threading.Lock()
+
+
+def other_record(add=None):
+    with other_lock:
+        try:
+            rec = json.load(open(OTHER_FILE))
+        except Exception:
+            rec = []
+        if add:
+            rec = (add + rec)[:200]
+            os.makedirs(STATE, exist_ok=True)
+            json.dump(rec, open(OTHER_FILE + ".tmp", "w"))
+            os.replace(OTHER_FILE + ".tmp", OTHER_FILE)
+    return rec
+
+
+FINAL = ("good", "bad", "failed")
+other_lookup = [0.0]
+
+
+def other_obs_view():
+    """Observations scheduled from this dashboard on other stations: recent and upcoming.
+    Only finished ones without a final result are looked up (at most 5 every 10 minutes),
+    and each result is saved, so this costs SatNOGS very few requests."""
+    rec = other_record()
+    now = time.time()
+    if now - other_lookup[0] >= 600:
+        other_lookup[0] = now
+        todo = [r for r in rec if r.get("id") and iso_s(r["end"]) < now - 120
+                and iso_s(r["end"]) > now - 3 * 86400 and r.get("status") not in FINAL][:5]
+        changed = False
+        for r in todo:
+            try:
+                d = fetch_json("%s/observations/%s/?format=json" % (NET, r["id"]))
+                r["status"] = d.get("status") or r.get("status") or ""
+                changed = True
+            except Exception:
+                break                         # network trouble or rate limit: try later
+        if changed:
+            with other_lock:
+                os.makedirs(STATE, exist_ok=True)
+                json.dump(rec, open(OTHER_FILE + ".tmp", "w"))
+                os.replace(OTHER_FILE + ".tmp", OTHER_FILE)
+    out = []
+    for r in rec:
+        if iso_s(r["end"]) < now - 3 * 86400:
+            continue
+        row = dict(r)
+        if iso_s(r["end"]) > now - 120 and not r.get("status"):
+            row["status"] = "future"
+        out.append(row)
+    return out[:30]
+
+
+def _why(err):
+    if isinstance(err, dict):
+        return "; ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v) for v in err.values())
+    return str(err)[:200]
+
+
+def schedule_obs(items, target=None):
+    """items: [{norad, tx, start, end}] -> (ok_count, message). target: another station.
+    SatNOGS refuses a whole batch if one observation isn't allowed (for example a
+    frequency-violator satellite), so after a refusal the rest are sent again: the
+    ones SatNOGS didn't object to as a batch, or, if it gave no per-pass answer,
+    one at a time (at most OTHER_MAX_BATCH of them)."""
+    nettok, _ = tokens()
+    if not nettok:
+        return 0, "No Network API token in this station's settings."
+    sid = int(target["id"]) if target else int(station_id())
+    if target and len(items) > OTHER_MAX_BATCH:
+        return 0, "At most %d observations at a time on someone else's station." % OTHER_MAX_BATCH
+    names = {(p["norad"], p["start"]): p["name"] for p in (sched.get("found") or [])}
+    label = lambda it: "%s at %s UTC" % (names.get((it["norad"], it["start"]), "NORAD %s" % it["norad"]), it["start"][11:16])
+    # SatNOGS Network wants "YYYY-MM-DD HH:MM:SS" (UTC), not ISO "…T…Z"
+    net_t = lambda t: t.replace("T", " ").rstrip("Z")
+
+    def send(batch):
+        body = [{"ground_station": sid, "transmitter_uuid": i["tx"], "start": net_t(i["start"]),
+                 "end": net_t(i["end"])} for i in batch]
+        return http_json(NET + "/observations/", nettok, body)
+
+    done, refused = [], []                 # done: (item, created observation)
+
+    def took(batch, d):
+        made = d if isinstance(d, list) and len(d) == len(batch) else [{}] * len(batch)
+        done.extend(zip(batch, made))
+
+    st, d = send(items)
+    if st in (200, 201):
+        took(items, d)
+    elif isinstance(d, list) and len(d) == len(items):
+        # one answer per observation: drop the refused ones, send the others again
+        ok = [it for it, err in zip(items, d) if not err]
+        refused += [(it, _why(err)) for it, err in zip(items, d) if err]
+        if ok:
+            st2, d2 = send(ok)
+            if st2 in (200, 201):
+                took(ok, d2)
+            else:
+                refused += [(it, _why(d2)) for it in ok]
+    elif len(items) > 1 and st in (400, 403):
+        # refused as a whole without saying which: try them one at a time
+        for it in items[:OTHER_MAX_BATCH]:
+            st1, d1 = send([it])
+            if st1 in (200, 201):
+                took([it], d1)
+            else:
+                refused.append((it, _why(d1)))
+            time.sleep(0.3)
+        refused += [(it, "not tried: too many to retry one by one") for it in items[OTHER_MAX_BATCH:]]
+    else:
+        refused += [(it, _why(d) if d else "HTTP %s" % st) for it in items]
+    n = len(done)
+    if n:
+        if target:
+            other_record([{"id": (o or {}).get("id"), "station": sid, "station_name": target["name"],
+                           "owner": target["owner"], "norad": it["norad"], "name": names.get((it["norad"], it["start"]), "NORAD %s" % it["norad"]),
+                           "start": it["start"], "end": it["end"]} for it, o in done])
+        else:
+            with lock:
+                cache.pop("upcoming", None)
+                pass_check["at"] = 0
+    where = " on station %s (%s)" % (sid, target["name"]) if target else ""
+    msg = "Scheduled %d observation%s%s." % (n, "" if n == 1 else "s", where) if n else "SatNOGS refused, nothing was scheduled%s." % where
+    if refused:
+        msg += " Refused: " + " | ".join("%s: %s" % (label(it), why) for it, why in refused)[:600]
+    return n, msg
+
+
+def grsat_state():
+    """Is the gr-satellites add-on on, and will it actually get the radio's signal?"""
+    try:
+        v = read_config()[0]
+    except Exception:
+        return None
+    on = as_bool(v.get(GRSAT_KEY, "false"))
+    return {"on": on, "feed": bool((v.get("udp_dump_host") or "").strip())}
+
+
+def light_pi():
+    """Pi 3 and older (or unknown): finding passes can disturb a recording, so pause by default."""
+    model = (cached("health", 20, health) or {}).get("model") or ""
+    m = re.search(r"Raspberry Pi (\d+)", model)
+    return not (m and int(m.group(1)) >= 4)
+
+
+def guard_find():
+    g = sched_cfg().get("guard_find")
+    return light_pi() if g is None else bool(g)
+
+
+def sched_guard():
+    """Don't calculate passes during, or just before, an observation. On by default on a
+    Pi 3 (it protects recordings); optional on a Pi 4 or 5. Settings' own check is separate."""
+    if not guard_find():
+        return None
+    busy, why = pass_now(station_id())
+    if busy:
+        return "Not now: " + why + ". Try again after it."
+    if busy is None:                     # couldn't check: safer to wait than to risk a recording
+        return "Not now: " + why + ". Will try again later."
+    return None
+
+
+def run_job(what, fn):
+    with lock:
+        if sched["busy"]:
+            return False
+        sched.update(busy=True, what=what, error=None)
+
+    def go():
+        try:
+            fn()
+        except Exception as e:
+            with lock:
+                sched["error"] = str(e)[:300]
+            slog("%s failed: %s" % (what, str(e)[:200]))
+        finally:
+            with lock:
+                sched.update(busy=False, what="")
+    threading.Thread(target=go, daemon=True).start()
+    return True
+
+
+PRETICK_MAX = 10
+
+
+def first_tx(txs):
+    """Default transmitter: the first one that isn't a frequency violator."""
+    return next((t["uuid"] for t in txs if not t.get("fv")), txs[0]["uuid"])
+
+
+def choose_tx(txs, entry, gr_on):
+    """Transmitter for a pass. With the satellite's GR tick on (the default) and gr-satellites
+    usable, the one gr-satellites decodes; otherwise the saved one, else the first in range."""
+    saved = (entry or {}).get("tx")
+    if gr_on and (entry or {}).get("gr", True) is not False:
+        good = [t for t in txs if t.get("gr") and not t.get("fv")] or [t for t in txs if t.get("gr")]
+        if good:
+            return saved if any(t["uuid"] == saved for t in good) else good[0]["uuid"]
+    return saved if any(t["uuid"] == saved for t in txs) else first_tx(txs)
+
+
+def gr_on_for(target):
+    """On your own station the GR tick needs gr-satellites switched on in Settings. On someone
+    else's station it only picks the frequency (whether they run gr-satellites is up to them)."""
+    if target:
+        return True
+    return bool((grsat_state() or {}).get("on"))
+
+
+def pretick(found, pr, limit=PRETICK_MAX):
+    """Best free passes from the priority list, highest priority then highest
+    elevation, never overlapping each other (60 s gap), at most `limit`."""
+    cand = [p for p in found if not p["conflict"] and p["norad"] in pr]
+    cand.sort(key=lambda p: (-pr[p["norad"]]["prio"], -p["max_el"]))
+    chosen = []
+    for p in cand:
+        if len(chosen) >= limit:
+            break
+        a, b = iso_s(p["start"]), iso_s(p["end"])
+        if all(b + 60 <= iso_s(c["start"]) or a >= iso_s(c["end"]) + 60 for c in chosen):
+            chosen.append(p)
+    return chosen
+
+
+def manual_find(hours, min_el, prio_only, target=None, only=None):
+    def job():
+        cfg = sched_cfg()
+        norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
+        if only:
+            norads = set(only) if norads is None else norads & set(only)
+        found = compute_passes(hours, min_el, norads, target)
+        pr = {p["norad"]: p for p in cfg["priorities"]}
+        gr_on = gr_on_for(target)
+        for p in found:
+            p["prio"] = pr.get(p["norad"], {}).get("prio", 0)
+            p["pick"] = choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
+            p["preselect"] = False
+        if target:                             # someone else's station: suggest, you confirm
+            for p in pretick(found, pr):
+                p["preselect"] = True
+        with lock:
+            sched.update(found=found, found_at=time.time(),
+                         found_station={"id": target["id"], "name": target["name"], "owner": target["owner"]}
+                         if target else None)
+    return run_job("Finding passes" + (" on station %s" % target["id"] if target else ""), job)
+
+
+def auto_run():
+    """Hourly: fill the next few hours with priority satellites, without overlapping anything."""
+    cfg = sched_cfg()
+    pr = {p["norad"]: p for p in cfg["priorities"]}
+    if not pr:
+        slog("Auto: no satellites in the priority list, nothing to do.")
+        return
+    found = [p for p in compute_passes(cfg["hours"], cfg["min_el"], set(pr)) if not p["conflict"]]
+    found.sort(key=lambda p: (-pr[p["norad"]]["prio"], -p["max_el"]))
+    chosen = []
+    for p in found:
+        a, b = iso_s(p["start"]), iso_s(p["end"])
+        if all(b + 60 <= iso_s(c["start"]) or a >= iso_s(c["end"]) + 60 for c in chosen):
+            chosen.append(p)
+    if not chosen:
+        slog("Auto: no free priority passes in the next %d h." % cfg["hours"])
+        return
+    gr_on = gr_on_for(None)
+    items = [{"norad": p["norad"], "tx": choose_tx(p["tx"], pr[p["norad"]], gr_on),
+              "start": p["start"], "end": p["end"]} for p in chosen]
+    n, msg = schedule_obs(items)
+    slog("Auto: " + msg + " " + ", ".join("%s %s" % (p["name"], p["start"][11:16]) for p in chosen))
+
+
+def auto_loop():
+    while True:
+        time.sleep(60)
+        try:
+            cfg = sched_cfg()
+            if not cfg.get("auto") or not HAVE_SGP4:
+                continue
+            last = sched.get("last_auto") or 0
+            if time.time() - last < 3600:
+                continue
+            if sched_guard():                 # a pass is on: try again next minute
+                continue
+            sched["last_auto"] = time.time()
+            run_job("Hourly auto-schedule", auto_run)
+        except Exception as e:
+            slog("Auto: error %s" % str(e)[:200])
+
+
+def sched_state():
+    nettok, dbtok = tokens()
+    cfg = sched_cfg()
+    with lock:
+        s = {k: sched[k] for k in ("busy", "what", "found", "found_at", "found_station", "error", "log", "last_auto")}
+    s.update(grsat_on=gr_on_for(None), gr_norads=sorted(GRSAT_FREQS), gr_version=GRSAT_VERSION)
+    s.update(cfg=cfg, guard_find=guard_find(), light_pi=light_pi(), have_sgp4=HAVE_SGP4, have_net_token=bool(nettok), have_db_token=bool(dbtok),
+             next_auto=(s["last_auto"] + 3600) if (cfg.get("auto") and s["last_auto"]) else None)
+    return s
+
+
+def sched_sats():
+    _, sats = candidates()
+    return sorted(({"norad": s["norad"], "name": s["name"], "aka": s.get("aka", []), "tx": s["tx"]} for s in sats.values()),
+                  key=lambda s: s["name"])
+
+
+def sat_search(q, target=None, limit=12):
+    """Satellites matching q (name, other name, orbit-data name or NORAD number), each with
+    whether this station can hear it, or why not."""
+    q = (q or "").strip().lower()
+    if len(q) < 2:
+        return []
+    meta, sats = candidates(target)
+    tles = {t["norad_cat_id"]: t for t in db_cached("tle", "/tle/?format=json") if t.get("norad_cat_id")}
+    pool = {}
+    for n, (nm, alt) in catalog["names"].items():
+        pool[int(n)] = [nm] + alt
+    for n, t in tles.items():
+        pool.setdefault(n, []).append(re.sub(r"^0\s+", "", (t.get("tle0") or "").strip()))
+    for n, s in sats.items():
+        pool.setdefault(n, []).extend([s["name"]] + s.get("aka", []))
+    hits = []
+    for n, names in pool.items():
+        names = [x for x in names if x]
+        if q == str(n) or any(q in x.lower() for x in names):
+            exact = q == str(n) or any(q == x.lower() for x in names)
+            hits.append((0 if exact else 1, 0 if n in sats else 1, names[0] if names else str(n), n, names))
+    hits.sort()
+    txs = None
+    out = []
+    for _, _, name, n, names in hits[:limit]:
+        e = {"norad": n, "name": sat_name({"norad_cat_id": n, "tle0": (tles.get(n) or {}).get("tle0")}) or name,
+             "aka": [], "ok": n in sats}
+        seen = {e["name"].lower()}
+        for x in names:
+            if x.lower() not in seen:
+                seen.add(x.lower())
+                e["aka"].append(x)
+        e["aka"] = e["aka"][:4]
+        if not e["ok"]:
+            if txs is None:
+                txs = db_cached("transmitters", "/transmitters/?format=json")
+            mine = [x for x in txs if x.get("norad_cat_id") == n and x.get("alive") and x.get("status") == "active"
+                    and x.get("type") in ("Transmitter", "Transceiver") and x.get("downlink_low")]
+            if n not in tles:
+                e["why"] = "no orbit data in SatNOGS DB (it may have re-entered, or not be tracked yet)"
+            elif not mine:
+                e["why"] = "no active transmitter listed in SatNOGS DB"
+            else:
+                fr = sorted({round(x["downlink_low"] / 1e6, 3) for x in mine})
+                rng = ", ".join("%g–%g" % (lo / 1e6, hi / 1e6) for lo, hi in meta["antennas"]) or "none listed"
+                if not any(lo <= f * 1e6 <= hi for f in fr for lo, hi in meta["antennas"]):
+                    e["why"] = "transmits on %s MHz; this station's antenna covers %s MHz" % (", ".join("%g" % f for f in fr[:4]), rng)
+                elif target:
+                    e["why"] = "its transmitters are frequency violators, which SatNOGS won't schedule on other people's stations"
+                else:
+                    e["why"] = "not available for scheduling right now"
+        out.append(e)
+    return out
+
+
+def clean_cfg(body):
+    c = sched_cfg()
+    if "auto" in body:
+        c["auto"] = bool(body["auto"])
+    if "hours" in body:
+        c["hours"] = max(1, min(6, int(body["hours"])))
+    if "min_el" in body:
+        c["min_el"] = max(0, min(90, int(body["min_el"])))
+    if "guard_find" in body:
+        c["guard_find"] = bool(body["guard_find"])
+    if "favs" in body:
+        c["favs"] = sorted({int(x) for x in body["favs"][:100] if 0 < int(x) < 10 ** 7})
+    if "priorities" in body:
+        pl = []
+        for p in body["priorities"][:200]:
+            n = int(p.get("norad"))
+            tx = str(p.get("tx") or "")
+            if tx and not re.fullmatch(r"[A-Za-z0-9]{6,40}", tx):
+                tx = ""
+            e = {"norad": n, "name": str(p.get("name", ""))[:60], "prio": max(1, min(100, int(p.get("prio", 50)))), "tx": tx}
+            if p.get("gr") is False:
+                e["gr"] = False              # GR tick off; missing means on (the default)
+            pl.append(e)
+        c["priorities"] = pl
+    return c
+
+
+# ---------- grade publishing (station-side grader + MQTT) ----------
+GRADER_ENV = os.environ.get("DASH_GRADER_ENV", "/etc/default/satnogs-grade-publisher")
+GRADER_UNIT = "satnogs-grade-publisher"
+GRADER_STATUS = os.environ.get("DASH_GRADER_STATUS", "/var/lib/satnogs-grader/status.json")
+MQTT_KEYS = ("MQTT_HOST", "MQTT_PORT", "MQTT_TOPIC", "MQTT_USER", "MQTT_PASS")
+MQTT_BAD_PASS = set('"\\$`\n\r')
+mqtt_lock = threading.Lock()
+
+
+def read_env(path=GRADER_ENV):
+    vals = {}
+    try:
+        for line in open(path):
+            m = re.match(r"\s*([A-Z_][A-Z0-9_]*)=(.*)$", line.rstrip("\n"))
+            if m:
+                v = m.group(2).strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                vals[m.group(1)] = v
+    except OSError:
+        pass
+    return vals
+
+
+def grader_installed():
+    return os.path.exists("/etc/systemd/system/%s.service" % GRADER_UNIT) or \
+        os.path.exists("/lib/systemd/system/%s.service" % GRADER_UNIT)
+
+
+def grader_status():
+    """What the dashboard shows: is the grader running, where do grades go, did the last publish work."""
+    if not grader_installed():
+        return {"installed": False}
+    e = read_env()
+    g = {"installed": True,
+         "active": run(["systemctl", "is-active", GRADER_UNIT]).strip() or "unknown"}
+    if e.get("MQTT_HOST"):
+        g["mqtt"] = {"host": e["MQTT_HOST"], "port": e.get("MQTT_PORT") or "1883",
+                     "topic": e.get("MQTT_TOPIC") or "satnogs/grade"}
+        try:
+            g["waiting"] = len([f for f in os.listdir(GRADES) if f.endswith(".json")])
+        except OSError:
+            pass
+    try:
+        s = json.load(open(GRADER_STATUS))
+        g.update({k: s.get(k) for k in ("last_ok", "last_obs", "last_err", "err_at")})
+    except (OSError, ValueError):
+        pass
+    return g
+
+
+def mqtt_view():
+    if not grader_installed():
+        return {"installed": False}
+    e = read_env()
+    return {"installed": True, "enabled": bool(e.get("MQTT_HOST")),
+            "host": e.get("MQTT_HOST") or e.get("MQTT_HOST_OFF", ""),
+            "port": e.get("MQTT_PORT") or "1883",
+            "topic": e.get("MQTT_TOPIC") or "satnogs/%s/grade" % (station_id() or "grade"),
+            "user": e.get("MQTT_USER", ""), "pass_set": bool(e.get("MQTT_PASS")),
+            "have_client": bool(shutil.which("mosquitto_pub")),
+            "backups": mqtt_backups()[:10]}
+
+
+def mqtt_clean(body):
+    """Check the MQTT form. Returns (values, errors). A blank password keeps the saved one
+    unless clear_pass is set; the saved password never goes to the browser."""
+    old, err = read_env(), {}
+    on = bool(body.get("enabled"))
+    host, port = str(body.get("host", "")).strip(), str(body.get("port", "1883")).strip() or "1883"
+    topic, user = str(body.get("topic", "")).strip(), str(body.get("user", "")).strip()
+    pw = str(body.get("password", ""))
+    if on or host:
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,100}", host):
+            err["host"] = "Broker address: an IP address or host name, like 192.168.0.158"
+    if not re.fullmatch(r"\d{1,5}", port) or not 1 <= int(port) <= 65535:
+        err["port"] = "Port: a number 1-65535 (normally 1883)"
+    if not re.fullmatch(r"[A-Za-z0-9/_.-]{1,100}", topic) or "//" in topic or topic.startswith("/"):
+        err["topic"] = "Topic: letters, digits and / _ . - only, like satnogs/1920/grade"
+    if user and not re.fullmatch(r"[A-Za-z0-9@._-]{1,64}", user):
+        err["user"] = "User name: letters, digits and @ . _ - only"
+    if pw and (len(pw) > 128 or set(pw) & MQTT_BAD_PASS):
+        err["password"] = 'Password: up to 128 characters, without " \\ $ or `'
+    if body.get("clear_pass"):
+        pw = ""
+    elif not pw:
+        pw = old.get("MQTT_PASS", "")
+    if not user:
+        pw = ""
+    return {"on": on, "host": host, "port": port, "topic": topic, "user": user, "pw": pw}, err
+
+
+def mqtt_backups():
+    try:
+        return sorted(os.listdir(STATE + "/mqtt-backups"), reverse=True)
+    except OSError:
+        return []
+
+
+def write_grader_env(v):
+    """Rewrite the grader's settings file, keeping any other lines in it."""
+    d = STATE + "/mqtt-backups"
+    os.makedirs(d, exist_ok=True)
+    os.chmod(d, 0o700)
+    if os.path.exists(GRADER_ENV):
+        name, n = time.strftime("grader-%Y%m%d-%H%M%S"), 0
+        while os.path.exists(os.path.join(d, "%s%s.env" % (name, "-%d" % n if n else ""))):
+            n += 1
+        shutil.copy2(GRADER_ENV, os.path.join(d, "%s%s.env" % (name, "-%d" % n if n else "")))
+        for old in mqtt_backups()[10:]:
+            os.remove(os.path.join(d, old))
+    keep = []
+    try:
+        for line in open(GRADER_ENV):
+            if not re.match(r"\s*#\s*(MQTT|Changed from the station dashboard)|\s*MQTT_[A-Z_]*=", line):
+                keep.append(line.rstrip("\n"))
+    except OSError:
+        keep = ["# Settings for the station-side grader (satnogs-grade-publisher)"]
+    while keep and not keep[-1].strip():
+        keep.pop()
+    lines = keep + ["# Changed from the station dashboard " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())]
+    if v["on"]:
+        lines.append("MQTT_HOST=" + v["host"])
+    else:
+        lines.append("# MQTT off (empty MQTT_HOST): grades stay on the Pi for the dashboard")
+        lines.append("MQTT_HOST=")
+        lines.append("MQTT_HOST_OFF=" + v["host"])
+    lines += ["MQTT_PORT=" + v["port"], "MQTT_TOPIC=" + v["topic"]]
+    if v["user"]:
+        lines.append("MQTT_USER=" + v["user"])
+        if v["pw"]:
+            lines.append('MQTT_PASS="%s"' % v["pw"])
+    tmp = GRADER_ENV + ".dash"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, GRADER_ENV)
+
+
+def need_mosquitto():
+    if shutil.which("mosquitto_pub"):
+        return None
+    r = subprocess.run(["apt-get", "install", "-y", "-q", "mosquitto-clients"], capture_output=True, text=True,
+                       timeout=900, env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+    if r.returncode != 0 or not shutil.which("mosquitto_pub"):
+        return "Couldn't install mosquitto-clients: " + (r.stderr or r.stdout).strip()[-300:]
+    return None
+
+
+def restart_grader():
+    r = subprocess.run(["systemctl", "restart", GRADER_UNIT], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        return "The grader didn't restart: " + (r.stderr or r.stdout).strip()[-300:]
+    time.sleep(2)
+    st = run(["systemctl", "is-active", GRADER_UNIT]).strip()
+    return None if st == "active" else "The grader is %s after restarting; see: sudo journalctl -u %s -n 20" % (st or "not running", GRADER_UNIT)
+
+
+def mqtt_test(v):
+    """Publish one test message with the values in the form (saved or not)."""
+    err = need_mosquitto()
+    if err:
+        return False, err
+    msg = json.dumps({"test": True, "station": station_id(), "obs_id": 0, "verdict": "test",
+                      "note": "Test message from the station dashboard",
+                      "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    cmd = ["mosquitto_pub", "-h", v["host"], "-p", v["port"], "-t", v["topic"], "-q", "1", "-m", msg]
+    if v["user"]:
+        cmd += ["-u", v["user"]] + (["-P", v["pw"]] if v["pw"] else [])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        return False, "No answer from %s:%s within 15 s. Is the broker running and the address right?" % (v["host"], v["port"])
+    if r.returncode != 0:
+        return False, "The broker refused it: " + (r.stderr or r.stdout).strip()[-300:]
+    return True, "Sent a test message to %s:%s on topic %s." % (v["host"], v["port"], v["topic"])
+
+
+# ---------- versions ----------
+latest = {"version": None, "checked": 0, "error": None, "pins": {}, "hub": None, "hub_dev": None, "hub_tags": []}
+latest_lock = threading.Lock()
+
+
+def vtuple(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().split("."))
+    except ValueError:
+        return ()
+
+
+def kit_key(v):
+    """Order kit versions. Current numbering is YEAR.N.FIX (2026.31.0, then 2026.31.1 for a small
+    fix, 2026.32.0 for the next release). The older date-style numbers (2026.12.30, 2027.01.01)
+    had a month of 12 or less in the middle; they all count as older than any YEAR.N.FIX.
+    (So N must stay above 12.)"""
+    t = vtuple(v)
+    if len(t) == 2:
+        t = t + (0,)
+    if len(t) != 3:
+        return ()
+    return (0,) + t if t[1] <= 12 else (1,) + t
+
+
+def file_version(path):
+    """KIT_VERSION written in an installed file; '' if the file predates version numbers."""
+    try:
+        m = re.search(r'^KIT_VERSION = "([0-9.]+)"', open(path).read(), re.M)
+        return m.group(1) if m else ""
+    except OSError:
+        return None
+
+
+STABLE_TAG = r"\d+(?:\.\d+)+(?:-\d+)?"            # 2.1.4-694, 2.2
+DEV_TAG = r"\d+(?:\.\d+)+-unstable(?:-\d+)?"      # 2.2-unstable-695
+
+
+def tag_key(tag):
+    """Sort key for image tags like 2.1.4-694, 2.2 or 2.2-unstable-695
+    (a build number sorts above none)."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)(?:-unstable)?(?:-(\d+))?", tag or "")
+    return (vtuple(m.group(1)), int(m.group(2) or -1)) if m else ((), -1)
+
+
+def check_satnogs():
+    """What SatNOGS's setup tool pins, and the newest stable client image on Docker Hub.
+    Returns True only if both lookups worked."""
+    ok = True
+    try:
+        req = urllib.request.Request(SATNOGS_PINS, headers=UA)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            text = r.read(20000).decode("utf-8", "replace")
+        pins = {}
+        for m in re.finditer(r"^docker_\w+_image:\s*['\"]?([\w./-]+):([\w.-]+)['\"]?\s*$", text, re.M):
+            pins.setdefault(m.group(1), m.group(2))
+        if pins:
+            latest["pins"] = pins
+        else:
+            ok = False
+    except Exception:
+        ok = False
+    try:
+        req = urllib.request.Request(SATNOGS_HUB, headers=UA)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            tags = [t.get("name", "") for t in json.load(r).get("results", [])]
+        stable = [t for t in tags if re.fullmatch(STABLE_TAG, t)]
+        dev = [t for t in tags if re.fullmatch(DEV_TAG, t) and re.search(r"-\d+$", t)]
+        if stable:
+            latest["hub"] = max(stable, key=tag_key)
+        if dev:
+            latest["hub_dev"] = max(dev, key=tag_key)
+        # versions offered in Settings: newest first, builds with a number only
+        pick = [t for t in stable + dev if re.search(r"-\d+$", t)]
+        latest["hub_tags"] = sorted(set(pick), key=lambda t: (tag_key(t), "unstable" not in t), reverse=True)[:12]
+        if not stable:
+            ok = False
+    except Exception:
+        ok = False
+    return ok
+
+
+def check_latest():
+    """Once a day, read VERSION from the kit's GitHub repo and SatNOGS's current versions.
+    Failures stay quiet."""
+    if time.time() - latest["checked"] < 24 * 3600:
+        return
+    latest["checked"] = time.time()
+    sat_ok = check_satnogs()
+    try:
+        # KIT_VERSION holds the current number (YEAR.N.FIX). The old VERSION file stays frozen at a
+        # date-style number above every old release, so stations on those keep seeing an update.
+        req = urllib.request.Request(KIT_REPO + "/KIT_VERSION", headers=UA)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            v = r.read(64).decode().strip()
+        if re.fullmatch(r"\d{4}\.\d{1,4}(\.\d{1,4})?", v):
+            latest.update(version=v, error=None)
+    except Exception as e:
+        latest["error"] = str(e)[:120]
+        latest["checked"] = time.time() - 23 * 3600     # try again in an hour
+    if not sat_ok:
+        latest["checked"] = time.time() - 23 * 3600     # SatNOGS lookup failed: try again in an hour
+
+
+def versions():
+    if time.time() - latest["checked"] >= 24 * 3600 and latest_lock.acquire(blocking=False):
+        def go():
+            try:
+                check_latest()
+            finally:
+                latest_lock.release()
+        threading.Thread(target=go, daemon=True).start()
+    v = {"kit": KIT_VERSION, "latest": latest["version"]}
+    if grader_installed():
+        v["grader"] = file_version(os.path.join(os.path.dirname(GRADES), "grade_obs.py"))
+        try:
+            v["watcher"] = json.load(open(GRADER_STATUS)).get("watcher_version") or ""
+        except (OSError, ValueError):
+            v["watcher"] = ""
+    behind = []
+    if v["latest"] and kit_key(v["latest"]) > kit_key(v["kit"]):
+        behind.append("dashboard")
+    if "grader" in v and v["latest"] and (not v["grader"] or kit_key(v["latest"]) > kit_key(v["grader"])):
+        behind.append("grader")
+    v["update"] = behind
+    # SatNOGS's own software: compare running images with what satnogs-setup would install
+    pins, sat = latest.get("pins") or {}, {"behind": [], "client": None}
+    hl = cached("health", 20, health)
+    override = (read_config()[0].get(CLIENT_KEY) or "").strip()
+    otag = override.rpartition(":")[2] if override else ""
+    sat["track"] = "development" if "unstable" in otag else "fixed" if override else "stable"
+    sat["chosen"] = otag
+    for c in (hl.get("containers") or []):
+        repo, _, tag = c.get("image", "").rpartition(":")
+        if repo.endswith("/satnogs-client"):
+            sat["client"] = {"running": tag, "pinned": pins.get(repo)}
+            if sat["track"] == "development" and latest.get("hub_dev") \
+                    and tag_key(latest["hub_dev"]) > tag_key(tag):
+                sat["dev_update"] = {"running": tag, "newest": latest["hub_dev"]}
+            if sat["track"] != "stable":
+                continue                      # an image chosen in Settings: SatNOGS setup's pin doesn't apply
+        if repo in pins and tag != pins[repo] and tag_key(pins[repo]) > tag_key(tag) \
+                and not any(b["image"] == repo for b in sat["behind"]):
+            sat["behind"].append({"image": repo, "running": tag, "pinned": pins[repo]})
+    cl = sat["client"]
+    if cl and cl.get("pinned") and latest.get("hub") and tag_key(latest["hub"]) > tag_key(cl["pinned"]):
+        sat["published"] = latest["hub"]       # on Docker Hub, but SatNOGS setup doesn't install it yet
+    if sat["track"] == "stable" and latest.get("hub_dev") and cl and tag_key(latest["hub_dev"]) > tag_key(cl["running"]):
+        sat["dev_available"] = latest["hub_dev"]
+    # a chosen version that won't run: offer the way back
+    st = hl.get("client") or {}
+    if override and (st.get("state") not in (None, "running") or (st.get("restarts") or 0) >= 3):
+        sat["trouble"] = True
+    sat["checked"] = bool(pins)
+    v["satnogs"] = sat
+    v["command"] = "curl -fLO %s/install.sh && sudo sh install.sh%s" % (KIT_REPO, "" if "grader" in v else " --dashboard")
+    return v
+
+
+PAGE_GZ = [None]                               # the page, compressed once
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "satnogs-dash/2"
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json", cookie=None):
+        if not isinstance(body, (str, bytes)):
+            body = json.dumps(body)
+        b = body.encode() if isinstance(body, str) else body
+        gz = (len(b) > 1400 and not ctype.startswith("image/")
+              and "gzip" in (self.headers.get("Accept-Encoding") or ""))
+        if gz:                                 # the page shrinks from ~85 KB to ~20 KB
+            b = PAGE_GZ[0] if body is PAGE and PAGE_GZ[0] else gzip.compress(b, 6)
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: https://s3.eu-central-1.wasabisys.com; frame-ancestors 'none'")
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(b)
+
+    def user(self):
+        return session_user(self.headers.get("Cookie"))
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        qs = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+        if path == "/":
+            self.send(200, PAGE, "text/html; charset=utf-8")
+        elif path == "/api/status":
+            self.send(200, status())
+        elif path == "/api/usage":
+            self.send(200, usage_report())
+        elif path == "/api/pictures":
+            self.send(200, pictures_report())
+        elif re.fullmatch(r"/picture/data_\d{1,12}_[A-Za-z0-9._-]{1,120}\.(png|jpg)", path) and ".." not in path:
+            f = os.path.join(PICTURES, path.rsplit("/", 1)[1])
+            try:
+                with open(f, "rb") as fh:
+                    data = fh.read(16 * 1024 * 1024)
+            except OSError:
+                return self.send(404, "Not found", "text/plain")
+            self.send(200, data, "image/png" if f.endswith(".png") else "image/jpeg")
+        elif path == "/api/session":
+            self.send(200, {"user": self.user()})
+        elif path == "/api/settings":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, settings_view())
+        elif path == "/api/mqtt":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, mqtt_view())
+        elif path == "/api/apply":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, apply_state())
+        elif path == "/api/sched/state":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, sched_state())
+        elif path == "/api/sched/sats":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            try:
+                self.send(200, {"sats": sched_sats()})
+            except Exception as e:
+                self.send(502, {"error": str(e)[:300]})
+        elif path == "/api/sched/search":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            try:
+                other = int((qs.get("station") or ["0"])[0] or 0)
+                target = other_station(other) if other and str(other) != str(station_id()) else None
+                self.send(200, {"sats": sat_search((qs.get("q") or [""])[0][:40], target)})
+            except Exception as e:
+                self.send(502, {"error": str(e)[:300]})
+        elif path == "/api/sched/stations":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            try:
+                self.send(200, sched_stations())
+            except Exception as e:
+                self.send(502, {"error": str(e)[:300]})
+        elif re.fullmatch(r"/waterfall/\d{1,12}\.png", path):
+            f = os.path.join(WATERFALLS, path.rsplit("/", 1)[1])
+            try:
+                with open(f, "rb") as fh:
+                    data = fh.read(8 * 1024 * 1024)
+            except OSError:
+                return self.send(404, "Not found", "text/plain")
+            self.send(200, data, "image/png")
+        elif path == "/api/sched/others":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, {"obs": other_obs_view()})
+        else:
+            self.send(404, "Not found", "text/plain")
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        # Only the page itself can post: it sends a custom header and JSON, which a
+        # form on another website can't do without a preflight this server never answers.
+        if self.headers.get("X-Dash") != "1" or not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return self.send(403, {"error": "forbidden"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+        except Exception:
+            return self.send(400, {"error": "bad request"})
+        ip = self.client_address[0]
+
+        if path == "/api/login":
+            with lock:
+                f = fails.get(ip, [0, 0])
+            if f[1] > time.time():
+                return self.send(429, {"error": "Too many wrong passwords. Try again in %d minutes." % (1 + (f[1] - time.time()) // 60)})
+            user, pw = str(body.get("user", "")), str(body.get("password", ""))
+            if check_password(user, pw):
+                with lock:
+                    fails.pop(ip, None)
+                return self.send(200, {"user": user},
+                                 cookie="sdsess=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d" % (new_session(user), SESSION_MIN * 60))
+            time.sleep(1)
+            with lock:
+                f = fails.get(ip, [0, 0])
+                f[0] += 1
+                if f[0] >= 5:
+                    f = [0, time.time() + 300]
+                fails[ip] = f
+            return self.send(401, {"error": "Wrong user name or password (use the Pi's SSH login)."})
+
+        if path == "/api/logout":
+            m = re.search(r"(?:^|;\s*)sdsess=([A-Za-z0-9_-]+)", self.headers.get("Cookie") or "")
+            if m:
+                with lock:
+                    sessions.pop(m.group(1), None)
+            return self.send(200, {"ok": True}, cookie="sdsess=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+
+        if not self.user():
+            return self.send(401, {"error": "log in first"})
+
+        if path in ("/api/settings", "/api/undo"):
+            if apply_state()["running"]:
+                return self.send(409, {"error": "An apply is already running."})
+            if not body.get("force"):
+                img_change = path == "/api/settings" and CLIENT_KEY in (body.get("changes") or {})
+                busy, why = pass_now(station_id(), 1800 if img_change else 300)
+                if busy:
+                    return self.send(409, {"error": "Not now: " + why + ". " + (
+                        "A version change downloads the new client first (it can take 10-20 minutes), then restarts it; "
+                        "wait until there's a 30-minute gap before the next pass." if img_change else
+                        "Applying restarts the client and would spoil it."), "can_force": False})
+                if busy is None:
+                    return self.send(409, {"error": "Couldn't check for a pass in progress: " + why + ".", "can_force": True})
+            if path == "/api/settings":
+                clean, errors = validate(body.get("changes") or {})
+                if errors:
+                    return self.send(400, {"error": "Please fix the marked fields.", "fields": errors})
+                if not clean:
+                    return self.send(400, {"error": "Nothing changed."})
+                write_config(clean)
+                what = "Changed: " + ", ".join(sorted(clean))
+            else:
+                b = backups()
+                if not b:
+                    return self.send(400, {"error": "No earlier settings saved yet."})
+                d = os.path.dirname(CONF)
+                tmp = os.path.join(d, ".config.yml.dash")
+                shutil.copy2(os.path.join(STATE, "backups", b[0]), tmp)
+                try:
+                    os.chown(tmp, 500, 500)
+                except OSError:
+                    pass
+                os.chmod(tmp, 0o640)
+                os.replace(tmp, CONF)
+                os.remove(os.path.join(STATE, "backups", b[0]))
+                what = "Undo: restored settings from " + b[0][7:-4]
+            start_apply(what)
+            with lock:
+                cache.pop("station", None)
+            return self.send(200, {"ok": True, "what": what})
+
+        if path in ("/api/mqtt", "/api/mqtt/test", "/api/mqtt/undo"):
+            if not grader_installed():
+                return self.send(400, {"error": "The station-side grader isn't installed."})
+            if not mqtt_lock.acquire(blocking=False):
+                return self.send(409, {"error": "Already saving; try again in a moment."})
+            try:
+                if path == "/api/mqtt/undo":
+                    b = mqtt_backups()
+                    if not b:
+                        return self.send(400, {"error": "No earlier MQTT settings saved yet."})
+                    src = os.path.join(STATE, "mqtt-backups", b[0])
+                    shutil.copy2(src, GRADER_ENV + ".dash")
+                    os.chmod(GRADER_ENV + ".dash", 0o600)
+                    os.replace(GRADER_ENV + ".dash", GRADER_ENV)
+                    os.remove(src)
+                    what = "Restored the MQTT settings saved " + b[0][7:22]
+                else:
+                    v, errs = mqtt_clean(body)
+                    if errs:
+                        return self.send(400, {"error": "Please fix the marked fields.", "fields": errs})
+                    if path == "/api/mqtt/test":
+                        if not v["host"]:
+                            return self.send(400, {"error": "Please fix the marked fields.", "fields": {"host": "Enter the broker address to test"}})
+                        ok, msg = mqtt_test(v)
+                        return self.send(200 if ok else 502, {"ok": ok, "msg": msg})
+                    if v["on"]:
+                        err = need_mosquitto()
+                        if err:
+                            return self.send(502, {"error": err})
+                    write_grader_env(v)
+                    what = ("MQTT on: grades go to %s:%s, topic %s" % (v["host"], v["port"], v["topic"])) if v["on"] \
+                        else "MQTT off: grades stay on the Pi"
+                err = restart_grader()
+                with lock:
+                    cache.pop("grader", None)
+                if err:
+                    return self.send(502, {"error": "Saved, but: " + err})
+                return self.send(200, {"ok": True, "msg": what + ". Grader restarted."})
+            finally:
+                mqtt_lock.release()
+
+        if path == "/api/sched/config":
+            try:
+                c = clean_cfg(body)
+            except (TypeError, ValueError):
+                return self.send(400, {"error": "bad scheduler settings"})
+            with sched_cfg_lock:
+                save_sched_cfg(c)
+            if c["auto"] and not sched.get("last_auto"):
+                sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
+            return self.send(200, {"ok": True, "cfg": c})
+
+        if path in ("/api/sched/find", "/api/sched/schedule"):
+            if not HAVE_SGP4:
+                return self.send(503, {"error": "The scheduler needs python3-sgp4: sudo apt install python3-sgp4, then re-run the installer."})
+            if path == "/api/sched/find":
+                why = sched_guard()
+                if why:
+                    return self.send(409, {"error": why})
+                try:
+                    only = [int(n) for n in (body.get("only") or [])][:10]
+                    # a few chosen satellites can be looked up further ahead
+                    hours = max(1, min(72 if only else 24, int(body.get("hours", 12))))
+                    min_el = max(0, min(90, int(body.get("min_el", 20))))
+                    other = int(body.get("station") or 0)
+                except (TypeError, ValueError):
+                    return self.send(400, {"error": "bad request"})
+                target = None
+                if other and str(other) != str(station_id()):
+                    try:
+                        target = other_station(other)
+                    except Exception as e:
+                        return self.send(409, {"error": str(e)[:300]})
+                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only):
+                    return self.send(409, {"error": "Already working on something; try again in a moment."})
+                return self.send(200, {"ok": True})
+            items = []
+            for it in (body.get("passes") or [])[:50]:
+                try:
+                    a, b = str(it["start"]), str(it["end"])
+                    if not (re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", a) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", b)):
+                        raise ValueError
+                    tx = str(it["tx"])
+                    if not re.fullmatch(r"[A-Za-z0-9]{6,40}", tx):
+                        raise ValueError
+                    items.append({"norad": int(it["norad"]), "tx": tx, "start": a, "end": b})
+                except (KeyError, TypeError, ValueError):
+                    return self.send(400, {"error": "bad pass in request"})
+            if not items:
+                return self.send(400, {"error": "Tick at least one pass."})
+            target = None
+            try:
+                other = int(body.get("station") or 0)
+            except (TypeError, ValueError):
+                return self.send(400, {"error": "bad station"})
+            if other and str(other) != str(station_id()):
+                fs = sched.get("found_station") or {}
+                if str(fs.get("id")) != str(other):
+                    return self.send(409, {"error": "These passes were found for a different station: click Find passes again."})
+                try:
+                    target = other_station(other)
+                except Exception as e:
+                    return self.send(409, {"error": str(e)[:300]})
+            if not target and sched.get("found_station"):
+                return self.send(409, {"error": "These passes were found for another station: click Find passes again."})
+            n, msg = schedule_obs(items, target)
+            slog(("Other station: " if target else "Manual: ") + msg)
+            return self.send(200 if n else 502, {"ok": bool(n), "msg": msg})
+
+        self.send(404, {"error": "not found"})
+
+
+PAGE = r"""@@PAGE@@"""
+PAGE_GZ[0] = gzip.compress(PAGE.encode(), 9)
+
+UNIT = """[Unit]
+Description=SatNOGS station dashboard and settings page
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/sbin/satnogs-dash
+Restart=always
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def install():
+    if os.geteuid() != 0:
+        sys.exit("Run with sudo: sudo python3 satnogs-dash.py --install")
+    if os.path.abspath(__file__) != "/usr/local/sbin/satnogs-dash":
+        shutil.copy(os.path.abspath(__file__), "/usr/local/sbin/satnogs-dash")
+    os.chmod("/usr/local/sbin/satnogs-dash", 0o755)
+    open("/etc/systemd/system/satnogs-dash.service", "w").write(UNIT)
+    for c in (["daemon-reload"], ["enable", "satnogs-dash"], ["restart", "satnogs-dash"]):
+        subprocess.run(["systemctl"] + c, check=True)
+    ip = run(["hostname", "-I"]).split()
+    print("Dashboard %s running: http://%s:%d" % (KIT_VERSION, ip[0] if ip else "<pi-address>", PORT))
+
+
+def uninstall():
+    subprocess.run(["systemctl", "disable", "--now", "satnogs-dash"])
+    for f in ("/etc/systemd/system/satnogs-dash.service", "/usr/local/sbin/satnogs-dash"):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    shutil.rmtree(STATE, ignore_errors=True)
+    subprocess.run(["systemctl", "daemon-reload"])
+    print("Dashboard removed.")
+
+
+if __name__ == "__main__":
+    if "--version" in sys.argv:
+        print(KIT_VERSION)
+    elif "--install" in sys.argv:
+        install()
+    elif "--uninstall" in sys.argv:
+        uninstall()
+    else:
+        load_obs_cache()
+        load_sat_names()
+        threading.Thread(target=auto_loop, daemon=True).start()
+        threading.Thread(target=usage_loop, daemon=True).start()
+        threading.Thread(target=catalog_loop, daemon=True).start()
+        ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
