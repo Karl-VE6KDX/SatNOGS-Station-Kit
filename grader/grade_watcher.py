@@ -35,7 +35,7 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
-KIT_VERSION = "2026.12.29"   # SatNOGS Station Kit version
+KIT_VERSION = "2026.12.30"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -130,13 +130,15 @@ def keep_waterfall(obs_id, path):
         os.makedirs(KEEP_DIR, exist_ok=True)
         dst = os.path.join(KEEP_DIR, obs_id + ".png")
         tmp = os.path.join(KEEP_DIR, ".%s.png.tmp" % obs_id)
-        r = subprocess.run([DOCKER, "cp", "%s:%s" % (CONTAINER, path), tmp],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode == 0 and os.path.getsize(tmp) > 0:
+        # read it with "cat" through docker exec: /tmp in the client container is a tmpfs mount,
+        # which "docker cp" can't see
+        r = subprocess.run([DOCKER, "exec", CONTAINER, "cat", path], capture_output=True, timeout=60)
+        if r.returncode == 0 and r.stdout[:8] == b"\x89PNG\r\n\x1a\n":
+            with open(tmp, "wb") as f:
+                f.write(r.stdout)
             os.replace(tmp, dst)
-            os.utime(dst, None)          # newest pass = newest file
         else:
-            say("couldn't keep waterfall for %s: %s" % (obs_id, (r.stderr or r.stdout).strip()[-200:]))
+            say("couldn't keep waterfall for %s: %s" % (obs_id, (r.stderr or b"not a PNG").decode("utf-8", "replace").strip()[-200:]))
             if os.path.exists(tmp):
                 os.remove(tmp)
         pics = sorted((f for f in os.listdir(KEEP_DIR) if f.endswith(".png") and not f.startswith(".")),
