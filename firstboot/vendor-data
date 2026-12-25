@@ -47,11 +47,11 @@ bootcmd:
     only accepts requests from itself. Keep it on your home network: never forward
     port 8080 on your router. Python standard library only.
     """
-    import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
+    import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.32.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.33.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -543,7 +543,60 @@ bootcmd:
                 pass
 
 
+    # The whole SatNOGS DB satellite list, read once a day in the background (about 1.6 MB) and kept
+    # compactly: norad -> [name, [other names]]. Space-Track's orbit data often still calls a new
+    # satellite "OBJECT F"; this gives it its real name (JAMX01) everywhere.
+    CATALOG_FILE = STATE + "/sat-catalog.json"
+    catalog = {"at": 0, "names": {}}
+
+
+    def load_catalog():
+        try:
+            c = json.load(open(CATALOG_FILE))
+            if isinstance(c.get("names"), dict):
+                catalog.update(c)
+        except Exception:
+            pass
+
+
+    def refresh_catalog():
+        d = fetch_json(f"{DB_API}/satellites/?format=json", timeout=120)
+        names = {}
+        for x in d if isinstance(d, list) else []:
+            n, nm = x.get("norad_cat_id"), (x.get("name") or "").strip()
+            if not n or not nm:
+                continue
+            alt = [a.strip() for a in re.split(r"[,;\n]", x.get("names") or "") if a.strip() and a.strip() != nm][:6]
+            names[str(n)] = [nm[:60], alt]
+        if len(names) < 100:                       # something odd came back: keep what we have
+            raise RuntimeError("satellite list looks incomplete (%d)" % len(names))
+        catalog.update(at=time.time(), names=names)
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            with open(CATALOG_FILE + ".tmp", "w") as f:
+                json.dump(catalog, f, separators=(",", ":"))
+            os.replace(CATALOG_FILE + ".tmp", CATALOG_FILE)
+        except Exception:
+            pass
+
+
+    def catalog_loop():
+        load_catalog()
+        time.sleep(20)
+        while True:
+            wait = 3600
+            if time.time() - catalog["at"] > 24 * 3600:
+                try:
+                    refresh_catalog()
+                except Exception:
+                    wait = 3600                    # try again in an hour
+            time.sleep(wait)
+
+
     def sat_name(o):
+        c = catalog["names"].get(str(o.get("norad_cat_id") or ""))
+        if c:
+            return c[0]
         hit = sat_names.get(str(o.get("norad_cat_id") or ""))
         if hit and hit[0]:
             return hit[0]
@@ -552,6 +605,16 @@ bootcmd:
         if n:
             return n
         return ("NORAD %s" % o["norad_cat_id"]) if o.get("norad_cat_id") else None
+
+
+    def sat_aka(norad, tle0=None):
+        """Other names a satellite goes by: DB alternative names and the orbit data's name."""
+        c = catalog["names"].get(str(norad))
+        out = list(c[1]) if c else []
+        t = re.sub(r"^0\s+", "", (tle0 or "").strip())
+        if t and c and t not in out and t != c[0]:      # without a DB name, the orbit-data name is the name
+            out.append(t)
+        return out[:6]
 
 
     def deg(v):
@@ -1231,6 +1294,7 @@ bootcmd:
             if fv and other:
                 continue                      # SatNOGS won't let you schedule these on other people's stations
             s = sats.setdefault(n, {"norad": n, "name": sat_name({"norad_cat_id": n, "tle0": tles[n].get("tle0")}),
+                                    "aka": sat_aka(n, tles[n].get("tle0")),
                                     "tle": [tles[n]["tle1"], tles[n]["tle2"]], "tx": []})
             s["tx"].append({"uuid": x["uuid"], "desc": ("frequency violator · " if fv else "") + (x.get("description") or ""),
                             "mode": x.get("mode") or "", "freq": round(f / 1e6, 3), "fv": fv,
@@ -1586,10 +1650,12 @@ bootcmd:
         return chosen
 
 
-    def manual_find(hours, min_el, prio_only, target=None):
+    def manual_find(hours, min_el, prio_only, target=None, only=None):
         def job():
             cfg = sched_cfg()
             norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
+            if only:
+                norads = set(only) if norads is None else norads & set(only)
             found = compute_passes(hours, min_el, norads, target)
             pr = {p["norad"]: p for p in cfg["priorities"]}
             gr_on = gr_on_for(target)
@@ -1662,8 +1728,63 @@ bootcmd:
 
     def sched_sats():
         _, sats = candidates()
-        return sorted(({"norad": s["norad"], "name": s["name"], "tx": s["tx"]} for s in sats.values()),
+        return sorted(({"norad": s["norad"], "name": s["name"], "aka": s.get("aka", []), "tx": s["tx"]} for s in sats.values()),
                       key=lambda s: s["name"])
+
+
+    def sat_search(q, target=None, limit=12):
+        """Satellites matching q (name, other name, orbit-data name or NORAD number), each with
+        whether this station can hear it, or why not."""
+        q = (q or "").strip().lower()
+        if len(q) < 2:
+            return []
+        meta, sats = candidates(target)
+        tles = {t["norad_cat_id"]: t for t in db_cached("tle", "/tle/?format=json") if t.get("norad_cat_id")}
+        pool = {}
+        for n, (nm, alt) in catalog["names"].items():
+            pool[int(n)] = [nm] + alt
+        for n, t in tles.items():
+            pool.setdefault(n, []).append(re.sub(r"^0\s+", "", (t.get("tle0") or "").strip()))
+        for n, s in sats.items():
+            pool.setdefault(n, []).extend([s["name"]] + s.get("aka", []))
+        hits = []
+        for n, names in pool.items():
+            names = [x for x in names if x]
+            if q == str(n) or any(q in x.lower() for x in names):
+                exact = q == str(n) or any(q == x.lower() for x in names)
+                hits.append((0 if exact else 1, 0 if n in sats else 1, names[0] if names else str(n), n, names))
+        hits.sort()
+        txs = None
+        out = []
+        for _, _, name, n, names in hits[:limit]:
+            e = {"norad": n, "name": sat_name({"norad_cat_id": n, "tle0": (tles.get(n) or {}).get("tle0")}) or name,
+                 "aka": [], "ok": n in sats}
+            seen = {e["name"].lower()}
+            for x in names:
+                if x.lower() not in seen:
+                    seen.add(x.lower())
+                    e["aka"].append(x)
+            e["aka"] = e["aka"][:4]
+            if not e["ok"]:
+                if txs is None:
+                    txs = db_cached("transmitters", "/transmitters/?format=json")
+                mine = [x for x in txs if x.get("norad_cat_id") == n and x.get("alive") and x.get("status") == "active"
+                        and x.get("type") in ("Transmitter", "Transceiver") and x.get("downlink_low")]
+                if n not in tles:
+                    e["why"] = "no orbit data in SatNOGS DB (it may have re-entered, or not be tracked yet)"
+                elif not mine:
+                    e["why"] = "no active transmitter listed in SatNOGS DB"
+                else:
+                    fr = sorted({round(x["downlink_low"] / 1e6, 3) for x in mine})
+                    rng = ", ".join("%g–%g" % (lo / 1e6, hi / 1e6) for lo, hi in meta["antennas"]) or "none listed"
+                    if not any(lo <= f * 1e6 <= hi for f in fr for lo, hi in meta["antennas"]):
+                        e["why"] = "transmits on %s MHz; this station's antenna covers %s MHz" % (", ".join("%g" % f for f in fr[:4]), rng)
+                    elif target:
+                        e["why"] = "its transmitters are frequency violators, which SatNOGS won't schedule on other people's stations"
+                    else:
+                        e["why"] = "not available for scheduling right now"
+            out.append(e)
+        return out
 
 
     def clean_cfg(body):
@@ -2031,6 +2152,9 @@ bootcmd:
         return v
 
 
+    PAGE_GZ = [None]                               # the page, compressed once
+
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "satnogs-dash/2"
 
@@ -2041,8 +2165,15 @@ bootcmd:
             if not isinstance(body, (str, bytes)):
                 body = json.dumps(body)
             b = body.encode() if isinstance(body, str) else body
+            gz = (len(b) > 1400 and not ctype.startswith("image/")
+                  and "gzip" in (self.headers.get("Accept-Encoding") or ""))
+            if gz:                                 # the page shrinks from ~85 KB to ~20 KB
+                b = PAGE_GZ[0] if body is PAGE and PAGE_GZ[0] else gzip.compress(b, 6)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            if gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(b)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -2059,6 +2190,7 @@ bootcmd:
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
             if path == "/":
                 self.send(200, PAGE, "text/html; charset=utf-8")
             elif path == "/api/status":
@@ -2098,6 +2230,15 @@ bootcmd:
                     return self.send(401, {"error": "log in first"})
                 try:
                     self.send(200, {"sats": sched_sats()})
+                except Exception as e:
+                    self.send(502, {"error": str(e)[:300]})
+            elif path == "/api/sched/search":
+                if not self.user():
+                    return self.send(401, {"error": "log in first"})
+                try:
+                    other = int((qs.get("station") or ["0"])[0] or 0)
+                    target = other_station(other) if other and str(other) != str(station_id()) else None
+                    self.send(200, {"sats": sat_search((qs.get("q") or [""])[0][:40], target)})
                 except Exception as e:
                     self.send(502, {"error": str(e)[:300]})
             elif path == "/api/sched/stations":
@@ -2266,7 +2407,9 @@ bootcmd:
                     if why:
                         return self.send(409, {"error": why})
                     try:
-                        hours = max(1, min(24, int(body.get("hours", 12))))
+                        only = [int(n) for n in (body.get("only") or [])][:10]
+                        # a few chosen satellites can be looked up further ahead
+                        hours = max(1, min(72 if only else 24, int(body.get("hours", 12))))
                         min_el = max(0, min(90, int(body.get("min_el", 20))))
                         other = int(body.get("station") or 0)
                     except (TypeError, ValueError):
@@ -2277,7 +2420,7 @@ bootcmd:
                             target = other_station(other)
                         except Exception as e:
                             return self.send(409, {"error": str(e)[:300]})
-                    if not manual_find(hours, min_el, bool(body.get("prio_only")), target):
+                    if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only):
                         return self.send(409, {"error": "Already working on something; try again in a moment."})
                     return self.send(200, {"ok": True})
                 items = []
@@ -2338,7 +2481,7 @@ bootcmd:
     .bar div{height:12px;border-radius:6px;background:color-mix(in srgb,var(--mute) 14%,transparent)}.bar i{display:block;height:12px;border-radius:6px;background:var(--ok)}.bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .scroll{max-height:420px;overflow:auto}a{color:inherit}button{font:inherit;padding:6px 16px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
     .empty{color:var(--mute)}
-    .col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}details.fold>summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary h2{margin:0}details.fold .chev{margin-left:auto;color:var(--mute);transition:transform .15s}details.fold[open] .chev{transform:rotate(180deg)}#pics.strip2{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}.pic{flex:0 0 auto;text-align:center;font-size:12px;color:var(--mute);max-width:200px}.pic img{display:block;height:150px;max-width:200px;object-fit:contain;border-radius:8px;background:#000;cursor:zoom-in}.pic b{color:var(--ink);font-weight:600}.hrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
+    .col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}.satpick{display:flex;flex-wrap:wrap;gap:6px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:4px 6px;background:var(--bg)}#sched .satpick input{border:0;flex:1;min-width:180px;width:auto;background:none;padding:4px;box-shadow:none;outline:none}.tag{display:inline-flex;gap:6px;align-items:center;background:var(--ink);color:var(--bg);border-radius:999px;padding:2px 4px 2px 10px;font-size:13px;font-weight:600}.tag button{border:0;background:none;color:inherit;padding:0 6px;cursor:pointer;font-size:14px}.sres{border:1px solid var(--line);border-radius:10px;margin-top:4px;max-height:260px;overflow:auto;background:var(--card)}.sres div{padding:6px 10px;border-bottom:1px solid var(--line);cursor:pointer;font-size:14px}.sres div:last-child{border:0}.sres div:hover,.sres div.hl{background:color-mix(in srgb,var(--acc) 12%,transparent)}.sres div.no{cursor:default;opacity:.75}details.fold>summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary h2{margin:0}details.fold .chev{margin-left:auto;color:var(--mute);transition:transform .15s}details.fold[open] .chev{transform:rotate(180deg)}#pics.strip2{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}.pic{flex:0 0 auto;text-align:center;font-size:12px;color:var(--mute);max-width:200px}.pic img{display:block;height:150px;max-width:200px;object-fit:contain;border-radius:8px;background:#000;cursor:zoom-in}.pic b{color:var(--ink);font-weight:600}.hrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
     #wf{flex:1;display:flex;flex-direction:column;min-height:0}#wfbox{position:relative;flex:1;min-height:240px;border-radius:8px;overflow:hidden;background:#000;cursor:zoom-in}
     #wfbox canvas{position:absolute;inset:0;width:100%;height:100%}.wfcap{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;margin-top:6px}#wfbox:focus-visible{outline:2px solid var(--acc)}
     .gr{display:inline-block;margin-left:6px;padding:0 6px;border-radius:6px;font-size:11px;font-weight:700;background:#6f42c1;color:#fff;vertical-align:1px}
@@ -2396,7 +2539,7 @@ bootcmd:
           <div class="card">
             <h2>Find passes to schedule</h2>
             <div class="row3">
-              <label>Next<select id="f_hours"><option value="6">6 hours</option><option value="12" selected>12 hours</option><option value="24">24 hours</option></select></label>
+              <label>Next<select id="f_hours"><option value="6">6 hours</option><option value="12" selected>12 hours</option><option value="24">24 hours</option><option value="48" data-only>2 days</option><option value="72" data-only>3 days</option></select></label>
               <label>Lowest max elevation<input id="f_minel" inputmode="numeric" value="20"></label>
             </div>
             <label>Station
@@ -2406,6 +2549,10 @@ bootcmd:
               </span>
             </label>
             <p class="sub small" id="f_stinfo"></p>
+            <label>Satellites <small class="sub">(optional: leave empty for all)</small>
+              <div class="satpick"><span id="f_tags"></span><input id="f_sat" placeholder="Type a name, call sign or NORAD number" autocomplete="off"></div>
+              <div id="f_sres" class="sres" hidden></div>
+            </label>
             <label class="chk"><input type="checkbox" id="f_prio"> Only satellites in my priority list</label>
             <label class="chk"><input type="checkbox" id="f_guard"> Wait while this station is recording <small id="f_guardhint"></small></label>
             <p class="sub small" id="f_hint">Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.</p>
@@ -3050,9 +3197,46 @@ bootcmd:
       const p = SS.found[+i], tx = document.querySelector(`[data-tx="${i}"]`).value;
       if (!PL.some(x => x.norad === p.norad)) { PL.push({norad: p.norad, name: p.name, prio: 50, tx: (p.tx.find(t => t.uuid === tx) || {}).gr ? tx : grTx(p.tx, tx), txs: p.tx}); PLdirty = true; drawPL(); $('p_msg').textContent = p.name + ' added: click Save list.'; }
     });
+    // ---------- satellite search in Find passes ----------
+    let FSEL = [], SRES = [], SHL = -1;
+    function drawTags() {
+      $('f_tags').innerHTML = FSEL.map((x, i) => `<span class="tag">${esc(x.name)}<button type="button" data-untag="${i}" title="Remove">&times;</button></span>`).join('');
+      // longer windows only make sense (and stay quick) for a few chosen satellites
+      [...$('f_hours').options].forEach(o => { if (o.dataset.only !== undefined) { o.disabled = !FSEL.length; o.hidden = !FSEL.length; } });
+      if (!FSEL.length && +$('f_hours').value > 24) $('f_hours').value = '24';
+      $('f_prio').disabled = FSEL.length > 0;
+    }
+    $('f_tags').addEventListener('click', e => { const i = e.target.dataset.untag; if (i === undefined) return; FSEL.splice(+i, 1); drawTags(); $('f_sat').focus(); });
+    function pickRes(i) { const r = SRES[i]; if (!r || !r.ok) return;
+      if (!FSEL.some(x => x.norad === r.norad) && FSEL.length < 10) FSEL.push({norad: r.norad, name: r.name});
+      $('f_sat').value = ''; $('f_sres').hidden = true; drawTags(); $('f_sat').focus(); }
+    let sT = null, sSeq = 0;
+    $('f_sat').addEventListener('input', () => { clearTimeout(sT); const q = $('f_sat').value.trim();
+      if (q.length < 2) { $('f_sres').hidden = true; return; }
+      sT = setTimeout(async () => { const seq = ++sSeq;
+        try { const r = await fetch('/api/sched/search?q=' + encodeURIComponent(q) + '&station=' + encodeURIComponent($('f_st').value || ''), {cache: 'no-store'});
+          const j = await r.json(); if (seq !== sSeq) return;
+          SRES = j.sats || []; SHL = SRES.findIndex(x => x.ok);
+          $('f_sres').innerHTML = j.error ? `<div class="no">${esc(j.error)}</div>` : SRES.length ? SRES.map((x, i) => `<div data-ri="${i}" class="${x.ok ? '' : 'no'}${i === SHL ? ' hl' : ''}">`
+            + `<b>${esc(x.name)}</b> <span class="sub">${esc(x.norad)}${x.aka.length ? ' · ' + esc(x.aka.join(', ')) : ''}</span>`
+            + (x.ok ? '' : `<div class="sub small" style="border:0;padding:2px 0 0">Can't be scheduled here: ${esc(x.why)}</div>`) + '</div>').join('') : '<div class="no">No satellite matches that.</div>';
+          $('f_sres').hidden = false;
+        } catch (e) {} }, 250); });
+    $('f_sres').addEventListener('mousedown', e => { const el = e.target.closest('[data-ri]'); if (el) { e.preventDefault(); pickRes(+el.dataset.ri); } });
+    $('f_sat').addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); if (!$('f_sres').hidden) pickRes(SHL); }
+      else if (e.key === 'Backspace' && !$('f_sat').value && FSEL.length) { FSEL.pop(); drawTags(); }
+      else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && SRES.length) { e.preventDefault();
+        const ok = SRES.map((x, i) => x.ok ? i : -1).filter(i => i >= 0); if (!ok.length) return;
+        const k = ok.indexOf(SHL); SHL = ok[(k + (e.key === 'ArrowDown' ? 1 : ok.length - 1)) % ok.length];
+        $('f_sres').querySelectorAll('[data-ri]').forEach(d => d.classList.toggle('hl', +d.dataset.ri === SHL)); }
+      else if (e.key === 'Escape') $('f_sres').hidden = true; });
+    $('f_sat').addEventListener('blur', () => setTimeout(() => { $('f_sres').hidden = true; }, 150));
+    $('f_st').addEventListener('change', () => { $('f_sres').hidden = true; });
+    drawTags();
     $('f_go').addEventListener('click', async () => {
       $('f_msg').className = 'sub'; $('f_msg').textContent = 'Starting…';
-      const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: $('f_prio').checked, station: $('f_st').value});
+      const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad)});
       if (r.status === 401) return openSched();
       if (!r.ok) { $('f_msg').className = 'bad'; $('f_msg').textContent = r.j.error || 'Failed'; return; }
       setTimeout(openSched, 800);
@@ -3091,9 +3275,11 @@ bootcmd:
           <td><select data-ptx="${i}">${opts}</select></td>
           <td style="${SS && SS.grsat_on ? '' : 'opacity:.5'}">${grc}</td>
           <td><input data-pp="${i}" inputmode="numeric" value="${esc(p.prio)}" style="max-width:90px"></td>
-          <td><button type="button" class="mini" data-del="${i}">Remove</button></td></tr>`; }).join('')
+          <td class="t"><button type="button" class="mini" data-pfind="${i}" title="Find passes for just this satellite">Find passes</button> <button type="button" class="mini" data-del="${i}">Remove</button></td></tr>`; }).join('')
         : '<tr><td colspan="5" class="empty">No satellites yet. Use "+ priority" on a found pass, or add one by name.</td></tr>';
     }
+    $('p_rows').addEventListener('click', e => { const i = e.target.dataset.pfind; if (i === undefined) return;
+      const p = PL[+i]; FSEL = [{norad: p.norad, name: p.name}]; drawTags(); $('f_sat').scrollIntoView({behavior: 'smooth', block: 'center'}); $('f_go').click(); });
     $('p_rows').addEventListener('change', e => {
       PLdirty = true;
       if (e.target.dataset.ptx !== undefined) PL[+e.target.dataset.ptx].tx = e.target.value;
@@ -3183,6 +3369,7 @@ bootcmd:
     load(); setInterval(load, 60000); loadUsage(); setInterval(loadUsage, 300000); loadPics(); setInterval(loadPics, 120000); setInterval(() => data && renderPasses(), 30000);
     </script></body></html>
     """
+    PAGE_GZ[0] = gzip.compress(PAGE.encode(), 9)
 
     UNIT = """[Unit]
     Description=SatNOGS station dashboard and settings page
@@ -3238,6 +3425,7 @@ bootcmd:
             load_sat_names()
             threading.Thread(target=auto_loop, daemon=True).start()
             threading.Thread(target=usage_loop, daemon=True).start()
+            threading.Thread(target=catalog_loop, daemon=True).start()
             ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
     DASHPY
     chmod 755 /usr/local/sbin/satnogs-dash
@@ -3279,7 +3467,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.32.0"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.33.0"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -3638,7 +3826,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.32.0"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.33.0"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard

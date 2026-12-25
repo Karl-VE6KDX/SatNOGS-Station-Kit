@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SatNOGS station</title>
+<style>/*@@CSS@@*/</style></head><body>
+<header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
+<button id="refresh" type="button">Refresh</button>
+<nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
+<div id="stale" class="stale" hidden></div>
+<div id="updnote" class="stale" hidden></div>
+<div id="satnote" class="stale" hidden></div>
+<main id="dash">
+<div class="wide grid2"><div class="col"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
+<section class="card usecard"><div class="hrow"><h2>Who uses this station</h2><div class="seg" id="useseg"><button type="button" data-p="week">Week</button><button type="button" data-p="month">Month</button><button type="button" data-p="year">Year</button></div></div><div id="usage" class="empty">Loading…</div></section></div>
+<div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
+<section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
+<details class="card wide fold" id="f_pics"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
+<section class="card wide"><div class="hrow"><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span></div><div class="scroll" id="passes"></div></section>
+<section class="card wide"><div class="hrow"><h2>Grade history</h2><span class="sub small" id="tograde"></span></div><div class="scroll" id="history"></div></section>
+<details class="card wide fold" id="f_bysat"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
+</main>
+<section id="sched" hidden>
+  <div id="s_login" class="card narrow" hidden>
+    <h2>Scheduler</h2>
+    <p>Scheduling changes what the station does, so it needs the same login as Settings.</p>
+    <button type="button" class="primary" id="s_gologin">Log in</button>
+  </div>
+  <div id="s_main" hidden>
+    <div id="s_warn" class="stale" hidden></div>
+    <div class="grid2">
+      <div class="card">
+        <h2>Automatic hourly scheduling</h2>
+        <label class="chk"><input type="checkbox" id="s_auto"> Every hour, fill free time with satellites from my priority list</label>
+        <div class="row3">
+          <label>Look ahead<select id="s_hours"><option value="1">1 hour</option><option value="2">2 hours</option><option value="3">3 hours</option><option value="6">6 hours</option></select></label>
+          <label>Lowest max elevation<input id="s_minel" inputmode="numeric" value="20"></label>
+        </div>
+        <p class="sub small">Short look-aheads leave the later hours free for other SatNOGS users. Passes already scheduled are never overlapped. It never runs during an observation.</p>
+        <button type="button" class="primary" id="s_saveauto">Save</button> <span id="s_automsg" class="sub"></span>
+        <p class="sub small" id="s_autostate"></p>
+      </div>
+      <div class="card">
+        <h2>Find passes to schedule</h2>
+        <div class="row3">
+          <label>Next<select id="f_hours"><option value="6">6 hours</option><option value="12" selected>12 hours</option><option value="24">24 hours</option><option value="48" data-only>2 days</option><option value="72" data-only>3 days</option></select></label>
+          <label>Lowest max elevation<input id="f_minel" inputmode="numeric" value="20"></label>
+        </div>
+        <label>Station
+          <span class="bar2" style="margin:0;gap:6px;flex-wrap:nowrap">
+            <select id="f_st"><option value="">This station</option></select>
+            <button type="button" class="mini" id="f_fav" title="Star this station as a favourite" hidden>&#9734;</button>
+          </span>
+        </label>
+        <p class="sub small" id="f_stinfo"></p>
+        <label>Satellites <small class="sub">(optional: leave empty for all)</small>
+          <div class="satpick"><span id="f_tags"></span><input id="f_sat" placeholder="Type a name, call sign or NORAD number" autocomplete="off"></div>
+          <div id="f_sres" class="sres" hidden></div>
+        </label>
+        <label class="chk"><input type="checkbox" id="f_prio"> Only satellites in my priority list</label>
+        <label class="chk"><input type="checkbox" id="f_guard"> Wait while this station is recording <small id="f_guardhint"></small></label>
+        <p class="sub small" id="f_hint">Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.</p>
+        <button type="button" class="primary" id="f_go">Find passes</button> <span id="f_msg" class="sub"></span>
+      </div>
+    </div>
+    <div class="card" id="f_box" hidden>
+      <h2 id="f_title">Passes</h2>
+      <p class="sub small" id="f_note" hidden></p>
+      <div class="scroll"><table><thead><tr><th></th><th>Time (yours)</th><th>Satellite</th><th>Max el</th><th>Len</th><th>Transmitter</th><th>Priority</th><th></th></tr></thead><tbody id="f_rows"></tbody></table></div>
+      <div class="bar2" style="margin-top:10px"><button type="button" class="primary" id="f_sched">Schedule ticked passes</button><span id="f_smsg"></span></div>
+    </div>
+    <div class="card">
+      <h2>Priority list</h2>
+      <p class="sub small">Used by automatic scheduling on this station, and to pre-tick passes when you pick another station: higher numbers win when passes overlap. Pick the transmitter to observe for each satellite.</p>
+      <p class="sub small" id="p_grnote"></p>
+      <div class="scroll"><table><thead><tr><th>Satellite</th><th>Transmitter</th><th title="Use the transmitter gr-satellites can decode">GR</th><th>Priority (1&ndash;100)</th><th></th></tr></thead><tbody id="p_rows"></tbody></table></div>
+      <div class="bar2" style="margin-top:10px">
+        <input id="p_add" list="p_sats" placeholder="Add a satellite: type its name" style="max-width:320px">
+        <datalist id="p_sats"></datalist>
+        <button type="button" id="p_addbtn">Add</button>
+        <button type="button" id="p_load">Load satellite list</button>
+        <button type="button" class="primary" id="p_save">Save list</button>
+        <span id="p_msg" class="sub"></span>
+      </div>
+    </div>
+    <div class="card" id="o_box" hidden>
+      <h2>My observations on other stations</h2>
+      <p class="sub small">Scheduled from this dashboard, from the last 3 days and upcoming. Your station-side grader only sees your own stations, so vet these on the SatNOGS site.</p>
+      <div class="scroll"><table><thead><tr><th>Time</th><th>Station</th><th>Satellite</th><th>Status</th><th>Obs</th></tr></thead><tbody id="o_rows"></tbody></table></div>
+    </div>
+    <div class="card"><h2>Scheduler log</h2><div id="s_log" class="sub small"></div></div>
+  </div>
+</section>
+<section id="settings" hidden>
+  <div id="login" class="card narrow" hidden>
+    <h2>Log in to change settings</h2>
+    <p class="sub">Use the same user name and password as SSH on this Pi.</p>
+    <form id="loginf" autocomplete="on">
+      <label>User name<input id="lu" autocomplete="username" value="pi"></label>
+      <label>Password<input id="lp" type="password" autocomplete="current-password"></label>
+      <button type="submit" class="primary">Log in</button> <span id="lmsg" class="bad"></span>
+    </form>
+    <p class="sub small">Keep this page on your home network: never forward port 8080 on your router. The password crosses your network unencrypted, like a router's own settings page.</p>
+  </div>
+  <div id="editor" hidden>
+    <div class="bar2"><span class="sub">Logged in as <b id="who"></b></span>
+      <button type="button" id="undo">Undo last change</button><button type="button" id="logout">Log out</button></div>
+    <div id="groups" class="grid2"></div>
+    <div class="card" id="mq_card"><h2>Grade publishing (MQTT)</h2>
+      <div id="mq_none" hidden><p class="sub">The station-side grader isn't installed on this Pi, so there are no grades to publish. To install it (and keep this dashboard), log in with PuTTY and run:</p>
+        <pre id="mq_cmd" class="small" style="white-space:pre-wrap">curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh &amp;&amp; sudo sh install.sh</pre>
+        <button type="button" class="mini" id="mq_copy">Copy</button></div>
+      <div id="mq_form" hidden>
+        <p class="sub small">The grader grades each pass on this Pi. With MQTT on, it also sends every grade to your broker (Node-RED, Home Assistant…). These settings only restart the grader, never the SatNOGS client, so saving is safe during a pass.</p>
+        <label class="chk"><input type="checkbox" id="mq_on"> Send grades to an MQTT broker</label>
+        <div class="row3">
+          <label>Broker address<input id="mq_host" placeholder="192.168.0.158" autocomplete="off"><span class="ferr" id="mqe_host"></span></label>
+          <label>Port<input id="mq_port" inputmode="numeric" placeholder="1883"><span class="ferr" id="mqe_port"></span></label>
+        </div>
+        <label>Topic<input id="mq_topic" autocomplete="off"><span class="ferr" id="mqe_topic"></span></label>
+        <div class="row3">
+          <label>User name <small>only if your broker needs a login</small><input id="mq_user" autocomplete="off"><span class="ferr" id="mqe_user"></span></label>
+          <label>Password <small id="mq_pwhint">leave blank to keep the saved one</small><input id="mq_pass" type="password" autocomplete="new-password"><span class="ferr" id="mqe_password"></span></label>
+        </div>
+        <label class="chk" id="mq_clearbox" hidden><input type="checkbox" id="mq_clear"> Remove the saved password</label>
+        <p class="sub small" id="mq_client"></p>
+        <div class="bar2"><button type="button" class="primary" id="mq_save">Save</button><button type="button" id="mq_test">Send test message</button><button type="button" id="mq_undo">Undo last change</button></div>
+        <p id="mq_msg" class="small"></p>
+      </div>
+    </div>
+    <div class="card"><h2>Other settings in config.yml</h2><p class="sub" id="other"></p></div>
+    <div class="bar2 sticky"><button type="button" id="review" class="primary">Review changes</button><span id="emsg" class="bad"></span></div>
+    <div id="diff" class="card" hidden><h2>About to change</h2><ul id="difflist"></ul>
+      <p class="sub" id="diffnote">Applying restarts the SatNOGS client for a few seconds. The old settings are saved, so Undo can put them back.</p>
+      <button type="button" id="go" class="primary">Apply now</button> <button type="button" id="cancel">Cancel</button>
+      <label class="chk" id="forcebox" hidden><input type="checkbox" id="force"> I've checked no observation is running</label></div>
+    <div id="applybox" class="card" hidden><h2>Applying</h2><div id="astatus"></div><pre id="alog"></pre></div>
+  </div>
+</section>
+<script>//@@JS@@</script></body></html>

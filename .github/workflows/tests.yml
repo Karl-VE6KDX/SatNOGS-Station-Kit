@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test tools
+        run: pip install pyyaml sgp4
+      - name: Built files up to date, versions match
+        run: python3 tools/build.py --check
+      - name: Tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Installer shell syntax
+        run: sh -n install.sh
