@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.31.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.32.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -389,6 +389,24 @@ bootcmd:
         return {"pictures": out[:limit]}
 
 
+    def to_grade(sid):
+        """Finished observations on this station that SatNOGS still lists as not graded (only ones
+        with a waterfall: without one they can't be graded). Read at most 8 pages; cached 30 min."""
+        if not sid:
+            return None
+        n, pages, url, now = 0, 0, f"{API}/observations/?ground_station={sid}&status=unknown&format=json", time.time()
+        first = url
+        while url and pages < 8:
+            rows, url = fetch_json(url, fresh=True, want_next=True, marker=url == first)
+            pages += 1
+            for o in rows:
+                e = iso_ts(o.get("end") or "")
+                if o.get("waterfall") and e and e < now:
+                    n += 1
+        return {"n": n, "more": bool(url),
+                "link": f"https://network.satnogs.org/observations/?station={sid}&future=0&good=0&bad=0&failed=0"}
+
+
     def usage_report():
         now = time.time()
         obs = list(usage["obs"].values())
@@ -600,6 +618,7 @@ bootcmd:
             "versions": versions(),
             "grsat": grsat_state(),
             "waterfalls": waterfall_ids(),
+            "to_grade": cached("to_grade", 1800, lambda: to_grade(sid)),
             "upcoming": ups,
             "grades": [enrich(g) for g in grades] if grades is not None else None,
             "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
@@ -2319,7 +2338,7 @@ bootcmd:
     .bar div{height:12px;border-radius:6px;background:color-mix(in srgb,var(--mute) 14%,transparent)}.bar i{display:block;height:12px;border-radius:6px;background:var(--ok)}.bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .scroll{max-height:420px;overflow:auto}a{color:inherit}button{font:inherit;padding:6px 16px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
     .empty{color:var(--mute)}
-    .col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}#pics.strip2{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}.pic{flex:0 0 auto;text-align:center;font-size:12px;color:var(--mute);max-width:200px}.pic img{display:block;height:150px;max-width:200px;object-fit:contain;border-radius:8px;background:#000;cursor:zoom-in}.pic b{color:var(--ink);font-weight:600}.hrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
+    .col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}details.fold>summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary h2{margin:0}details.fold .chev{margin-left:auto;color:var(--mute);transition:transform .15s}details.fold[open] .chev{transform:rotate(180deg)}#pics.strip2{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}.pic{flex:0 0 auto;text-align:center;font-size:12px;color:var(--mute);max-width:200px}.pic img{display:block;height:150px;max-width:200px;object-fit:contain;border-radius:8px;background:#000;cursor:zoom-in}.pic b{color:var(--ink);font-weight:600}.hrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
     #wf{flex:1;display:flex;flex-direction:column;min-height:0}#wfbox{position:relative;flex:1;min-height:240px;border-radius:8px;overflow:hidden;background:#000;cursor:zoom-in}
     #wfbox canvas{position:absolute;inset:0;width:100%;height:100%}.wfcap{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;margin-top:6px}#wfbox:focus-visible{outline:2px solid var(--acc)}
     .gr{display:inline-block;margin-left:6px;padding:0 6px;border-radius:6px;font-size:11px;font-weight:700;background:#6f42c1;color:#fff;vertical-align:1px}
@@ -2349,10 +2368,10 @@ bootcmd:
     <section class="card usecard"><div class="hrow"><h2>Who uses this station</h2><div class="seg" id="useseg"><button type="button" data-p="week">Week</button><button type="button" data-p="month">Month</button><button type="button" data-p="year">Year</button></div></div><div id="usage" class="empty">Loading…</div></section></div>
     <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
     <section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
-    <section class="card wide"><div class="hrow"><h2>Pictures</h2><span class="sub small" id="picnote"></span></div><div id="pics" class="empty">Loading…</div></section>
-    <section class="card wide"><h2>Upcoming passes</h2><div class="scroll" id="passes"></div></section>
-    <section class="card wide"><h2>Grade history</h2><div class="scroll" id="history"></div></section>
-    <section class="card wide"><h2>Signal % by satellite</h2><div id="bysat"></div></section>
+    <details class="card wide fold" id="f_pics"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
+    <section class="card wide"><div class="hrow"><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span></div><div class="scroll" id="passes"></div></section>
+    <section class="card wide"><div class="hrow"><h2>Grade history</h2><span class="sub small" id="tograde"></span></div><div class="scroll" id="history"></div></section>
+    <details class="card wide fold" id="f_bysat"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
     </main>
     <section id="sched" hidden>
       <div id="s_login" class="card narrow" hidden>
@@ -2584,7 +2603,10 @@ bootcmd:
       $('updnote').hidden = !upd;
       if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
 
-      const G = data.grades;
+      const G = data.grades, TG = data.to_grade;
+      $('tograde').innerHTML = !TG ? '' : TG.n
+        ? `<a href="${esc(TG.link)}" target="_blank" rel="noopener" title="Observations SatNOGS still lists as not graded (with a waterfall)">${TG.n}${TG.more ? '+' : ''} waiting to be graded on SatNOGS &#8599;</a>`
+        : '<span class="ok">Everything graded on SatNOGS</span>';
       WFK = new Set(data.waterfalls || []);
       showWF(G);
       if (G === null) {
@@ -2608,6 +2630,8 @@ bootcmd:
         const pend = G.filter(g => !g.sat).length;
         $('bysat').innerHTML = (pend ? `<div class="sub" style="margin-bottom:6px">${pend} observation${pend > 1 ? 's' : ''} still being looked up; they'll appear after the next refresh or two.</div>` : '') + Object.entries(by).sort((a, b) => b[1].s / b[1].n - a[1].s / a[1].n || b[1].n - a[1].n)
           .map(([k, v]) => { const p = Math.round(100 * v.s / v.n); return `<div class="bar"><span title="${esc(k)}">${esc(k)}</span><div><i style="width:${p}%"></i></div><span>${p}% <span class="sub">(${v.s}/${v.n})</span></span></div>`; }).join('');
+        { const E = Object.entries(by), best = E.filter(e => e[1].n >= 3).sort((a, b) => b[1].s / b[1].n - a[1].s / a[1].n)[0];
+          $('bysatnote').textContent = E.length + ' satellite' + (E.length === 1 ? '' : 's') + (best ? ` · best with 3+ passes: ${best[0]} ${Math.round(100 * best[1].s / best[1].n)}%` : ''); }
       }
       renderPasses();
     }
@@ -2615,6 +2639,7 @@ bootcmd:
       const U = (data.upcoming || []).filter(p => new Date(p.end).getTime() > Date.now());
       if (data.upcoming && data.upcoming.error) { $('passes').innerHTML = '<span class="empty">Couldn\'t reach SatNOGS Network: ' + esc(data.upcoming.error) + '</span>'; return; }
       const day = U.filter(p => new Date(p.start).getTime() < Date.now() + 86400000), mine = day.filter(p => isMe(p.observer)).length;
+      $('passcount').textContent = U.length ? `${U.length} scheduled · ${day.length} in the next 24 h` : '';
       $('passes').innerHTML = U.length ? '<table><thead><tr><th>Start</th><th>Countdown</th><th>Satellite</th><th>Max el</th><th>Mode</th><th>Scheduled by</th></tr></thead><tbody>'
         + U.map(p => { const c = countdown(p.start, p.end); return `<tr class="${c.now ? 'now' : p.observer && !isMe(p.observer) ? 'other' : ''}"><td>${esc(fmtT(p.start))}</td><td>${esc(c.txt)}</td><td><a href="https://network.satnogs.org/observations/${esc(p.id)}/" target="_blank" rel="noopener">${esc(p.sat || '#' + p.id)}</a></td><td class="${p.max_altitude >= 35 ? 'hi' : ''}">${esc(p.max_altitude)}°</td><td>${esc(p.transmitter_mode)}</td><td>${who(p.observer)}</td></tr>`; }).join('') + '</tbody></table>'
         + (day.length && OWNER() ? `<div class="sub small" style="margin-top:8px">Next 24 h: ${mine} pass${mine === 1 ? '' : 'es'} by you, ${day.length - mine} by other operators (lightly tinted).</div>` : '')
@@ -2656,14 +2681,18 @@ bootcmd:
     function renderPics() {
       if (!PICS) return;
       const el = $('pics');
-      if (!PICS.length) { el.className = 'empty'; $('picnote').textContent = '';
+      if (!PICS.length) { el.className = 'empty'; $('picnote').textContent = 'none yet';
         el.textContent = 'No pictures yet. Pictures your station decodes (for example ISS SSTV in PD-120, or images someone else decoded from your recordings) show here.'; return; }
       el.className = 'strip2';
-      $('picnote').textContent = PICS.length + ' newest · click one to open it full size';
+      $('picnote').textContent = PICS.length + ' picture' + (PICS.length === 1 ? '' : 's') + ` · newest ${PICS[0].sat || 'observation'}, ${fmtT(PICS[0].t * 1000)}` + ($('f_pics').open ? ' · click one to open it full size' : '');
       el.innerHTML = PICS.map(p => `<div class="pic"><a href="${esc(p.url)}" target="_blank" rel="noopener"><img src="${esc(p.url)}" alt="" loading="lazy"></a>`
         + `<div><b>${esc(p.sat || 'Observation')}</b></div><div>${esc(fmtT(p.t * 1000))}</div>`
         + `<div><a href="https://network.satnogs.org/observations/${esc(p.obs)}/" target="_blank" rel="noopener">#${esc(p.obs)}</a>${p.who && !isMe(p.who) ? ' · ' + esc(p.who) : ''}</div></div>`).join('');
     }
+    // folding cards (Pictures, Signal % by satellite): closed by default, remembered per browser
+    ['f_pics', 'f_bysat'].forEach(id => { const d = $(id);
+      try { d.open = localStorage.getItem('dash_' + id) === '1'; } catch (e) {}
+      d.addEventListener('toggle', () => { try { localStorage.setItem('dash_' + id, d.open ? '1' : '0'); } catch (e) {} if (id === 'f_pics') renderPics(); }); });
     // ---------- last pass waterfall (the picture the grader kept) ----------
     const obsUrl = g => g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/');
     let WFK = new Set(), WFsel = null, WFshown = null, WFG = null;
@@ -3250,7 +3279,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.31.0"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.32.0"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -3609,7 +3638,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.31.0"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.32.0"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
