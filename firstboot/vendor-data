@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.33.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.33.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -389,15 +389,19 @@ bootcmd:
         return {"pictures": out[:limit]}
 
 
+    TO_GRADE = {"res": None, "err": None, "at": 0}
+
+
     def to_grade(sid):
         """Finished observations on this station that SatNOGS still lists as not graded (only ones
-        with a waterfall: without one they can't be graded). Read at most 8 pages; cached 30 min."""
+        with a waterfall: without one they can't be graded). Read at most 8 pages. SatNOGS can take
+        a long time to answer this question, so it runs in the background (to_grade_loop)."""
         if not sid:
             return None
         n, pages, url, now = 0, 0, f"{API}/observations/?ground_station={sid}&status=unknown&format=json", time.time()
         first = url
         while url and pages < 8:
-            rows, url = fetch_json(url, fresh=True, want_next=True, marker=url == first)
+            rows, url = fetch_json(url, timeout=90, fresh=True, want_next=True, marker=url == first)
             pages += 1
             for o in rows:
                 e = iso_ts(o.get("end") or "")
@@ -405,6 +409,26 @@ bootcmd:
                     n += 1
         return {"n": n, "more": bool(url),
                 "link": f"https://network.satnogs.org/observations/?station={sid}&future=0&good=0&bad=0&failed=0"}
+
+
+    def to_grade_loop():
+        time.sleep(45)
+        while True:
+            try:
+                TO_GRADE.update(res=to_grade(station_id()), err=None, at=time.time())
+            except Exception as e:
+                TO_GRADE.update(err=str(e)[:160], at=time.time())     # keep the last good count
+            time.sleep(1800)
+
+
+    def to_grade_state():
+        r = dict(TO_GRADE["res"] or {})
+        if TO_GRADE["err"]:
+            r["error"] = TO_GRADE["err"]
+        if not r:
+            return None                                  # not checked yet
+        r["at"] = TO_GRADE["at"]
+        return r
 
 
     def usage_report():
@@ -681,7 +705,7 @@ bootcmd:
             "versions": versions(),
             "grsat": grsat_state(),
             "waterfalls": waterfall_ids(),
-            "to_grade": cached("to_grade", 1800, lambda: to_grade(sid)),
+            "to_grade": to_grade_state(),
             "upcoming": ups,
             "grades": [enrich(g) for g in grades] if grades is not None else None,
             "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
@@ -2751,9 +2775,13 @@ bootcmd:
       if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
 
       const G = data.grades, TG = data.to_grade;
-      $('tograde').innerHTML = !TG ? '' : TG.n
+      // only say "everything graded" when SatNOGS actually answered with none waiting
+      $('tograde').innerHTML = !TG ? '<span class="sub">checking SatNOGS for passes waiting to be graded…</span>'
+        : typeof TG.n === 'number' && TG.n > 0
         ? `<a href="${esc(TG.link)}" target="_blank" rel="noopener" title="Observations SatNOGS still lists as not graded (with a waterfall)">${TG.n}${TG.more ? '+' : ''} waiting to be graded on SatNOGS &#8599;</a>`
-        : '<span class="ok">Everything graded on SatNOGS</span>';
+          + (TG.error ? ' <span class="sub" title="' + esc(TG.error) + '">(last check failed, count from earlier)</span>' : '')
+        : TG.n === 0 && !TG.error ? '<span class="ok">Everything graded on SatNOGS</span>'
+        : `<span class="warn" title="${esc(TG.error || '')}">Couldn't check SatNOGS for passes waiting to be graded</span>`;
       WFK = new Set(data.waterfalls || []);
       showWF(G);
       if (G === null) {
@@ -3426,6 +3454,7 @@ bootcmd:
             threading.Thread(target=auto_loop, daemon=True).start()
             threading.Thread(target=usage_loop, daemon=True).start()
             threading.Thread(target=catalog_loop, daemon=True).start()
+            threading.Thread(target=to_grade_loop, daemon=True).start()
             ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
     DASHPY
     chmod 755 /usr/local/sbin/satnogs-dash
@@ -3467,7 +3496,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.33.0"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.33.1"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -3826,7 +3855,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.33.0"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.33.1"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
