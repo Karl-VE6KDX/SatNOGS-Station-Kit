@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.12.28"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.12.29"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -2136,7 +2136,7 @@ bootcmd:
     #alog{max-height:360px;overflow:auto;font-size:12px;background:var(--bg);padding:10px;border-radius:10px;white-space:pre-wrap}.small{font-size:13px}
     .chg{font-weight:600}
     #sched{padding:12px 22px 28px;display:grid;gap:16px}.row3{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:0 14px}
-    button.mini{padding:3px 10px;font-size:13px}tr.clash td{background:color-mix(in srgb,var(--bad) 16%,transparent)}.clashnote{color:var(--bad);font-size:12px;font-weight:600}tr.dim td{opacity:.45}#sched select{min-width:160px}#sched .stale{margin:0 0 12px}
+    button.mini{padding:3px 10px;font-size:13px;white-space:nowrap}tr.clash td{background:color-mix(in srgb,var(--bad) 22%,transparent)}tr.near td{background:color-mix(in srgb,var(--bad) 11%,transparent)}td.t{white-space:nowrap}tr.day td{font-weight:700;color:var(--mute);font-size:13px;text-transform:uppercase;letter-spacing:.05em;padding-top:12px;background:none}.clashnote{color:var(--bad);font-size:12px;font-weight:600}tr.dim td{opacity:.45}#sched select{min-width:160px}#sched select.txs{width:auto;min-width:0;max-width:100%}#sched .stale{margin:0 0 12px}
     .stale{margin:6px 22px 0;padding:10px 14px;border-radius:10px;border-left:4px solid var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);font-size:14px}
     </style></head><body>
     <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
@@ -2669,8 +2669,13 @@ bootcmd:
 
     // ---------- scheduler ----------
     let SS = null, SATS = null, PL = [], PLdirty = false, sTimer = null, afterLogin = null, STN = null;
+    const hm = t => new Date(t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
     const fmtLocal = t => new Date(t).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'});
     const txLabel = t => (t.mode || '?') + ' · ' + t.freq + (t.desc ? ' · ' + t.desc : '') + (t.gr ? ' · GR' : '');
+    const txShort = t => (t.fv ? '⚠ ' : '') + (t.mode || '?') + ' · ' + t.freq + (t.gr ? ' · GR' : '');
+    // pass list drop-downs: short label when closed, full labels while open, full one on hover
+    const txFull = (sel, full) => { [...sel.options].forEach(o => o.textContent = full ? o.dataset.full : o.dataset.short);
+      sel.title = (sel.selectedOptions[0] || {}).dataset ? sel.selectedOptions[0].dataset.full : ''; };
     const GRN = () => new Set((SS && SS.gr_norads) || []);
     const grTx = (txs, fallback) => { const g = txs.filter(t => t.gr && !t.fv).concat(txs.filter(t => t.gr && t.fv)); return g.length ? g[0].uuid : fallback; };
     async function openSched() {
@@ -2709,29 +2714,43 @@ bootcmd:
       if (FS) $('f_note').textContent = F.some(p => p.preselect)
         ? 'Pre-ticked: the best free passes from your priority list (highest priority, then highest elevation, up to 10, never overlapping). Check them before scheduling. The station owner can delete observations on their station.'
         : 'Nothing pre-ticked: none of your priority satellites has a free pass there. Tick passes yourself. The station owner can delete observations on their station.';
-      $('f_rows').innerHTML = F.length ? F.map((p, i) => `<tr${p.conflict ? ' class="dim"' : ''}>
+      let lastDay = '';
+      const dayRow = p => { const d = new Date(p.start).toLocaleDateString([], {weekday: 'long', day: 'numeric', month: 'short'});
+        if (d === lastDay) return ''; lastDay = d; return `<tr class="day"><td colspan="8">${esc(d)}</td></tr>`; };
+      $('f_rows').innerHTML = F.length ? F.map((p, i) => dayRow(p) + `<tr${p.conflict ? ' class="dim"' : ''}>
         <td><input type="checkbox" data-i="${i}" ${p.conflict ? 'disabled' : ''} ${p.preselect && !p.conflict ? 'checked' : ''}></td>
-        <td>${esc(fmtLocal(p.start))}&ndash;${esc(new Date(p.end).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</td><td><b>${esc(p.name)}</b><span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
-        <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td>${esc(p.mins)} min</td>
-        <td><select data-tx="${i}">${p.tx.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')}</select></td>
+        <td class="t">${esc(hm(p.start))}&ndash;${esc(hm(p.end))}</td><td><b>${esc(p.name)}</b><span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
+        <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td class="t">${esc(p.mins)} min</td>
+        <td><select data-tx="${i}" class="txs">${p.tx.map(t => `<option value="${esc(t.uuid)}" data-full="${esc(txLabel(t))}" data-short="${esc(txShort(t))}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txShort(t))}</option>`).join('')}</select></td>
         <td>${p.prio ? esc(p.prio) : ''}</td>
         <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? `<span class="sub">${FS ? 'already taken on that station' : 'overlaps a scheduled pass'}</span> ` : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
         : '<tr><td colspan="8" class="empty">No passes found. Try more hours or a lower elevation.</td></tr>';
+      document.querySelectorAll('#f_rows select.txs').forEach(sel => txFull(sel, false));
       markClashes();
     }
     function grBadge(p, uuid) {   // only on your own station, with gr-satellites switched on
       if (SS.found_station || !SS.grsat_on) return false;
       const t = p.tx.find(x => x.uuid === uuid); return !!(t && t.gr);
     }
+    // same rule as pre-ticking and auto-scheduling: passes need 60 s between them (rotator time)
+    const near = (a, b) => Date.parse(a.start) < Date.parse(b.end) + 60000 && Date.parse(b.start) < Date.parse(a.end) + 60000;
     function markClashes() {
+      // red: ticked passes that overlap each other (must untick one); light red: passes you could
+      // still tick that would overlap one already ticked, shown as soon as you tick
       const F = SS.found || [], on = [...document.querySelectorAll('#f_rows input[type=checkbox]:checked')].map(c => +c.dataset.i);
-      F.forEach((p, i) => { const row = document.querySelector(`[data-i="${i}"]`); if (!row) return; const tr = row.closest('tr');
-        const others = on.filter(j => j !== i && on.includes(i) && F[j].start < p.end && p.start < F[j].end).map(j => F[j].name);
-        tr.classList.toggle('clash', others.length > 0); $('cl_' + i).textContent = others.length ? 'overlaps ' + others.join(', ') : ''; });
-      return on.some(i => document.querySelector(`[data-i="${i}"]`).closest('tr').classList.contains('clash'));
+      let bad = false;
+      F.forEach((p, i) => { const box = document.querySelector(`[data-i="${i}"]`); if (!box) return; const tr = box.closest('tr');
+        const others = on.filter(j => j !== i && near(F[j], p)).map(j => F[j].name);
+        const ticked = box.checked, hit = others.length > 0 && !box.disabled;
+        tr.classList.toggle('clash', hit && ticked); tr.classList.toggle('near', hit && !ticked);
+        if (hit && ticked) bad = true;
+        $('cl_' + i).textContent = hit ? (ticked ? 'overlaps ' : 'would overlap ') + others.join(', ') : ''; });
+      return bad;
     }
-    $('f_rows').addEventListener('change', e => { if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value); }
-      if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap: untick one of each pair.' : ''; } });
+    $('f_rows').addEventListener('focusin', e => { if (e.target.classList.contains('txs')) txFull(e.target, true); });
+    $('f_rows').addEventListener('focusout', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); });
+    $('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value); }
+      if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.' : ''; } });
     $('f_rows').addEventListener('click', e => {
       const i = e.target.dataset.star; if (i === undefined) return;
       const p = SS.found[+i], tx = document.querySelector(`[data-tx="${i}"]`).value;
@@ -2748,7 +2767,7 @@ bootcmd:
       const picks = [...document.querySelectorAll('#f_rows input[type=checkbox]:checked')].map(c => { const p = SS.found[+c.dataset.i];
         return {norad: p.norad, tx: document.querySelector(`[data-tx="${c.dataset.i}"]`).value, start: p.start, end: p.end}; });
       if (!picks.length) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Tick at least one pass.'; return; }
-      if (markClashes()) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Passes marked in red overlap: untick one of each pair.'; return; }
+      if (markClashes()) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.'; return; }
       const FS = SS.found_station;
       if (FS && picks.length > 20) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'At most 20 at a time on someone else\'s station: untick some.'; return; }
       if (!confirm('Schedule ' + picks.length + ' observation' + (picks.length > 1 ? 's' : '') + ' on SatNOGS Network for '
@@ -2965,7 +2984,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.12.28"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.12.29"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -3324,7 +3343,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.12.28"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.12.29"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
