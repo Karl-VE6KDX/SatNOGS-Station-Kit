@@ -27,7 +27,7 @@ import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.12.30"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.12.31"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -2098,7 +2098,7 @@ th{color:var(--mute);font-weight:600}tr.now td{background:color-mix(in srgb,var(
 .empty{color:var(--mute)}
 .col{display:flex;flex-direction:column;gap:16px;min-width:0}.wfcard{flex:1;display:flex;flex-direction:column}
 #wf{flex:1;display:flex;flex-direction:column;min-height:0}#wfbox{position:relative;flex:1;min-height:240px;border-radius:8px;overflow:hidden;background:#000;cursor:zoom-in}
-#wfbox canvas{position:absolute;inset:0;width:100%;height:100%}.wfcap{display:flex;justify-content:space-between;gap:8px;font-size:13px;margin-top:6px}
+#wfbox canvas{position:absolute;inset:0;width:100%;height:100%}.wfcap{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;margin-top:6px}#wfbox:focus-visible{outline:2px solid var(--acc)}
 .gr{display:inline-block;margin-left:6px;padding:0 6px;border-radius:6px;font-size:11px;font-weight:700;background:#6f42c1;color:#fff;vertical-align:1px}
 .net{display:inline-block;padding:2px 10px;border-radius:6px;font-size:13px;font-weight:700;color:#fff}
 .net.update{background:#fd7e14;cursor:pointer}.net.ver{background:transparent;color:var(--mute);border:1px solid var(--line);font-weight:600}.net.online{background:#28a745}.net.testing{background:#fd7e14}.net.offline{background:#dc3545}.net.na{background:#343a40;border:1px solid #6c757d}
@@ -2388,19 +2388,25 @@ let WFK = new Set(), WFsel = null, WFshown = null, WFG = null;
 function showWF(G) {
   WFG = G;
   if (G === null) { WFshown = null; $('wf').className = 'empty'; $('wf').textContent = 'Needs the station-side grader: it keeps a copy of each waterfall.'; return; }
-  let g = WFsel && (G || []).find(x => +x.obs_id === WFsel && WFK.has(+x.obs_id));
-  if (!g) { WFsel = null; g = (G || []).find(x => WFK.has(+x.obs_id)); }
+  const list = (G || []).filter(x => WFK.has(+x.obs_id));       // passes with a kept picture, newest first
+  let n = WFsel ? list.findIndex(x => +x.obs_id === WFsel) : 0;
+  if (n < 0) { WFsel = null; n = 0; }
+  const g = list[n];
   if (!g) { WFshown = null; $('wf').className = 'empty'; $('wf').textContent = 'The waterfall of the next graded pass will show here. The grader keeps the last 10.'; return; }
-  const key = g.obs_id + '|' + g.verdict + '|' + g.packets.length;
+  const key = [g.obs_id, g.sat, g.verdict, g.packets.length, n, list.length].join('|');
   if (key === WFshown) return;
   WFshown = key; $('wf').className = '';
   const latest = +g.obs_id === +(G[0] || {}).obs_id;
-  $('wf').innerHTML = `<div id="wfbox" title="Click to open the full waterfall"><canvas id="wfc"></canvas></div>
-    <div class="wfcap"><span><b>${esc(g.sat || '#' + g.obs_id)}</b> <span class="sub">#${esc(g.obs_id)}${latest ? '' : ' (not the latest pass)'}</span></span>
-    <span class="${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</span></div>
-    <div class="sub small">Time runs upward (start at the bottom). The satellite's signal is near the centre line${g.packets.length ? '; green marks: packets the grader found' : ''}.${latest ? '' : ' <a href="#" id="wflatest">Back to the latest</a>'}</div>`;
+  $('wf').innerHTML = `<div id="wfbox" tabindex="0" title="Click to open the full waterfall. Left/right arrow keys: older/newer"><canvas id="wfc"></canvas></div>
+    <div class="wfcap"><button type="button" class="mini" id="wfold" ${n >= list.length - 1 ? 'disabled' : ''} title="Older pass">&#8249; Older</button>
+    <span style="flex:1;text-align:center"><b>${esc(g.sat || '#' + g.obs_id)}</b> <span class="sub">${g.sat ? '#' + esc(g.obs_id) + ' · ' : ''}${esc(fmtT(g.start || g.graded_at))}</span>
+    · <span class="${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</span> <span class="sub">(${n + 1} of ${list.length}${latest ? ', latest' : ''})</span></span>
+    <button type="button" class="mini" id="wfnew" ${n <= 0 ? 'disabled' : ''} title="Newer pass">Newer &#8250;</button></div>
+    <div class="sub small">Time runs upward (start at the bottom). The satellite's signal is near the centre line${g.packets.length ? '; green marks: packets the grader found' : ''}.</div>`;
+  const go = k => { const t = list[n + k]; if (!t) return; WFsel = k === -n ? null : +t.obs_id; WFshown = null; showWF(WFG); $('wfbox').focus(); };
+  $('wfold').onclick = () => go(1); $('wfnew').onclick = () => go(-1);
+  $('wfbox').onkeydown = e => { if (e.key === 'ArrowLeft') { e.preventDefault(); go(1); } else if (e.key === 'ArrowRight') { e.preventDefault(); go(-1); } };
   $('wfbox').onclick = () => window.open('/waterfall/' + g.obs_id + '.png', '_blank', 'noopener');
-  if ($('wflatest')) $('wflatest').onclick = e => { e.preventDefault(); WFsel = null; WFshown = null; showWF(WFG); };
   const img = new Image();
   img.onload = () => { WFimg = {img, g}; drawWF(); };
   img.onerror = () => { $('wf').className = 'empty'; $('wf').textContent = 'Couldn\'t load the waterfall picture.'; WFshown = null; };
@@ -2465,7 +2471,7 @@ function drawWF() {
 }
 window.addEventListener('resize', () => { clearTimeout(drawWF.t); drawWF.t = setTimeout(drawWF, 150); });
 $('history').addEventListener('click', e => { const id = e.target.dataset.wf; if (!id) return;
-  WFsel = +id; WFshown = null; showWF(WFG); $('wf').scrollIntoView({behavior: 'smooth', block: 'center'}); });
+  WFsel = +id === +((WFG || [])[0] || {}).obs_id ? null : +id; WFshown = null; showWF(WFG); $('wf').scrollIntoView({behavior: 'smooth', block: 'center'}); });
 async function load() {
   try { const r = await fetch('/api/status', {cache: 'no-store'}); data = await r.json(); render(); }
   catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
