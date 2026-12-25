@@ -27,7 +27,7 @@ import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.31"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.31.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -1842,12 +1842,16 @@ def vtuple(v):
 
 
 def kit_key(v):
-    """Order kit versions. Current numbering is YEAR.N (2026.31, 2026.32, ...); the older
-    date-style numbers (2026.12.30, 2027.01.02) all count as older than any YEAR.N."""
+    """Order kit versions. Current numbering is YEAR.N.FIX (2026.31.0, then 2026.31.1 for a small
+    fix, 2026.32.0 for the next release). The older date-style numbers (2026.12.30, 2027.01.01)
+    had a month of 12 or less in the middle; they all count as older than any YEAR.N.FIX.
+    (So N must stay above 12.)"""
     t = vtuple(v)
     if len(t) == 2:
-        return (1,) + t
-    return (0,) + t if t else ()
+        t = t + (0,)
+    if len(t) != 3:
+        return ()
+    return (0,) + t if t[1] <= 12 else (1,) + t
 
 
 def file_version(path):
@@ -1915,12 +1919,12 @@ def check_latest():
     latest["checked"] = time.time()
     sat_ok = check_satnogs()
     try:
-        # KIT_VERSION holds the current number (YEAR.N). The old VERSION file stays frozen at a
+        # KIT_VERSION holds the current number (YEAR.N.FIX). The old VERSION file stays frozen at a
         # date-style number above every old release, so stations on those keep seeing an update.
         req = urllib.request.Request(KIT_REPO + "/KIT_VERSION", headers=UA)
         with urllib.request.urlopen(req, timeout=10) as r:
             v = r.read(64).decode().strip()
-        if re.fullmatch(r"\d{4}\.\d{1,4}", v):
+        if re.fullmatch(r"\d{4}\.\d{1,4}(\.\d{1,4})?", v):
             latest.update(version=v, error=None)
     except Exception as e:
         latest["error"] = str(e)[:120]
