@@ -27,7 +27,7 @@ import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2027.01.02"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.31"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -1841,6 +1841,15 @@ def vtuple(v):
         return ()
 
 
+def kit_key(v):
+    """Order kit versions. Current numbering is YEAR.N (2026.31, 2026.32, ...); the older
+    date-style numbers (2026.12.30, 2027.01.02) all count as older than any YEAR.N."""
+    t = vtuple(v)
+    if len(t) == 2:
+        return (1,) + t
+    return (0,) + t if t else ()
+
+
 def file_version(path):
     """KIT_VERSION written in an installed file; '' if the file predates version numbers."""
     try:
@@ -1906,10 +1915,12 @@ def check_latest():
     latest["checked"] = time.time()
     sat_ok = check_satnogs()
     try:
-        req = urllib.request.Request(KIT_REPO + "/VERSION", headers=UA)
+        # KIT_VERSION holds the current number (YEAR.N). The old VERSION file stays frozen at a
+        # date-style number above every old release, so stations on those keep seeing an update.
+        req = urllib.request.Request(KIT_REPO + "/KIT_VERSION", headers=UA)
         with urllib.request.urlopen(req, timeout=10) as r:
             v = r.read(64).decode().strip()
-        if re.fullmatch(r"\d{4}\.\d{1,2}\.\d{1,2}", v):
+        if re.fullmatch(r"\d{4}\.\d{1,4}", v):
             latest.update(version=v, error=None)
     except Exception as e:
         latest["error"] = str(e)[:120]
@@ -1934,9 +1945,9 @@ def versions():
         except (OSError, ValueError):
             v["watcher"] = ""
     behind = []
-    if v["latest"] and vtuple(v["latest"]) > vtuple(v["kit"]):
+    if v["latest"] and kit_key(v["latest"]) > kit_key(v["kit"]):
         behind.append("dashboard")
-    if "grader" in v and v["latest"] and (not v["grader"] or vtuple(v["latest"]) > vtuple(v["grader"])):
+    if "grader" in v and v["latest"] and (not v["grader"] or kit_key(v["latest"]) > kit_key(v["grader"])):
         behind.append("grader")
     v["update"] = behind
     # SatNOGS's own software: compare running images with what satnogs-setup would install
