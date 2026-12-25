@@ -2367,7 +2367,7 @@ function render() {
       ${strip(g)}${g.note ? '<div class="warn" style="margin-top:6px">' + esc(g.note) + '</div>' : ''}`;
     $('history').innerHTML = '<table><thead><tr><th>When</th><th>Satellite</th><th>Max el</th><th>Verdict</th><th>Packets</th><th>Notes</th><th></th></tr></thead><tbody>'
       + G.map(g => `<tr><td>${esc(fmtT(g.start || g.graded_at))}</td><td><a href="https://network.satnogs.org/observations/${esc(g.obs_id)}/" target="_blank" rel="noopener">${esc(g.sat || '#' + g.obs_id)}</a></td><td>${g.max_alt != null ? esc(g.max_alt) + '°' : ''}</td><td class="${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</td><td>${g.packets.length}</td><td>${esc(g.note)}</td>`
-        + `<td>${WFK.has(+g.obs_id) ? `<button type="button" class="mini" data-wf="${esc(g.obs_id)}" title="Show this waterfall in the Last pass waterfall box">waterfall</button>` : ''}</td></tr>`).join('') + '</tbody></table>';
+        + `<td class="t">${WFK.has(+g.obs_id) ? `<button type="button" class="mini" data-wf="${esc(g.obs_id)}" title="Show this waterfall in the Last pass waterfall box">waterfall</button> ` : ''}<a href="${esc(obsUrl(g))}" target="_blank" rel="noopener" class="small" title="Opens this observation on SatNOGS Network, where you grade it">Grade &#8599;</a></td></tr>`).join('') + '</tbody></table>';
     const by = {};
     G.filter(g => g.sat).forEach(g => { const k = g.sat; (by[k] = by[k] || {n: 0, s: 0}).n++; if (g.verdict === 'signal') by[k].s++; });
     const pend = G.filter(g => !g.sat).length;
@@ -2384,6 +2384,7 @@ function renderPasses() {
     : '<span class="empty">No passes scheduled.</span>';
 }
 // ---------- last pass waterfall (the picture the grader kept) ----------
+const obsUrl = g => g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/');
 let WFK = new Set(), WFsel = null, WFshown = null, WFG = null;
 function showWF(G) {
   WFG = G;
@@ -2402,7 +2403,8 @@ function showWF(G) {
     <span style="flex:1;text-align:center"><b>${esc(g.sat || '#' + g.obs_id)}</b> <span class="sub">${g.sat ? '#' + esc(g.obs_id) + ' · ' : ''}${esc(fmtT(g.start || g.graded_at))}</span>
     · <span class="${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</span> <span class="sub">(${n + 1} of ${list.length}${latest ? ', latest' : ''})</span></span>
     <button type="button" class="mini" id="wfnew" ${n <= 0 ? 'disabled' : ''} title="Newer pass">Newer &#8250;</button></div>
-    <div class="sub small">Time runs upward (start at the bottom). The satellite's signal is near the centre line${g.packets.length ? '; green marks: packets the grader found' : ''}.</div>`;
+    <div class="sub small">Time runs upward (start at the bottom). The satellite's signal is near the centre line${g.packets.length ? '; green marks: packets the grader found' : ''}.
+    <a href="${esc(obsUrl(g))}" target="_blank" rel="noopener" title="Opens this observation on SatNOGS Network, where you grade it (With / Without signal)"><b>Grade on SatNOGS &#8599;</b></a></div>`;
   const go = k => { const t = list[n + k]; if (!t) return; WFsel = k === -n ? null : +t.obs_id; WFshown = null; showWF(WFG); $('wfbox').focus(); };
   $('wfold').onclick = () => go(1); $('wfnew').onclick = () => go(-1);
   $('wfbox').onkeydown = e => { if (e.key === 'ArrowLeft') { e.preventDefault(); go(1); } else if (e.key === 'ArrowRight') { e.preventDefault(); go(-1); } };
