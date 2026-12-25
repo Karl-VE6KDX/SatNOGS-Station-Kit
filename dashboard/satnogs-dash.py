@@ -27,7 +27,7 @@ import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.12.31"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2027.01.01"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -203,7 +203,7 @@ def upcoming(sid):
     # all pages: with more than 25 future observations the nearest ones are on the last page
     data = fetch_all(f"{API}/observations/?ground_station={sid}&status=future&format=json", fresh=True)
     keep = ("id", "start", "end", "tle0", "norad_cat_id", "max_altitude", "transmitter_mode",
-            "transmitter_description")
+            "transmitter_description", "observer")
     out = []
     for o in data:
         p = {k: o.get(k) for k in keep}
@@ -216,7 +216,131 @@ def station_info(sid):
     d = fetch_json(f"{API}/stations/?id={sid}&format=json", fresh=True)
     d = d[0] if d else {}
     return {k: d.get(k) for k in ("id", "name", "status", "last_seen", "client_version",
-                                  "is_connected", "is_available", "testing")}
+                                  "is_connected", "is_available", "testing", "owner")}
+
+
+# ---------- who uses this station: finished observations kept on the Pi ----------
+# SatNOGS lists observations 25 at a time, newest first. A year on a busy station is
+# ~220 pages, so the history is filled in slowly in the background (USAGE_PAGES per
+# round, a round every USAGE_EVERY seconds) and then topped up with the newest pages.
+USAGE_FILE = STATE + "/usage.json"
+USAGE_DAYS, USAGE_PAGES, USAGE_EVERY, USAGE_RECENT = 366, 8, 1200, 2 * 86400
+usage = {"sid": None, "obs": {}, "next": None, "done": False, "err": None, "at": 0}
+
+
+def iso_ts(t):
+    try:
+        return calendar.timegm(time.strptime(t[:19], "%Y-%m-%dT%H:%M:%S"))
+    except Exception:
+        return None
+
+
+def load_usage():
+    try:
+        u = json.load(open(USAGE_FILE))
+        if isinstance(u.get("obs"), dict):
+            usage.update(u)
+    except Exception:
+        pass
+
+
+def save_usage():
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        tmp = USAGE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({k: usage[k] for k in ("sid", "obs", "next", "done")}, f, separators=(",", ":"))
+        os.replace(tmp, USAGE_FILE)
+    except Exception:
+        pass
+
+
+def usage_take(rows, now):
+    """Store finished observations: id -> [start, end, observer, status]. Returns the
+    oldest start seen on the page."""
+    oldest = None
+    for o in rows:
+        a, b = iso_ts(o.get("start") or ""), iso_ts(o.get("end") or "")
+        if a is None or b is None:
+            continue
+        oldest = a if oldest is None else min(oldest, a)
+        if b <= now and (o.get("status") or "") != "future":
+            usage["obs"][str(o["id"])] = [int(a), int(b), str(o.get("observer") or "?")[:40], str(o.get("status") or "")[:10]]
+    return oldest
+
+
+def usage_round():
+    sid = station_id()
+    if not sid:
+        return
+    if usage["sid"] != sid:                 # station changed: start again
+        usage.update(sid=sid, obs={}, next=None, done=False)
+    now, cut = time.time(), time.time() - USAGE_DAYS * 86400
+    first = f"{API}/observations/?ground_station={sid}&format=json"
+    # 1. newest pages until two days back: new passes, and grades that changed recently
+    url, pages = first, 0
+    while url and pages < 6:
+        rows, nxt = fetch_json(url, fresh=True, want_next=True, marker=url == first)
+        pages += 1
+        oldest = usage_take(rows, now)
+        if oldest is None or oldest < now - USAGE_RECENT:
+            break
+        url = nxt
+    if usage["next"] is None and not usage["done"]:
+        usage["next"] = nxt                 # first run: the backfill carries on from here
+        if not nxt:
+            usage["done"] = True
+    # 2. a few older pages, until a year back
+    n = 0
+    while usage["next"] and not usage["done"] and n < USAGE_PAGES:
+        rows, nxt = fetch_json(usage["next"], want_next=True)
+        n += 1
+        oldest = usage_take(rows, now)
+        usage["next"] = nxt
+        if not nxt or (oldest is not None and oldest < cut):
+            usage["done"], usage["next"] = True, None
+    for k in [k for k, v in usage["obs"].items() if v[1] < cut]:
+        del usage["obs"][k]
+    usage["at"], usage["err"] = time.time(), None
+    save_usage()
+
+
+def usage_loop():
+    load_usage()
+    time.sleep(30)
+    while True:
+        try:
+            usage_round()
+        except Exception as e:
+            usage["err"] = str(e)[:200]
+        # quicker while the year is still being filled in, then hourly
+        time.sleep(USAGE_EVERY if not usage["done"] else 3600)
+
+
+def usage_report():
+    now = time.time()
+    obs = list(usage["obs"].values())
+    first = min((o[0] for o in obs), default=None)
+    out = {"periods": {}, "done": usage["done"], "since": first, "err": usage["err"], "at": usage["at"]}
+    for name, days in (("week", 7), ("month", 30), ("year", 365)):
+        t0 = now - days * 86400
+        by = {}
+        busy = 0
+        for a, b, who, st in obs:
+            if a < t0:
+                continue
+            r = by.setdefault(who, {"user": who, "passes": 0, "secs": 0, "good": 0, "rated": 0})
+            r["passes"] += 1
+            r["secs"] += b - a
+            busy += b - a
+            if st in ("good", "bad", "failed"):
+                r["rated"] += 1
+                r["good"] += st == "good"
+        rows = sorted(by.values(), key=lambda r: (-r["secs"], -r["passes"], r["user"]))
+        complete = usage["done"] or (first is not None and first <= t0)
+        out["periods"][name] = {"rows": rows, "busy": busy, "span": days * 86400, "complete": complete,
+                                "have_days": round((now - first) / 86400) if first else 0}
+    return out
 
 
 def load_obs_cache():
@@ -1833,6 +1957,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, PAGE, "text/html; charset=utf-8")
         elif path == "/api/status":
             self.send(200, status())
+        elif path == "/api/usage":
+            self.send(200, usage_report())
         elif path == "/api/session":
             self.send(200, {"user": self.user()})
         elif path == "/api/settings":
@@ -2090,13 +2216,13 @@ h1{font-size:24px;margin:0}h2{font-size:15px;margin:0 0 10px;text-transform:uppe
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:13px;font-weight:600;border:1px solid currentColor}
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--mute);font-weight:600}tr.now td{background:color-mix(in srgb,var(--warn) 14%,transparent)}.hi{color:var(--ok);font-weight:600}
-.strip{position:relative;height:28px;border-radius:8px;background:color-mix(in srgb,var(--mute) 14%,transparent);margin:10px 0 4px}
+.strip{position:relative;height:14px;border-radius:6px;background:color-mix(in srgb,var(--mute) 14%,transparent);margin:8px 0 3px}.lgline{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}.lgline .pill{margin:0}
 .tick{position:absolute;top:3px;bottom:3px;width:3px;border-radius:2px}.tick.p{background:var(--ok)}.tick.b{background:var(--warn);top:14px}
 .legend{font-size:13px;color:var(--mute)}.bar{display:grid;grid-template-columns:minmax(120px,190px) 1fr 110px;gap:10px;align-items:center;margin:5px 0;font-size:14px}
 .bar div{height:12px;border-radius:6px;background:color-mix(in srgb,var(--mute) 14%,transparent)}.bar i{display:block;height:12px;border-radius:6px;background:var(--ok)}.bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scroll{max-height:420px;overflow:auto}a{color:inherit}button{font:inherit;padding:6px 16px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
 .empty{color:var(--mute)}
-.col{display:flex;flex-direction:column;gap:16px;min-width:0}.wfcard{flex:1;display:flex;flex-direction:column}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}.hrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
 #wf{flex:1;display:flex;flex-direction:column;min-height:0}#wfbox{position:relative;flex:1;min-height:240px;border-radius:8px;overflow:hidden;background:#000;cursor:zoom-in}
 #wfbox canvas{position:absolute;inset:0;width:100%;height:100%}.wfcap{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;margin-top:6px}#wfbox:focus-visible{outline:2px solid var(--acc)}
 .gr{display:inline-block;margin-left:6px;padding:0 6px;border-radius:6px;font-size:11px;font-weight:700;background:#6f42c1;color:#fff;vertical-align:1px}
@@ -2122,7 +2248,8 @@ button.mini{padding:3px 10px;font-size:13px;white-space:nowrap}tr.clash td{backg
 <div id="updnote" class="stale" hidden></div>
 <div id="satnote" class="stale" hidden></div>
 <main id="dash">
-<div class="wide grid2"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
+<div class="wide grid2"><div class="col"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
+<section class="card usecard"><div class="hrow"><h2>Who uses this station</h2><div class="seg" id="useseg"><button type="button" data-p="week">Week</button><button type="button" data-p="month">Month</button><button type="button" data-p="year">Year</button></div></div><div id="usage" class="empty">Loading…</div></section></div>
 <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
 <section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
 <section class="card wide"><h2>Upcoming passes</h2><div class="scroll" id="passes"></div></section>
@@ -2258,7 +2385,7 @@ const vtxt = v => v === 'signal' ? 'Signal' : v === 'possible' ? 'Possible' : v 
 function strip(g) {
   return '<div class="strip">' + g.packets.map(p => `<span class="tick p" style="left:calc(${(p*100).toFixed(2)}% - 1px)"></span>`).join('')
     + g.bursts.map(p => `<span class="tick b" style="left:calc(${(p*100).toFixed(2)}% - 1px)"></span>`).join('') + '</div>'
-    + '<div class="legend"><span class="ok">■</span> packet at centre &nbsp; <span class="warn">■</span> full-width burst &nbsp; (pass start → end)</div>';
+    + '<div class="legend" style="font-size:12px"><span class="ok">■</span> packet at centre &nbsp; <span class="warn">■</span> full-width burst &nbsp; pass start → end</div>';
 }
 function render() {
   if (!data) return;
@@ -2280,56 +2407,65 @@ function render() {
   const stale = n.error && (!n.ok_at || n.error_at > n.ok_at);
   $('stale').hidden = !stale;
   if (stale) $('stale').textContent = 'SatNOGS Network data may be out of date: ' + n.error + (n.ok_at ? '. Last good update ' + new Date(n.ok_at * 1000).toLocaleTimeString() + '.' : '.') + ' Station health is live.';
-  const rows = [];
-  if (h.model) rows.push(['Board', esc(h.model)]);
-  if (h.temp_c != null) rows.push(['CPU temp', `<span class="${h.temp_c >= 80 ? 'bad' : h.temp_c >= 70 ? 'warn' : 'ok'}">${h.temp_c} °C</span>`]);
-  if (h.throttled) rows.push(['Power', h.throttle_flags.length ? `<span class="${h.throttle_flags.some(f => f.includes('now')) ? 'bad' : 'warn'}">${esc(h.throttle_flags.join(', '))}</span>` : '<span class="ok">OK (' + esc(h.throttled) + ')</span>']);
-  if (h.disk_free_gb != null) rows.push(['Disk', `<span class="${h.disk_free_gb < 2 ? 'bad' : h.disk_free_gb < 5 ? 'warn' : ''}">${h.disk_free_gb} GB free (${h.disk_used_pct}% used)</span>`]);
-  if (h.mem_used_pct != null) rows.push(['Memory', h.mem_used_pct + '% used']);
-  if (h.load != null) rows.push(['Load', h.load]);
-  if (h.uptime_s != null) rows.push(['Uptime', Math.floor(h.uptime_s / 86400) + ' d ' + Math.floor(h.uptime_s % 86400 / 3600) + ' h']);
-  if (h.client) rows.push(['Client', h.client.state === 'running' && !h.client.restarts ? '<span class="ok">running</span>' : `<span class="bad">${esc(h.client.state)}, ${h.client.restarts} restarts</span>`]);
+  // compact: related readings share a line (they wrap on a narrow screen); problems keep full text
+  const rows = [], dot = ' <span class="sub">·</span> ';
+  if (h.model) rows.push(['Board', esc(h.model.replace(/^Raspberry Pi/, 'Pi'))]);
+  const sys = [];
+  if (h.temp_c != null) sys.push(`CPU <span class="${h.temp_c >= 80 ? 'bad' : h.temp_c >= 70 ? 'warn' : 'ok'}">${h.temp_c} °C</span>`);
+  if (h.throttled) sys.push('Power ' + (h.throttle_flags.length ? `<span class="${h.throttle_flags.some(f => f.includes('now')) ? 'bad' : 'warn'}">${esc(h.throttle_flags.join(', '))}</span>` : '<span class="ok">OK</span>'));
+  if (h.load != null) sys.push('Load ' + esc(h.load));
+  if (h.mem_used_pct != null) sys.push('Memory ' + h.mem_used_pct + '%');
+  if (h.disk_free_gb != null) sys.push(`Disk <span class="${h.disk_free_gb < 2 ? 'bad' : h.disk_free_gb < 5 ? 'warn' : ''}">${h.disk_free_gb} GB free</span>`);
+  if (h.uptime_s != null) sys.push('Up ' + Math.floor(h.uptime_s / 86400) + ' d ' + Math.floor(h.uptime_s % 86400 / 3600) + ' h');
+  if (sys.length) rows.push(['System', sys.join(dot)]);
   const img = (h.containers || []).find(c => c.name === 'satnogs_satnogs-client');
   const S = (data.versions || {}).satnogs || {};
+  const cli = [];
+  if (h.client) cli.push(h.client.state === 'running' && !h.client.restarts ? '<span class="ok">running</span>' : `<span class="bad">${esc(h.client.state)}, ${h.client.restarts} restarts</span>`);
+  let notes = '';
   if (img) {
     const cl = S.client;
-    let extra = '';
-    if (S.track === 'development') extra = S.dev_update ? ' <span class="warn">(Development: newer build available)</span>' : ' <span class="warn">(Development)</span>' + (S.checked ? ' <span class="sub">newest build</span>' : '');
-    else if (S.track === 'fixed') extra = ' <span class="sub">(fixed version chosen in Settings)</span>';
-    else if (S.behind && S.behind.length) extra = ' <span class="warn">SatNOGS update available</span>';
-    else if (cl && cl.running === cl.pinned) extra = ' <span class="sub">(Stable: latest SatNOGS setup version)</span>';
-    if (S.trouble) extra += `<div class="bad">The client isn't running properly on this version. Settings > SatNOGS software > choose Stable and apply to go back.</div>`;
-    if (S.track === 'stable' && S.published) extra += `<div class="sub">${esc(S.published)} is published on Docker Hub, but SatNOGS's setup doesn't install it yet</div>`;
-    if (S.dev_available) extra += `<div class="sub">Development build ${esc(S.dev_available)} is available: Settings > SatNOGS software</div>`;
-    rows.push(['Client image', esc(img.image.replace(/^librespace\/satnogs-client:/, '')) + extra]);
+    let tag = '';
+    if (S.track === 'development') tag = S.dev_update ? ' <span class="warn">(Development: newer build available)</span>' : ' <span class="warn">(Development)</span>';
+    else if (S.track === 'fixed') tag = ' <span class="sub">(fixed version chosen in Settings)</span>';
+    else if (S.behind && S.behind.length) tag = ' <span class="warn">SatNOGS update available</span>';
+    else if (cl && cl.running === cl.pinned) tag = ' <span class="sub">(Stable, latest)</span>';
+    cli.push(esc(img.image.replace(/^librespace\/satnogs-client:/, '')) + tag);
+    if (S.trouble) notes += `<div class="bad">The client isn't running properly on this version. Settings > SatNOGS software > choose Stable and apply to go back.</div>`;
+    const more = [];
+    if (S.track === 'stable' && S.published) more.push(`${esc(S.published)} on Docker Hub (not in SatNOGS setup yet)`);
+    if (S.dev_available) more.push(`Dev build ${esc(S.dev_available)} available in Settings`);
+    if (more.length) notes += `<div class="sub small">${more.join(' · ')}</div>`;
   }
+  if (st.client_version || st.last_seen) cli.push('SatNOGS sees ' + esc(st.client_version || '?') + (st.last_seen ? ', heard ' + esc(fmtT(st.last_seen)) : ', <span class="warn">never heard from</span>'));
+  if (cli.length || notes) rows.push(['Client', cli.join(dot) + notes]);
   if (st.status === 'Offline' && st.is_connected === true && st.is_available === false)
     rows.push(['SatNOGS', '<span class="warn">Connected, but <b>Available</b> is unticked on the station\'s SatNOGS page: observations you schedule still run, but other SatNOGS users can\'t schedule on it.</span>']);
-  if (st.client_version || st.last_seen) rows.push(['SatNOGS sees', esc(st.client_version || '?') + (st.last_seen ? ', last heard ' + esc(fmtT(st.last_seen)) : ', never heard from')]);
+  const add = [];
   const GS = data.grsat;
-  if (GS) rows.push(['gr-satellites', GS.on ? (GS.feed ? '<span class="ok">on</span> <span class="sub">(extra frames go to SatNOGS)</span>'
-      : '<span class="warn">on, but no signal feed (udp_dump_host is empty): switch it off and on in Settings</span>') : '<span class="sub">off</span>']);
+  if (GS) add.push('gr-satellites ' + (GS.on ? (GS.feed ? '<span class="ok">on</span>' : '<span class="warn">on, but no signal feed (udp_dump_host is empty): switch it off and on in Settings</span>') : '<span class="sub">off</span>'));
   const gr = data.grader;
+  let mq = '';
   if (gr && gr.installed) {
-    rows.push(['Grader', gr.active === 'active' ? '<span class="ok">running</span>' : `<span class="bad">${esc(gr.active)}</span>`]);
-    let mq;
-    if (!gr.mqtt) mq = '<span class="sub">off (grades kept on the Pi)</span>';
+    add.push('Grader ' + (gr.active === 'active' ? '<span class="ok">running</span>' : `<span class="bad">${esc(gr.active)}</span>`));
+    if (!gr.mqtt) mq = 'MQTT <span class="sub">off</span>';
     else {
       const tgt = esc(gr.mqtt.host + (gr.mqtt.port !== '1883' ? ':' + gr.mqtt.port : '') + ' → ' + gr.mqtt.topic);
       const failing = gr.last_err && (!gr.last_ok || gr.err_at > gr.last_ok);
-      mq = tgt + (failing ? `<div class="warn">Last send failed${gr.err_at ? ' ' + esc(fmtT(gr.err_at * 1000)) : ''}: ${esc(gr.last_err)}${gr.waiting ? ` (${gr.waiting} grade${gr.waiting > 1 ? 's' : ''} waiting)` : ''}</div>`
-        : gr.last_ok ? `<div class="sub">last sent ${esc(fmtT(gr.last_ok * 1000))}${gr.last_obs ? ' (#' + esc(gr.last_obs) + ')' : ''}</div>` : '<div class="sub">nothing sent yet</div>');
+      mq = 'MQTT ' + tgt + (failing ? `<div class="warn">Last send failed${gr.err_at ? ' ' + esc(fmtT(gr.err_at * 1000)) : ''}: ${esc(gr.last_err)}${gr.waiting ? ` (${gr.waiting} grade${gr.waiting > 1 ? 's' : ''} waiting)` : ''}</div>`
+        : gr.last_ok ? ` <span class="sub">· last sent ${esc(fmtT(gr.last_ok * 1000))}${gr.last_obs ? ' (#' + esc(gr.last_obs) + ')' : ''}</span>` : ' <span class="sub">· nothing sent yet</span>');
     }
-    rows.push(['MQTT', mq]);
-  } else if (gr) rows.push(['Grader', '<span class="sub">not installed</span>']);
-  rows.push(['Containers', (h.containers || []).map(c => `<div class="${/^Up/.test(c.status) && !/Restarting/.test(c.status) ? '' : 'bad'}">${esc(c.name.replace(/^(satnogs|ansible)_/, ''))} — ${esc(c.status)}</div>`).join('') || '<span class="empty">none</span>']);
+  } else if (gr) add.push('Grader <span class="sub">not installed</span>');
+  if (add.length) rows.push(['Add-ons', add.join(dot)]);
+  if (mq) rows.push(['MQTT', mq.replace(/^MQTT /, '')]);
+  const short = t => t.replace(/^Up /, 'up ').replace(/About an? /i, '1 ').replace(/ hours?/, ' h').replace(/ days?/, ' d').replace(/ minutes?/, ' min').replace(/ weeks?/, ' wk').replace(/ seconds?/, ' s');
+  rows.push(['Containers', (h.containers || []).map(c => `<span class="${/^Up/.test(c.status) && !/Restarting/.test(c.status) ? '' : 'bad'}" title="${esc(c.status)}">${esc(c.name.replace(/^(satnogs|ansible)_/, ''))} ${esc(short(c.status))}</span>`).join(dot) || '<span class="empty">none</span>']);
   const V = data.versions || {};
   const verTxt = v => v === null || v === undefined ? '' : v === '' ? '<span class="warn">older (before version numbers)</span>' : esc(v);
-  if (V.kit) rows.push(['Kit version', esc(V.kit) + (V.latest && !V.update.length ? ' <span class="sub">(latest)</span>' : '')]);
-  if ('grader' in V) {
-    const gv = V.grader === '' || V.watcher === '' ? '' : V.grader;
-    rows.push(['Grader version', verTxt(gv)]);
-  }
+  const ver = [];
+  if (V.kit) ver.push('Kit ' + esc(V.kit) + (V.latest && !V.update.length ? ' <span class="sub">(latest)</span>' : ''));
+  if ('grader' in V) { const gv = V.grader === '' || V.watcher === '' ? '' : V.grader; ver.push('Grader ' + verTxt(gv)); }
+  if (ver.length) rows.push(['Versions', ver.join(dot)]);
   $('health').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
   const upd = V.update && V.update.length;
   const satUpd = (S.behind && S.behind.length) || S.dev_update;
@@ -2361,10 +2497,11 @@ function render() {
     $('history').innerHTML = $('bysat').innerHTML = '<span class="empty">Nothing yet.</span>';
   } else {
     const g = G[0];
-    $('latest').innerHTML = `<div><b>${esc(g.sat || 'Observation ' + g.obs_id)}</b> · <a href="${esc(g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/'))}" target="_blank" rel="noopener">#${esc(g.obs_id)}</a></div>
-      <div class="sub">${esc(fmtT(g.start))}${g.max_alt != null ? ' · max ' + esc(g.max_alt) + '°' : ''}${g.mode ? ' · ' + esc(g.mode) : ''}</div>
-      <div style="margin-top:8px"><span class="pill ${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</span> ${g.confidence ? '<span class="sub">' + esc(g.confidence) + ' confidence</span>' : ''} <span class="sub">· ${g.packets.length} packets</span></div>
-      ${strip(g)}${g.note ? '<div class="warn" style="margin-top:6px">' + esc(g.note) + '</div>' : ''}`;
+    // one compact line (wraps on a narrow screen), so the waterfall below gets the room
+    $('latest').innerHTML = `<div class="lgline"><span class="pill ${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</span>
+      <b>${esc(g.sat || 'Observation ' + g.obs_id)}</b> <a href="${esc(obsUrl(g))}" target="_blank" rel="noopener">#${esc(g.obs_id)}</a>
+      <span class="sub">${esc(fmtT(g.start))}${g.max_alt != null ? ' · max ' + esc(g.max_alt) + '°' : ''}${g.mode ? ' · ' + esc(g.mode) : ''}${g.confidence ? ' · ' + esc(g.confidence) + ' confidence' : ''} · ${g.packets.length} packet${g.packets.length === 1 ? '' : 's'}</span></div>
+      ${strip(g)}${g.note ? '<div class="warn small" style="margin-top:4px">' + esc(g.note) + '</div>' : ''}`;
     $('history').innerHTML = '<table><thead><tr><th>When</th><th>Satellite</th><th>Max el</th><th>Verdict</th><th>Packets</th><th>Notes</th><th></th></tr></thead><tbody>'
       + G.map(g => `<tr><td>${esc(fmtT(g.start || g.graded_at))}</td><td><a href="https://network.satnogs.org/observations/${esc(g.obs_id)}/" target="_blank" rel="noopener">${esc(g.sat || '#' + g.obs_id)}</a></td><td>${g.max_alt != null ? esc(g.max_alt) + '°' : ''}</td><td class="${vcls(g.verdict)}">${esc(vtxt(g.verdict))}</td><td>${g.packets.length}</td><td>${esc(g.note)}</td>`
         + `<td class="t">${WFK.has(+g.obs_id) ? `<button type="button" class="mini" data-wf="${esc(g.obs_id)}" title="Show this waterfall in the Last pass waterfall box">waterfall</button> ` : ''}<a href="${esc(obsUrl(g))}" target="_blank" rel="noopener" class="small" title="Opens this observation on SatNOGS Network, where you grade it">Grade &#8599;</a></td></tr>`).join('') + '</tbody></table>';
@@ -2379,10 +2516,40 @@ function render() {
 function renderPasses() {
   const U = (data.upcoming || []).filter(p => new Date(p.end).getTime() > Date.now());
   if (data.upcoming && data.upcoming.error) { $('passes').innerHTML = '<span class="empty">Couldn\'t reach SatNOGS Network: ' + esc(data.upcoming.error) + '</span>'; return; }
-  $('passes').innerHTML = U.length ? '<table><thead><tr><th>Start</th><th>Countdown</th><th>Satellite</th><th>Max el</th><th>Mode</th></tr></thead><tbody>'
-    + U.map(p => { const c = countdown(p.start, p.end); return `<tr class="${c.now ? 'now' : ''}"><td>${esc(fmtT(p.start))}</td><td>${esc(c.txt)}</td><td><a href="https://network.satnogs.org/observations/${esc(p.id)}/" target="_blank" rel="noopener">${esc(p.sat || '#' + p.id)}</a></td><td class="${p.max_altitude >= 35 ? 'hi' : ''}">${esc(p.max_altitude)}°</td><td>${esc(p.transmitter_mode)}</td></tr>`; }).join('') + '</tbody></table>'
+  const day = U.filter(p => new Date(p.start).getTime() < Date.now() + 86400000), mine = day.filter(p => isMe(p.observer)).length;
+  $('passes').innerHTML = U.length ? '<table><thead><tr><th>Start</th><th>Countdown</th><th>Satellite</th><th>Max el</th><th>Mode</th><th>Scheduled by</th></tr></thead><tbody>'
+    + U.map(p => { const c = countdown(p.start, p.end); return `<tr class="${c.now ? 'now' : p.observer && !isMe(p.observer) ? 'other' : ''}"><td>${esc(fmtT(p.start))}</td><td>${esc(c.txt)}</td><td><a href="https://network.satnogs.org/observations/${esc(p.id)}/" target="_blank" rel="noopener">${esc(p.sat || '#' + p.id)}</a></td><td class="${p.max_altitude >= 35 ? 'hi' : ''}">${esc(p.max_altitude)}°</td><td>${esc(p.transmitter_mode)}</td><td>${who(p.observer)}</td></tr>`; }).join('') + '</tbody></table>'
+    + (day.length && OWNER() ? `<div class="sub small" style="margin-top:8px">Next 24 h: ${mine} pass${mine === 1 ? '' : 'es'} by you, ${day.length - mine} by other operators (lightly tinted).</div>` : '')
     : '<span class="empty">No passes scheduled.</span>';
 }
+// ---------- who scheduled / who uses this station ----------
+const OWNER = () => ((data && data.station) || {}).owner || '';
+const isMe = u => !!u && !!OWNER() && u.toLowerCase() === OWNER().toLowerCase();
+const who = u => !u ? '<span class="sub">?</span>' : isMe(u) ? `<b class="you" title="${esc(u)}">You</b>`
+  : `<a href="https://network.satnogs.org/users/${encodeURIComponent(u)}/" target="_blank" rel="noopener" title="SatNOGS profile">${esc(u)}</a>`;
+let USE = null, UP = 'week';
+try { UP = localStorage.getItem('dash_useperiod') || 'week'; } catch (e) {}
+async function loadUsage() {
+  try { USE = await (await fetch('/api/usage', {cache: 'no-store'})).json(); renderUsage(); } catch (e) {}
+}
+const hrs = s => s >= 36000 ? Math.round(s / 3600) + ' h' : (s / 3600).toFixed(1) + ' h';
+function renderUsage() {
+  document.querySelectorAll('#useseg button').forEach(b => b.classList.toggle('on', b.dataset.p === UP));
+  if (!USE) return;
+  const P = USE.periods[UP], el = $('usage'), lbl = {week: '7 days', month: '30 days', year: '365 days'}[UP];
+  if (!P.rows.length) { el.className = 'empty'; el.textContent = USE.at ? 'No finished observations in the last ' + lbl + '.' : 'Collecting this station\'s history from SatNOGS: the week shows within a few minutes.' + (USE.err ? ' (' + USE.err + ')' : ''); return; }
+  const top = P.rows[0].secs || 1, total = P.busy || 1;
+  el.className = '';
+  el.innerHTML = '<table><thead><tr><th>#</th><th>Operator</th><th>Passes</th><th>Time</th><th>Share</th><th title="Share of rated passes SatNOGS rated good">Good</th></tr></thead><tbody>'
+    + P.rows.slice(0, 10).map((r, i) => { const sh = Math.round(100 * r.secs / total), g = r.rated ? Math.round(100 * r.good / r.rated) : null;
+      return `<tr class="${isMe(r.user) ? 'me' : ''}"><td>${i + 1}</td><td>${who(r.user)}</td><td>${r.passes}</td><td class="t">${hrs(r.secs)}</td>`
+        + `<td class="t"><span class="shb" style="width:${Math.max(2, Math.round(70 * r.secs / top))}px"></span>${sh}%</td><td class="${g != null && g >= 50 ? 'hi' : ''}">${g == null ? '<span class="sub">&ndash;</span>' : g + '%'}</td></tr>`; }).join('')
+    + '</tbody></table>'
+    + (P.rows.length > 10 ? `<div class="sub small">…and ${P.rows.length - 10} more</div>` : '')
+    + `<div class="sub small" style="margin-top:8px">Last ${lbl}: recording <b>${Math.round(100 * P.busy / P.span)}%</b> of the time (${hrs(P.busy)} of ${Math.round(P.span / 3600)} h) · ${P.rows.reduce((a, r) => a + r.passes, 0)} passes by ${P.rows.length} operator${P.rows.length === 1 ? '' : 's'}</div>`
+    + (P.complete ? '' : `<div class="warn small">Still collecting: ${P.have_days} of ${UP === 'month' ? 30 : 365} days so far.</div>`);
+}
+$('useseg').addEventListener('click', e => { const p = e.target.dataset.p; if (!p) return; UP = p; try { localStorage.setItem('dash_useperiod', p); } catch (x) {} renderUsage(); });
 // ---------- last pass waterfall (the picture the grader kept) ----------
 const obsUrl = g => g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/');
 let WFK = new Set(), WFsel = null, WFshown = null, WFG = null;
@@ -2475,7 +2642,7 @@ window.addEventListener('resize', () => { clearTimeout(drawWF.t); drawWF.t = set
 $('history').addEventListener('click', e => { const id = e.target.dataset.wf; if (!id) return;
   WFsel = +id === +((WFG || [])[0] || {}).obs_id ? null : +id; WFshown = null; showWF(WFG); $('wf').scrollIntoView({behavior: 'smooth', block: 'center'}); });
 async function load() {
-  try { const r = await fetch('/api/status', {cache: 'no-store'}); data = await r.json(); render(); }
+  try { const r = await fetch('/api/status', {cache: 'no-store'}); data = await r.json(); render(); renderUsage(); }
   catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
 }
 $('refresh').addEventListener('click', load);
@@ -2870,7 +3037,7 @@ async function loadOthers() {
     <td>${o.id ? `<a href="https://network.satnogs.org/observations/${esc(o.id)}/" target="_blank" rel="noopener">${esc(o.id)}</a>` : ''}</td></tr>`).join('');
 }
 
-load(); setInterval(load, 60000); setInterval(() => data && renderPasses(), 30000);
+load(); setInterval(load, 60000); loadUsage(); setInterval(loadUsage, 300000); setInterval(() => data && renderPasses(), 30000);
 </script></body></html>
 """
 
@@ -2927,4 +3094,5 @@ if __name__ == "__main__":
         load_obs_cache()
         load_sat_names()
         threading.Thread(target=auto_loop, daemon=True).start()
+        threading.Thread(target=usage_loop, daemon=True).start()
         ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
