@@ -27,7 +27,7 @@ import calendar, json, os, re, shutil, subprocess, sys, threading, time, urllib.
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2027.01.01"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.31.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -40,6 +40,7 @@ CONF = BIND_ROOT + "/ansible_ansible/etc/ansible/host_vars/ansible/config.yml"
 GRADES = BIND_ROOT + "/satnogs_satnogs-client/opt/satnogs-non-free/grades"
 STATE = os.environ.get("DASH_STATE", "/var/lib/satnogs-dash")
 WATERFALLS = os.environ.get("DASH_WATERFALLS", "/var/lib/satnogs-grader/waterfalls")   # kept by the grader
+PICTURES = os.environ.get("DASH_PICTURES", "/var/lib/satnogs-grader/pictures")         # decoded pictures, kept by the grader
 API = "https://network.satnogs.org/api"
 UA = {"User-Agent": "satnogs-dash/1 (station dashboard)"}
 
@@ -225,7 +226,9 @@ def station_info(sid):
 # round, a round every USAGE_EVERY seconds) and then topped up with the newest pages.
 USAGE_FILE = STATE + "/usage.json"
 USAGE_DAYS, USAGE_PAGES, USAGE_EVERY, USAGE_RECENT = 366, 8, 1200, 2 * 86400
-usage = {"sid": None, "obs": {}, "next": None, "done": False, "err": None, "at": 0}
+USAGE_V = 2                                 # 2: also keeps decoded pictures (SSTV etc.) per observation
+usage = {"v": USAGE_V, "sid": None, "obs": {}, "pics": {}, "next": None, "done": False, "err": None, "at": 0}
+PIC_EXT = re.compile(r"\.(png|jpe?g|gif|bmp)$", re.I)
 
 
 def iso_ts(t):
@@ -238,8 +241,8 @@ def iso_ts(t):
 def load_usage():
     try:
         u = json.load(open(USAGE_FILE))
-        if isinstance(u.get("obs"), dict):
-            usage.update(u)
+        if isinstance(u.get("obs"), dict) and u.get("v") == USAGE_V:
+            usage.update(u)                 # an older file is collected again (it has no pictures)
     except Exception:
         pass
 
@@ -249,7 +252,7 @@ def save_usage():
         os.makedirs(STATE, exist_ok=True)
         tmp = USAGE_FILE + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({k: usage[k] for k in ("sid", "obs", "next", "done")}, f, separators=(",", ":"))
+            json.dump({k: usage[k] for k in ("v", "sid", "obs", "pics", "next", "done")}, f, separators=(",", ":"))
         os.replace(tmp, USAGE_FILE)
     except Exception:
         pass
@@ -266,6 +269,11 @@ def usage_take(rows, now):
         oldest = a if oldest is None else min(oldest, a)
         if b <= now and (o.get("status") or "") != "future":
             usage["obs"][str(o["id"])] = [int(a), int(b), str(o.get("observer") or "?")[:40], str(o.get("status") or "")[:10]]
+            img = [d.get("payload_demod") for d in (o.get("demoddata") or [])
+                   if isinstance(d, dict) and str(d.get("payload_demod") or "").startswith(PIC_HOST + "/")
+                   and PIC_EXT.search(str(d.get("payload_demod")))]
+            if img:
+                usage["pics"][str(o["id"])] = {"t": int(a), "sat": (sat_name(o) or "")[:60], "who": str(o.get("observer") or "")[:40], "img": img[:12]}
     return oldest
 
 
@@ -274,7 +282,7 @@ def usage_round():
     if not sid:
         return
     if usage["sid"] != sid:                 # station changed: start again
-        usage.update(sid=sid, obs={}, next=None, done=False)
+        usage.update(sid=sid, obs={}, pics={}, next=None, done=False)
     now, cut = time.time(), time.time() - USAGE_DAYS * 86400
     first = f"{API}/observations/?ground_station={sid}&format=json"
     # 1. newest pages until two days back: new passes, and grades that changed recently
@@ -301,6 +309,7 @@ def usage_round():
             usage["done"], usage["next"] = True, None
     for k in [k for k, v in usage["obs"].items() if v[1] < cut]:
         del usage["obs"][k]
+        usage["pics"].pop(k, None)
     usage["at"], usage["err"] = time.time(), None
     save_usage()
 
@@ -315,6 +324,45 @@ def usage_loop():
             usage["err"] = str(e)[:200]
         # quicker while the year is still being filled in, then hourly
         time.sleep(USAGE_EVERY if not usage["done"] else 3600)
+
+
+PIC_HOST = "https://s3.eu-central-1.wasabisys.com"   # where SatNOGS keeps observation files
+
+
+def pictures_report(limit=30):
+    """Newest decoded pictures for this station: copies the grader kept on the Pi, plus pictures
+    attached to the station's observations on SatNOGS (also ones uploaded by someone else)."""
+    by = {}
+    try:
+        for f in os.listdir(PICTURES):
+            m = re.fullmatch(r"data_(\d+)_[A-Za-z0-9._-]*\.(png|jpg)", f)
+            if m:
+                by.setdefault(m.group(1), {"obs": int(m.group(1)), "local": [], "img": [],
+                                           "t": int(os.path.getmtime(os.path.join(PICTURES, f)))})["local"].append(f)
+    except OSError:
+        pass
+    for k, v in usage.get("pics", {}).items():
+        e = by.setdefault(k, {"obs": int(k), "local": [], "img": [], "t": v["t"]})
+        e.update(sat=v.get("sat"), who=v.get("who"), img=v.get("img", []), t=v["t"])
+    out = []
+    for e in sorted(by.values(), key=lambda e: e["t"], reverse=True):
+        local = sorted(e["local"])
+        # a picture kept on the Pi is shown from the Pi; SatNOGS copies cover the rest
+        names = {u.rsplit("/", 1)[-1] for u in e["img"]}
+        urls = ["/picture/" + f for f in local] + [u for u in e["img"] if u.rsplit("/", 1)[-1] not in set(local)]
+        if not local and not names:
+            continue
+        if not e.get("sat"):                # picture kept on the Pi before SatNOGS lists it: name from the grades
+            c = obs_cache.get(str(e["obs"]))
+            if c:
+                e["sat"] = sat_name(c) or ""
+                t = iso_ts(c.get("start") or "")
+                e["t"] = int(t) if t else e["t"]
+        for u in urls:
+            out.append({"obs": e["obs"], "t": e["t"], "sat": e.get("sat") or "", "who": e.get("who") or "", "url": u})
+        if len(out) >= limit:
+            break
+    return {"pictures": out[:limit]}
 
 
 def usage_report():
@@ -1793,6 +1841,19 @@ def vtuple(v):
         return ()
 
 
+def kit_key(v):
+    """Order kit versions. Current numbering is YEAR.N.FIX (2026.31.0, then 2026.31.1 for a small
+    fix, 2026.32.0 for the next release). The older date-style numbers (2026.12.30, 2027.01.01)
+    had a month of 12 or less in the middle; they all count as older than any YEAR.N.FIX.
+    (So N must stay above 12.)"""
+    t = vtuple(v)
+    if len(t) == 2:
+        t = t + (0,)
+    if len(t) != 3:
+        return ()
+    return (0,) + t if t[1] <= 12 else (1,) + t
+
+
 def file_version(path):
     """KIT_VERSION written in an installed file; '' if the file predates version numbers."""
     try:
@@ -1858,10 +1919,12 @@ def check_latest():
     latest["checked"] = time.time()
     sat_ok = check_satnogs()
     try:
-        req = urllib.request.Request(KIT_REPO + "/VERSION", headers=UA)
+        # KIT_VERSION holds the current number (YEAR.N.FIX). The old VERSION file stays frozen at a
+        # date-style number above every old release, so stations on those keep seeing an update.
+        req = urllib.request.Request(KIT_REPO + "/KIT_VERSION", headers=UA)
         with urllib.request.urlopen(req, timeout=10) as r:
             v = r.read(64).decode().strip()
-        if re.fullmatch(r"\d{4}\.\d{1,2}\.\d{1,2}", v):
+        if re.fullmatch(r"\d{4}\.\d{1,4}(\.\d{1,4})?", v):
             latest.update(version=v, error=None)
     except Exception as e:
         latest["error"] = str(e)[:120]
@@ -1886,9 +1949,9 @@ def versions():
         except (OSError, ValueError):
             v["watcher"] = ""
     behind = []
-    if v["latest"] and vtuple(v["latest"]) > vtuple(v["kit"]):
+    if v["latest"] and kit_key(v["latest"]) > kit_key(v["kit"]):
         behind.append("dashboard")
-    if "grader" in v and v["latest"] and (not v["grader"] or vtuple(v["latest"]) > vtuple(v["grader"])):
+    if "grader" in v and v["latest"] and (not v["grader"] or kit_key(v["latest"]) > kit_key(v["grader"])):
         behind.append("grader")
     v["update"] = behind
     # SatNOGS's own software: compare running images with what satnogs-setup would install
@@ -1942,7 +2005,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: https://s3.eu-central-1.wasabisys.com; frame-ancestors 'none'")
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
@@ -1959,6 +2022,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, status())
         elif path == "/api/usage":
             self.send(200, usage_report())
+        elif path == "/api/pictures":
+            self.send(200, pictures_report())
+        elif re.fullmatch(r"/picture/data_\d{1,12}_[A-Za-z0-9._-]{1,120}\.(png|jpg)", path) and ".." not in path:
+            f = os.path.join(PICTURES, path.rsplit("/", 1)[1])
+            try:
+                with open(f, "rb") as fh:
+                    data = fh.read(16 * 1024 * 1024)
+            except OSError:
+                return self.send(404, "Not found", "text/plain")
+            self.send(200, data, "image/png" if f.endswith(".png") else "image/jpeg")
         elif path == "/api/session":
             self.send(200, {"user": self.user()})
         elif path == "/api/settings":
@@ -2222,7 +2295,7 @@ th{color:var(--mute);font-weight:600}tr.now td{background:color-mix(in srgb,var(
 .bar div{height:12px;border-radius:6px;background:color-mix(in srgb,var(--mute) 14%,transparent)}.bar i{display:block;height:12px;border-radius:6px;background:var(--ok)}.bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scroll{max-height:420px;overflow:auto}a{color:inherit}button{font:inherit;padding:6px 16px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
 .empty{color:var(--mute)}
-.col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}.hrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}#pics.strip2{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}.pic{flex:0 0 auto;text-align:center;font-size:12px;color:var(--mute);max-width:200px}.pic img{display:block;height:150px;max-width:200px;object-fit:contain;border-radius:8px;background:#000;cursor:zoom-in}.pic b{color:var(--ink);font-weight:600}.hrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
 #wf{flex:1;display:flex;flex-direction:column;min-height:0}#wfbox{position:relative;flex:1;min-height:240px;border-radius:8px;overflow:hidden;background:#000;cursor:zoom-in}
 #wfbox canvas{position:absolute;inset:0;width:100%;height:100%}.wfcap{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;margin-top:6px}#wfbox:focus-visible{outline:2px solid var(--acc)}
 .gr{display:inline-block;margin-left:6px;padding:0 6px;border-radius:6px;font-size:11px;font-weight:700;background:#6f42c1;color:#fff;vertical-align:1px}
@@ -2252,6 +2325,7 @@ button.mini{padding:3px 10px;font-size:13px;white-space:nowrap}tr.clash td{backg
 <section class="card usecard"><div class="hrow"><h2>Who uses this station</h2><div class="seg" id="useseg"><button type="button" data-p="week">Week</button><button type="button" data-p="month">Month</button><button type="button" data-p="year">Year</button></div></div><div id="usage" class="empty">Loading…</div></section></div>
 <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
 <section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
+<section class="card wide"><div class="hrow"><h2>Pictures</h2><span class="sub small" id="picnote"></span></div><div id="pics" class="empty">Loading…</div></section>
 <section class="card wide"><h2>Upcoming passes</h2><div class="scroll" id="passes"></div></section>
 <section class="card wide"><h2>Grade history</h2><div class="scroll" id="history"></div></section>
 <section class="card wide"><h2>Signal % by satellite</h2><div id="bysat"></div></section>
@@ -2550,6 +2624,22 @@ function renderUsage() {
     + (P.complete ? '' : `<div class="warn small">Still collecting: ${P.have_days} of ${UP === 'month' ? 30 : 365} days so far.</div>`);
 }
 $('useseg').addEventListener('click', e => { const p = e.target.dataset.p; if (!p) return; UP = p; try { localStorage.setItem('dash_useperiod', p); } catch (x) {} renderUsage(); });
+// ---------- pictures the station decoded (SSTV, weather images, ...) ----------
+let PICS = null;
+async function loadPics() {
+  try { PICS = (await (await fetch('/api/pictures', {cache: 'no-store'})).json()).pictures || []; renderPics(); } catch (e) {}
+}
+function renderPics() {
+  if (!PICS) return;
+  const el = $('pics');
+  if (!PICS.length) { el.className = 'empty'; $('picnote').textContent = '';
+    el.textContent = 'No pictures yet. Pictures your station decodes (for example ISS SSTV in PD-120, or images someone else decoded from your recordings) show here.'; return; }
+  el.className = 'strip2';
+  $('picnote').textContent = PICS.length + ' newest · click one to open it full size';
+  el.innerHTML = PICS.map(p => `<div class="pic"><a href="${esc(p.url)}" target="_blank" rel="noopener"><img src="${esc(p.url)}" alt="" loading="lazy"></a>`
+    + `<div><b>${esc(p.sat || 'Observation')}</b></div><div>${esc(fmtT(p.t * 1000))}</div>`
+    + `<div><a href="https://network.satnogs.org/observations/${esc(p.obs)}/" target="_blank" rel="noopener">#${esc(p.obs)}</a>${p.who && !isMe(p.who) ? ' · ' + esc(p.who) : ''}</div></div>`).join('');
+}
 // ---------- last pass waterfall (the picture the grader kept) ----------
 const obsUrl = g => g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/');
 let WFK = new Set(), WFsel = null, WFshown = null, WFG = null;
@@ -3037,7 +3127,7 @@ async function loadOthers() {
     <td>${o.id ? `<a href="https://network.satnogs.org/observations/${esc(o.id)}/" target="_blank" rel="noopener">${esc(o.id)}</a>` : ''}</td></tr>`).join('');
 }
 
-load(); setInterval(load, 60000); loadUsage(); setInterval(loadUsage, 300000); setInterval(() => data && renderPasses(), 30000);
+load(); setInterval(load, 60000); loadUsage(); setInterval(loadUsage, 300000); loadPics(); setInterval(loadPics, 120000); setInterval(() => data && renderPasses(), 30000);
 </script></body></html>
 """
 
