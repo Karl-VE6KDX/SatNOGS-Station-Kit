@@ -205,9 +205,11 @@ function renderPics() {
     + `<div><b>${esc(p.sat || 'Observation')}</b></div><div>${esc(fmtT(p.t * 1000))}</div>`
     + `<div><a href="https://network.satnogs.org/observations/${esc(p.obs)}/" target="_blank" rel="noopener">#${esc(p.obs)}</a>${p.who && !isMe(p.who) ? ' · ' + esc(p.who) : ''}</div></div>`).join('');
 }
-// folding cards (Pictures, Signal % by satellite): closed by default, remembered per browser
-['f_pics', 'f_bysat'].forEach(id => { const d = $(id);
-  try { d.open = localStorage.getItem('dash_' + id) === '1'; } catch (e) {}
+// folding cards: Upcoming passes and Grade history start open, Pictures and Signal % closed;
+// after that each browser remembers how you left them
+['f_passes', 'f_history', 'f_pics', 'f_bysat'].forEach(id => { const d = $(id);
+  let v = null; try { v = localStorage.getItem('dash_' + id); } catch (e) {}
+  d.open = v === null ? d.dataset.open === '1' : v === '1';
   d.addEventListener('toggle', () => { try { localStorage.setItem('dash_' + id, d.open ? '1' : '0'); } catch (e) {} if (id === 'f_pics') renderPics(); }); });
 // ---------- last pass waterfall (the picture the grader kept) ----------
 const obsUrl = g => g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/');

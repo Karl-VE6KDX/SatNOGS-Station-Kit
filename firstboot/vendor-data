@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.33.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.34.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -2512,7 +2512,7 @@ bootcmd:
     .net{display:inline-block;padding:2px 10px;border-radius:6px;font-size:13px;font-weight:700;color:#fff}
     .net.update{background:#fd7e14;cursor:pointer}.net.ver{background:transparent;color:var(--mute);border:1px solid var(--line);font-weight:600}.net.online{background:#28a745}.net.testing{background:#fd7e14}.net.offline{background:#dc3545}.net.na{background:#343a40;border:1px solid #6c757d}
     nav{margin-left:auto;display:flex;gap:6px}.tab.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
-    #settings{padding:12px 22px 28px;display:grid;gap:16px}.narrow{max-width:440px}
+    #settings{padding:12px 22px 28px;display:grid;gap:16px}#s_main:not([hidden]),#editor:not([hidden]){display:grid;gap:16px;min-width:0}.narrow{max-width:440px}
     label{display:block;margin:10px 0 4px;font-weight:600;font-size:14px}label small{font-weight:400;color:var(--mute);display:block}
     input:not([type=checkbox]),select{width:100%;font:inherit;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
     input.err{border-color:var(--bad)}.ferr{color:var(--bad);font-size:13px}.chk{display:flex;gap:8px;align-items:center;font-weight:600}
@@ -2536,8 +2536,8 @@ bootcmd:
     <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
     <section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
     <details class="card wide fold" id="f_pics"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
-    <section class="card wide"><div class="hrow"><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span></div><div class="scroll" id="passes"></div></section>
-    <section class="card wide"><div class="hrow"><h2>Grade history</h2><span class="sub small" id="tograde"></span></div><div class="scroll" id="history"></div></section>
+    <details class="card wide fold" id="f_passes" data-open="1"><summary><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="passes" style="margin-top:10px"></div></details>
+    <details class="card wide fold" id="f_history" data-open="1"><summary><h2>Grade history</h2><span class="sub small" id="tograde"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="history" style="margin-top:10px"></div></details>
     <details class="card wide fold" id="f_bysat"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
     </main>
     <section id="sched" hidden>
@@ -2864,9 +2864,11 @@ bootcmd:
         + `<div><b>${esc(p.sat || 'Observation')}</b></div><div>${esc(fmtT(p.t * 1000))}</div>`
         + `<div><a href="https://network.satnogs.org/observations/${esc(p.obs)}/" target="_blank" rel="noopener">#${esc(p.obs)}</a>${p.who && !isMe(p.who) ? ' · ' + esc(p.who) : ''}</div></div>`).join('');
     }
-    // folding cards (Pictures, Signal % by satellite): closed by default, remembered per browser
-    ['f_pics', 'f_bysat'].forEach(id => { const d = $(id);
-      try { d.open = localStorage.getItem('dash_' + id) === '1'; } catch (e) {}
+    // folding cards: Upcoming passes and Grade history start open, Pictures and Signal % closed;
+    // after that each browser remembers how you left them
+    ['f_passes', 'f_history', 'f_pics', 'f_bysat'].forEach(id => { const d = $(id);
+      let v = null; try { v = localStorage.getItem('dash_' + id); } catch (e) {}
+      d.open = v === null ? d.dataset.open === '1' : v === '1';
       d.addEventListener('toggle', () => { try { localStorage.setItem('dash_' + id, d.open ? '1' : '0'); } catch (e) {} if (id === 'f_pics') renderPics(); }); });
     // ---------- last pass waterfall (the picture the grader kept) ----------
     const obsUrl = g => g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/');
@@ -3496,7 +3498,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.33.1"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.34.0"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -3855,7 +3857,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.33.1"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.34.0"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
