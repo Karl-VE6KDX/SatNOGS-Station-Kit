@@ -116,9 +116,13 @@ function render() {
   if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
 
   const G = data.grades, TG = data.to_grade;
-  $('tograde').innerHTML = !TG ? '' : TG.n
+  // only say "everything graded" when SatNOGS actually answered with none waiting
+  $('tograde').innerHTML = !TG ? '<span class="sub">checking SatNOGS for passes waiting to be graded…</span>'
+    : typeof TG.n === 'number' && TG.n > 0
     ? `<a href="${esc(TG.link)}" target="_blank" rel="noopener" title="Observations SatNOGS still lists as not graded (with a waterfall)">${TG.n}${TG.more ? '+' : ''} waiting to be graded on SatNOGS &#8599;</a>`
-    : '<span class="ok">Everything graded on SatNOGS</span>';
+      + (TG.error ? ' <span class="sub" title="' + esc(TG.error) + '">(last check failed, count from earlier)</span>' : '')
+    : TG.n === 0 && !TG.error ? '<span class="ok">Everything graded on SatNOGS</span>'
+    : `<span class="warn" title="${esc(TG.error || '')}">Couldn't check SatNOGS for passes waiting to be graded</span>`;
   WFK = new Set(data.waterfalls || []);
   showWF(G);
   if (G === null) {

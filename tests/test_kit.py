@@ -72,6 +72,17 @@ class Versions(unittest.TestCase):
         self.assertEqual(k("2026.31"), k("2026.31.0"))
 
 
+class WaitingToGrade(unittest.TestCase):
+    def test_failed_check_is_not_reported_as_none_waiting(self):
+        dash.TO_GRADE.update(res=None, err="SatNOGS HTTP 504", at=time.time())
+        self.assertEqual(dash.to_grade_state()["error"], "SatNOGS HTTP 504")
+        self.assertNotIn("n", dash.to_grade_state())
+        dash.TO_GRADE.update(res={"n": 17, "more": False, "link": "x"}, err="timeout")
+        self.assertEqual((dash.to_grade_state()["n"], dash.to_grade_state()["error"]), (17, "timeout"))
+        dash.TO_GRADE.update(res=None, err=None)
+        self.assertIsNone(dash.to_grade_state())
+
+
 class Names(unittest.TestCase):
     def setUp(self):
         dash.catalog.update(at=time.time(), names={"100470": ["JAMX01", ["BJ1BJA"]]})

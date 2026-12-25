@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.33.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.33.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -365,15 +365,19 @@ def pictures_report(limit=30):
     return {"pictures": out[:limit]}
 
 
+TO_GRADE = {"res": None, "err": None, "at": 0}
+
+
 def to_grade(sid):
     """Finished observations on this station that SatNOGS still lists as not graded (only ones
-    with a waterfall: without one they can't be graded). Read at most 8 pages; cached 30 min."""
+    with a waterfall: without one they can't be graded). Read at most 8 pages. SatNOGS can take
+    a long time to answer this question, so it runs in the background (to_grade_loop)."""
     if not sid:
         return None
     n, pages, url, now = 0, 0, f"{API}/observations/?ground_station={sid}&status=unknown&format=json", time.time()
     first = url
     while url and pages < 8:
-        rows, url = fetch_json(url, fresh=True, want_next=True, marker=url == first)
+        rows, url = fetch_json(url, timeout=90, fresh=True, want_next=True, marker=url == first)
         pages += 1
         for o in rows:
             e = iso_ts(o.get("end") or "")
@@ -381,6 +385,26 @@ def to_grade(sid):
                 n += 1
     return {"n": n, "more": bool(url),
             "link": f"https://network.satnogs.org/observations/?station={sid}&future=0&good=0&bad=0&failed=0"}
+
+
+def to_grade_loop():
+    time.sleep(45)
+    while True:
+        try:
+            TO_GRADE.update(res=to_grade(station_id()), err=None, at=time.time())
+        except Exception as e:
+            TO_GRADE.update(err=str(e)[:160], at=time.time())     # keep the last good count
+        time.sleep(1800)
+
+
+def to_grade_state():
+    r = dict(TO_GRADE["res"] or {})
+    if TO_GRADE["err"]:
+        r["error"] = TO_GRADE["err"]
+    if not r:
+        return None                                  # not checked yet
+    r["at"] = TO_GRADE["at"]
+    return r
 
 
 def usage_report():
@@ -657,7 +681,7 @@ def status():
         "versions": versions(),
         "grsat": grsat_state(),
         "waterfalls": waterfall_ids(),
-        "to_grade": cached("to_grade", 1800, lambda: to_grade(sid)),
+        "to_grade": to_grade_state(),
         "upcoming": ups,
         "grades": [enrich(g) for g in grades] if grades is not None else None,
         "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
@@ -2493,4 +2517,5 @@ if __name__ == "__main__":
         threading.Thread(target=auto_loop, daemon=True).start()
         threading.Thread(target=usage_loop, daemon=True).start()
         threading.Thread(target=catalog_loop, daemon=True).start()
+        threading.Thread(target=to_grade_loop, daemon=True).start()
         ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
