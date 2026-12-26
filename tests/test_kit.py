@@ -320,6 +320,27 @@ class TransmitterTypes(unittest.TestCase):
         self.assertEqual(k("Mode U - GMSK4k8 - AX.25", "GMSK"), "data")
 
 
+class ScheduleRefusals(unittest.TestCase):
+    """SatNOGS puts one batch-wide complaint (a frequency violator over its limit) on every pass."""
+
+    def test_violator_doesnt_sink_the_batch(self):
+        orig = (dash.http_json, dash.tokens, dash.station_id, dash.time.sleep)
+        msg = {"non_field_errors": ["Observations for violator satellite with sat_id PRGL-6119 exceed limit"]}
+        def http_json(url, token=None, body=None, timeout=60, method=None):
+            if len(body) > 1:
+                return 400, [msg] * len(body)
+            return (400, msg) if body[0]["transmitter_uuid"] == "scionxxxxx" else (201, [{"id": 7}])
+        dash.http_json, dash.tokens, dash.station_id, dash.time.sleep = http_json, lambda: ("tok", ""), lambda: "2009", lambda s: None
+        try:
+            items = [{"norad": n, "tx": tx, "start": iso(time.time() + 3600 * i), "end": iso(time.time() + 3600 * i + 300)}
+                     for i, (n, tx) in enumerate([(60237, "grbbetaxxx"), (98266, "scionxxxxx"), (69916, "koyoxxxxxx")], 1)]
+            n, text = dash.schedule_obs(items)
+            self.assertEqual(n, 2, text)
+            self.assertIn("violator", text)
+        finally:
+            dash.http_json, dash.tokens, dash.station_id, dash.time.sleep = orig
+
+
 class DeletePass(unittest.TestCase):
     """Deleting a pass that's in the way: only future observations on this station."""
 

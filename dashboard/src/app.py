@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.37.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.37.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -1582,9 +1582,25 @@ def schedule_obs(items, target=None):
         made = d if isinstance(d, list) and len(d) == len(batch) else [{}] * len(batch)
         done.extend(zip(batch, made))
 
+    def one_by_one(batch):
+        cap = OTHER_MAX_BATCH if target else 50
+        for it in batch[:cap]:
+            st1, d1 = send([it])
+            if st1 in (200, 201):
+                took([it], d1)
+            else:
+                refused.append((it, _why(d1)))
+            time.sleep(0.3)
+        refused.extend((it, "not tried: too many to retry one by one") for it in batch[cap:])
+
     st, d = send(items)
     if st in (200, 201):
         took(items, d)
+    elif isinstance(d, list) and len(d) == len(items) and len(items) > 1 and all(d) \
+            and len({_why(e) for e in d}) == 1:
+        # the same complaint on every pass (e.g. one frequency-violator satellite over its limit):
+        # SatNOGS judged the batch, not each pass, so find the one it means by sending them singly
+        one_by_one(items)
     elif isinstance(d, list) and len(d) == len(items):
         # one answer per observation: drop the refused ones, send the others again
         ok = [it for it, err in zip(items, d) if not err]
@@ -1596,15 +1612,7 @@ def schedule_obs(items, target=None):
             else:
                 refused += [(it, _why(d2)) for it in ok]
     elif len(items) > 1 and st in (400, 403):
-        # refused as a whole without saying which: try them one at a time
-        for it in items[:OTHER_MAX_BATCH]:
-            st1, d1 = send([it])
-            if st1 in (200, 201):
-                took([it], d1)
-            else:
-                refused.append((it, _why(d1)))
-            time.sleep(0.3)
-        refused += [(it, "not tried: too many to retry one by one") for it in items[OTHER_MAX_BATCH:]]
+        one_by_one(items)                  # refused as a whole without saying which
     else:
         refused += [(it, _why(d) if d else "HTTP %s" % st) for it in items]
     n = len(done)
