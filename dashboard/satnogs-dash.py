@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.35.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.35.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -2742,6 +2742,8 @@ table{font-size:13px}th,td{padding:5px 6px}
 #passes td:nth-child(5){display:none}#passes td:nth-child(6){grid-row:2;grid-column:3;text-align:right}
 #passes tr.now{background:color-mix(in srgb,var(--warn) 14%,transparent)}
 }
+#askdlg{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink);padding:18px 20px;max-width:min(460px,92vw);box-shadow:0 10px 40px rgba(0,0,0,.35)}#askdlg::backdrop{background:rgba(0,0,0,.45)}#askmsg{margin:0 0 14px;white-space:pre-line}
+.txall{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 8px;font-weight:600}.txall select{width:auto;min-width:0;max-width:100%}
 </style></head><body>
 <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
 <button id="refresh" type="button">Refresh</button>
@@ -2805,6 +2807,7 @@ table{font-size:13px}th,td{padding:5px 6px}
     <div class="card" id="f_box" hidden>
       <h2 id="f_title">Passes</h2>
       <p class="sub small" id="f_note" hidden></p>
+      <label id="f_txall" class="txall" hidden>Transmitter for all passes <select id="f_txallsel"></select></label>
       <div class="scroll"><table><thead><tr><th></th><th>Time (yours)</th><th>Satellite</th><th>Max el</th><th>Len</th><th>Transmitter</th><th>Priority</th><th></th></tr></thead><tbody id="f_rows"></tbody></table></div>
       <div class="bar2" style="margin-top:10px"><button type="button" class="primary" id="f_sched">Schedule ticked passes</button><span id="f_smsg"></span></div>
     </div>
@@ -2900,6 +2903,7 @@ table{font-size:13px}th,td{padding:5px 6px}
     <div id="applybox" class="card" hidden><h2>Applying</h2><div id="astatus"></div><pre id="alog"></pre></div>
   </div>
 </section>
+<dialog id="askdlg"><p id="askmsg"></p><div class="bar2"><button type="button" class="primary" id="askok">OK</button><button type="button" id="askno">Cancel</button></div></dialog>
 <script>
 const $ = i => document.getElementById(i);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -3211,6 +3215,19 @@ async function load() {
 $('refresh').addEventListener('click', load);
 
 // ---------- settings ----------
+// The page's own yes/no box. Browser confirm() pop-ups can be switched off ("don't let this page
+// create more dialogs", or inside a frame), and then silently answer Cancel.
+function ask(msg, ok) {
+  return new Promise(res => {
+    const d = $('askdlg');
+    if (!d || typeof d.showModal !== 'function') return res(window.confirm(msg));
+    $('askmsg').textContent = msg; $('askok').textContent = ok || 'OK';
+    const done = v => { $('askok').onclick = $('askno').onclick = d.oncancel = null; if (d.open) d.close(); res(v); };
+    $('askok').onclick = () => done(true); $('askno').onclick = () => done(false);
+    d.oncancel = e => { e.preventDefault(); done(false); };
+    d.showModal(); $('askok').focus();
+  });
+}
 const post = (u, b) => fetch(u, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Dash': '1'}, body: JSON.stringify(b || {})}).then(async r => ({ok: r.ok, status: r.status, j: await r.json().catch(() => ({}))}));
 const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/, image: /^librespace\/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/};
 const PRESETS = [['', 'SDR presets…'], ['rtl', 'RTL-SDR', 'driver=rtlsdr', '2.048e6', 'RX', '42'], ['rtl3', 'RTL-SDR on a Pi 3', 'driver=rtlsdr', '1.024e6', 'RX', '42'], ['airspyr2', 'Airspy R2', 'driver=airspy', '2.5e6', '', '43'], ['airspymini', 'Airspy Mini', 'driver=airspy', '3e6', '', '43'], ['lime', 'LimeSDR Mini', 'driver=lime', '2.048e6', 'LNAW', '20'], ['pluto', 'PlutoSDR', 'driver=plutosdr', '2e6', 'A_BALANCED', '50'], ['sdrplay', 'SDRplay', 'driver=sdrplay', '2e6', 'Tuner 1 50 ohm', '34'], ['usrp', 'USRP B200/B210', 'driver=uhd', '2e6', 'RX2', '50']];
@@ -3275,7 +3292,7 @@ async function mqSend(url, busy) {
 $('mq_on').addEventListener('change', mqState);
 $('mq_save').addEventListener('click', () => mqSend('/api/mqtt', 'Saving…'));
 $('mq_test').addEventListener('click', () => mqSend('/api/mqtt/test', 'Sending a test message…'));
-$('mq_undo').addEventListener('click', () => { if (confirm('Put back the MQTT settings from before the last change?')) mqSend('/api/mqtt/undo', 'Restoring…'); });
+$('mq_undo').addEventListener('click', async () => { if (await ask('Put back the MQTT settings from before the last change?')) mqSend('/api/mqtt/undo', 'Restoring…'); });
 $('mq_copy').addEventListener('click', () => navigator.clipboard && navigator.clipboard.writeText($('mq_cmd').textContent));
 // ---------- SSTV pictures ----------
 let SV = null;
@@ -3347,7 +3364,7 @@ async function rtCmd(cmd, extra, busy) {
 $('rt_read').addEventListener('click', () => rtCmd('read', null, 'Reading…'));
 $('rt_go').addEventListener('click', () => rtCmd('goto', {az: $('rt_taz').value, el: $('rt_tel').value}, 'Sending…'));
 $('rt_stop').addEventListener('click', () => rtCmd('stop', null, 'Stopping…'));
-$('rt_park').addEventListener('click', () => { if (confirm('Send the rotator to its park position?')) rtCmd('park', null, 'Parking…'); });
+$('rt_park').addEventListener('click', async () => { if (await ask('Send the rotator to its park position?', 'Park')) rtCmd('park', null, 'Parking…'); });
 document.querySelector('.rtquick').addEventListener('click', e => { const q = e.target.dataset.q; if (!q) return; const [a, b] = q.split(','); $('rt_taz').value = a; $('rt_tel').value = b; });
 function drawFields() {
   const groups = {};
@@ -3424,9 +3441,9 @@ $('review').addEventListener('click', () => {
 $('cancel').addEventListener('click', () => { $('diff').hidden = true; });
 $('go').addEventListener('click', () => doApply('/api/settings', {changes: changes().ch, force: $('force').checked}));
 $('undo').addEventListener('click', async () => {
-  if (!confirm('Put back the settings from before the last change, and apply them?')) return;
+  if (!await ask('Put back the settings from before the last change, and apply them?', 'Undo and apply')) return;
   let r = await post('/api/undo', {force: false});
-  if (!r.ok && r.j.can_force && confirm(r.j.error + ' Undo anyway? Only do this if no observation is running.')) r = await post('/api/undo', {force: true});
+  if (!r.ok && r.j.can_force && await ask(r.j.error + ' Undo anyway? Only do this if no observation is running.')) r = await post('/api/undo', {force: true});
   if (r.status === 401) return openSettings();
   if (!r.ok) { $('emsg').textContent = r.j.error || 'Failed'; return; }
   pollApply();
@@ -3512,6 +3529,14 @@ function drawFound() {
     <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? (!FS && p.clash && p.clash.length ? clashCell(p) : `<span class="sub">${FS ? 'already taken on that station' : 'overlaps a scheduled pass'}</span> `) : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
     : '<tr><td colspan="8" class="empty">No passes found. Try more hours or a lower elevation.</td></tr>';
   document.querySelectorAll('#f_rows select.txs').forEach(sel => txFull(sel, false));
+  // all passes for one satellite: one choice of transmitter sets every row
+  const one = F.length > 1 && new Set(F.map(p => p.norad)).size === 1 ? F[0] : null;
+  $('f_txall').hidden = !one;
+  if (one) {
+    const picks = new Set(F.map(p => p.pick));
+    $('f_txallsel').innerHTML = (picks.size > 1 ? '<option value="">(mixed)</option>' : '')
+      + one.tx.map(t => `<option value="${esc(t.uuid)}" ${picks.size === 1 && picks.has(t.uuid) ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('');
+  }
   markClashes();
 }
 function grBadge(p, uuid) {   // only on your own station, with gr-satellites switched on
@@ -3533,9 +3558,16 @@ function markClashes() {
     $('cl_' + i).textContent = hit ? (ticked ? 'overlaps ' : 'would overlap ') + others.join(', ') : ''; });
   return bad;
 }
+$('f_txallsel').addEventListener('change', e => {
+  const v = e.target.value; if (!v) return;
+  (SS.found || []).forEach((p, i) => { p.pick = v; const sel = document.querySelector(`[data-tx="${i}"]`);
+    if (sel) { sel.value = v; txFull(sel, false); const g = $('gr_' + i); if (g) g.hidden = !grBadge(p, v); } });
+  const m = e.target.querySelector('option[value=""]'); if (m) m.remove();
+});
 $('f_rows').addEventListener('focusin', e => { if (e.target.classList.contains('txs')) txFull(e.target, true); });
 $('f_rows').addEventListener('focusout', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); });
-$('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value); }
+$('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; SS.found[i].pick = e.target.value; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value);
+    const ps = new Set(SS.found.map(p => p.pick)); if ($('f_txall').hidden === false) { if (ps.size === 1) $('f_txallsel').value = e.target.value; else if (!$('f_txallsel').querySelector('option[value=""]')) { $('f_txallsel').insertAdjacentHTML('afterbegin', '<option value="">(mixed)</option>'); $('f_txallsel').value = ''; } else $('f_txallsel').value = ''; } }
   if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.' : ''; } });
 // what's in the way on your own station, with Delete (as the station owner can on the SatNOGS site)
 function clashCell(p) {
@@ -3545,7 +3577,7 @@ function clashCell(p) {
 async function delObs(id, btn) {
   const c = SS.found.flatMap(p => p.clash || []).find(x => String(x.id) === String(id)) || {id};
   const when = c.start ? new Date(c.start).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'}) : '';
-  if (!confirm(`Delete observation #${id}${c.sat ? ' (' + c.sat + ')' : ''}${when ? ' at ' + when : ''}${c.observer ? ', scheduled by ' + c.observer : ''}, from your station?\n\nThis can't be undone. SatNOGS lets station owners do this; it's polite to only remove passes that really get in the way.`)) return;
+  if (!await ask(`Delete observation #${id}${c.sat ? ' (' + c.sat + ')' : ''}${when ? ' at ' + when : ''}${c.observer ? ', scheduled by ' + c.observer : ''}, from your station?\n\nThis can't be undone. SatNOGS lets station owners do this; it's polite to only remove passes that really get in the way.`, 'Delete')) return;
   btn.disabled = true; $('f_smsg').className = 'sub'; $('f_smsg').textContent = `Deleting #${id}…`;
   const r = await post('/api/sched/delete', {id: +id});
   if (r.status === 401) { afterLogin = 'sched'; return openSettings(); }
@@ -3611,8 +3643,9 @@ $('f_sched').addEventListener('click', async () => {
   if (markClashes()) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.'; return; }
   const FS = SS.found_station;
   if (FS && picks.length > 20) { $('f_smsg').className = 'bad'; $('f_smsg').textContent = 'At most 20 at a time on someone else\'s station: untick some.'; return; }
-  if (!confirm('Schedule ' + picks.length + ' observation' + (picks.length > 1 ? 's' : '') + ' on SatNOGS Network for '
-    + (FS ? 'station ' + FS.id + ' (' + FS.name + (FS.owner ? ', owner ' + FS.owner : '') + ')' : 'this station') + '?')) return;
+  if (!await ask('Schedule ' + picks.length + ' observation' + (picks.length > 1 ? 's' : '') + ' on SatNOGS Network for '
+    + (FS ? 'station ' + FS.id + ' (' + FS.name + (FS.owner ? ', owner ' + FS.owner : '') + ')' : 'this station') + '?', 'Schedule')) {
+    $('f_smsg').className = 'sub'; $('f_smsg').textContent = 'Not scheduled (cancelled).'; return; }
   $('f_sched').disabled = true; $('f_smsg').className = 'sub'; $('f_smsg').textContent = 'Scheduling…';
   const r = await post('/api/sched/schedule', {passes: picks, station: FS ? FS.id : ''}); $('f_sched').disabled = false;
   $('f_smsg').className = r.ok ? 'ok' : 'bad'; $('f_smsg').textContent = r.j.msg || r.j.error || 'Failed';
