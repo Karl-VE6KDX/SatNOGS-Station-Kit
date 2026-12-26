@@ -321,24 +321,38 @@ class TransmitterTypes(unittest.TestCase):
 
 
 class ScheduleRefusals(unittest.TestCase):
-    """SatNOGS puts one batch-wide complaint (a frequency violator over its limit) on every pass."""
+    """SatNOGS checks the frequency-violator limit on the whole request: one violator over its
+    limit (SCION-X) refuses every pass sent with it."""
 
-    def test_violator_doesnt_sink_the_batch(self):
-        orig = (dash.http_json, dash.tokens, dash.station_id, dash.time.sleep)
+    def run_case(self, batch_answer, flag_violator):
+        orig = (dash.http_json, dash.tokens, dash.station_id, dash.time.sleep, dash.sched.get("found"))
         msg = {"non_field_errors": ["Observations for violator satellite with sat_id PRGL-6119 exceed limit"]}
+        sent = []
         def http_json(url, token=None, body=None, timeout=60, method=None):
-            if len(body) > 1:
-                return 400, [msg] * len(body)
-            return (400, msg) if body[0]["transmitter_uuid"] == "scionxxxxx" else (201, [{"id": 7}])
+            sent.append(len(body))
+            if any(b["transmitter_uuid"] == "scionxxxxx" for b in body):
+                return 400, batch_answer(msg, len(body))
+            return 201, [{"id": 7}] * len(body)
         dash.http_json, dash.tokens, dash.station_id, dash.time.sleep = http_json, lambda: ("tok", ""), lambda: "2009", lambda s: None
+        dash.sched["found"] = [{"norad": 98266, "start": "x", "name": "SCION-X", "tx": [{"uuid": "scionxxxxx", "fv": flag_violator}]}]
         try:
             items = [{"norad": n, "tx": tx, "start": iso(time.time() + 3600 * i), "end": iso(time.time() + 3600 * i + 300)}
                      for i, (n, tx) in enumerate([(60237, "grbbetaxxx"), (98266, "scionxxxxx"), (69916, "koyoxxxxxx")], 1)]
             n, text = dash.schedule_obs(items)
             self.assertEqual(n, 2, text)
             self.assertIn("violator", text)
+            return sent
         finally:
-            dash.http_json, dash.tokens, dash.station_id, dash.time.sleep = orig
+            dash.http_json, dash.tokens, dash.station_id, dash.time.sleep, dash.sched["found"] = orig
+
+    def test_violator_sent_on_its_own(self):
+        self.assertEqual(self.run_case(lambda m, n: m, True), [2, 1])      # the others together, SCION-X alone
+
+    def test_unknown_violator_one_complaint_for_the_batch(self):
+        self.run_case(lambda m, n: m, False)
+
+    def test_unknown_violator_complaint_on_every_pass(self):
+        self.run_case(lambda m, n: [m] * n, False)
 
 
 class DeletePass(unittest.TestCase):

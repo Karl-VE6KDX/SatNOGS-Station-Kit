@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.37.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.37.2"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -1593,28 +1593,33 @@ def schedule_obs(items, target=None):
             time.sleep(0.3)
         refused.extend((it, "not tried: too many to retry one by one") for it in batch[cap:])
 
-    st, d = send(items)
-    if st in (200, 201):
-        took(items, d)
-    elif isinstance(d, list) and len(d) == len(items) and len(items) > 1 and all(d) \
-            and len({_why(e) for e in d}) == 1:
-        # the same complaint on every pass (e.g. one frequency-violator satellite over its limit):
-        # SatNOGS judged the batch, not each pass, so find the one it means by sending them singly
-        one_by_one(items)
-    elif isinstance(d, list) and len(d) == len(items):
-        # one answer per observation: drop the refused ones, send the others again
-        ok = [it for it, err in zip(items, d) if not err]
-        refused += [(it, _why(err)) for it, err in zip(items, d) if err]
-        if ok:
-            st2, d2 = send(ok)
-            if st2 in (200, 201):
-                took(ok, d2)
-            else:
-                refused += [(it, _why(d2)) for it in ok]
-    elif len(items) > 1 and st in (400, 403):
-        one_by_one(items)                  # refused as a whole without saying which
-    else:
-        refused += [(it, _why(d) if d else "HTTP %s" % st) for it in items]
+    def attempt(batch):
+        st, d = send(batch)
+        if st in (200, 201):
+            took(batch, d)
+            return
+        slog("SatNOGS answered HTTP %s to %d pass%s: %s" % (st, len(batch), "" if len(batch) == 1 else "es", _why(d)[:160]))
+        if len(batch) == 1:
+            refused.append((batch[0], _why(d) if d else "HTTP %s" % st))
+        elif isinstance(d, list) and len(d) == len(batch) and not all(d):
+            # one answer per pass and some passed: send those again, the others are refused
+            ok = [it for it, err in zip(batch, d) if not err]
+            refused.extend((it, _why(err)) for it, err in zip(batch, d) if err)
+            attempt(ok)
+        else:
+            # refused as a whole (SatNOGS checks some limits on the whole request): one at a time
+            one_by_one(batch)
+
+    # Frequency-violator satellites have a scheduling limit SatNOGS checks on the whole request,
+    # so one over its limit would sink every pass sent with it: send those passes on their own.
+    fv = {t["uuid"] for p in (sched.get("found") or []) for t in p.get("tx", []) if t.get("fv")}
+    normal = [it for it in items if it["tx"] not in fv]
+    if normal:
+        attempt(normal)
+    for it in items:
+        if it["tx"] in fv:
+            attempt([it])
+            time.sleep(0.3)
     n = len(done)
     if n:
         if target:
