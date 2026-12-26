@@ -2743,6 +2743,7 @@ table{font-size:13px}th,td{padding:5px 6px}
 #passes tr.now{background:color-mix(in srgb,var(--warn) 14%,transparent)}
 }
 #askdlg{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink);padding:18px 20px;max-width:min(460px,92vw);box-shadow:0 10px 40px rgba(0,0,0,.35)}#askdlg::backdrop{background:rgba(0,0,0,.45)}#askmsg{margin:0 0 14px;white-space:pre-line}
+.txall{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 8px;font-weight:600}.txall select{width:auto;min-width:0;max-width:100%}
 </style></head><body>
 <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
 <button id="refresh" type="button">Refresh</button>
@@ -2806,6 +2807,7 @@ table{font-size:13px}th,td{padding:5px 6px}
     <div class="card" id="f_box" hidden>
       <h2 id="f_title">Passes</h2>
       <p class="sub small" id="f_note" hidden></p>
+      <label id="f_txall" class="txall" hidden>Transmitter for all passes <select id="f_txallsel"></select></label>
       <div class="scroll"><table><thead><tr><th></th><th>Time (yours)</th><th>Satellite</th><th>Max el</th><th>Len</th><th>Transmitter</th><th>Priority</th><th></th></tr></thead><tbody id="f_rows"></tbody></table></div>
       <div class="bar2" style="margin-top:10px"><button type="button" class="primary" id="f_sched">Schedule ticked passes</button><span id="f_smsg"></span></div>
     </div>
@@ -3527,6 +3529,14 @@ function drawFound() {
     <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? (!FS && p.clash && p.clash.length ? clashCell(p) : `<span class="sub">${FS ? 'already taken on that station' : 'overlaps a scheduled pass'}</span> `) : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
     : '<tr><td colspan="8" class="empty">No passes found. Try more hours or a lower elevation.</td></tr>';
   document.querySelectorAll('#f_rows select.txs').forEach(sel => txFull(sel, false));
+  // all passes for one satellite: one choice of transmitter sets every row
+  const one = F.length > 1 && new Set(F.map(p => p.norad)).size === 1 ? F[0] : null;
+  $('f_txall').hidden = !one;
+  if (one) {
+    const picks = new Set(F.map(p => p.pick));
+    $('f_txallsel').innerHTML = (picks.size > 1 ? '<option value="">(mixed)</option>' : '')
+      + one.tx.map(t => `<option value="${esc(t.uuid)}" ${picks.size === 1 && picks.has(t.uuid) ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('');
+  }
   markClashes();
 }
 function grBadge(p, uuid) {   // only on your own station, with gr-satellites switched on
@@ -3548,9 +3558,16 @@ function markClashes() {
     $('cl_' + i).textContent = hit ? (ticked ? 'overlaps ' : 'would overlap ') + others.join(', ') : ''; });
   return bad;
 }
+$('f_txallsel').addEventListener('change', e => {
+  const v = e.target.value; if (!v) return;
+  (SS.found || []).forEach((p, i) => { p.pick = v; const sel = document.querySelector(`[data-tx="${i}"]`);
+    if (sel) { sel.value = v; txFull(sel, false); const g = $('gr_' + i); if (g) g.hidden = !grBadge(p, v); } });
+  const m = e.target.querySelector('option[value=""]'); if (m) m.remove();
+});
 $('f_rows').addEventListener('focusin', e => { if (e.target.classList.contains('txs')) txFull(e.target, true); });
 $('f_rows').addEventListener('focusout', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); });
-$('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value); }
+$('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; SS.found[i].pick = e.target.value; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value);
+    const ps = new Set(SS.found.map(p => p.pick)); if ($('f_txall').hidden === false) { if (ps.size === 1) $('f_txallsel').value = e.target.value; else if (!$('f_txallsel').querySelector('option[value=""]')) { $('f_txallsel').insertAdjacentHTML('afterbegin', '<option value="">(mixed)</option>'); $('f_txallsel').value = ''; } else $('f_txallsel').value = ''; } }
   if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.' : ''; } });
 // what's in the way on your own station, with Delete (as the station owner can on the SatNOGS site)
 function clashCell(p) {

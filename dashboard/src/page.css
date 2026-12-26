@@ -77,3 +77,4 @@ table{font-size:13px}th,td{padding:5px 6px}
 #passes tr.now{background:color-mix(in srgb,var(--warn) 14%,transparent)}
 }
 #askdlg{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink);padding:18px 20px;max-width:min(460px,92vw);box-shadow:0 10px 40px rgba(0,0,0,.35)}#askdlg::backdrop{background:rgba(0,0,0,.45)}#askmsg{margin:0 0 14px;white-space:pre-line}
+.txall{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 8px;font-weight:600}.txall select{width:auto;min-width:0;max-width:100%}
