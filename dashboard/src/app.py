@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.37.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -1278,6 +1278,25 @@ def sched_stations():
     return {"stations": rows, "me": me["owner"], "can_others": can, "favs_offline": gone}
 
 
+# What a transmitter is for, read from its SatNOGS DB mode and description. Used by Find passes
+# "Type" and shown on each pass. Rules in one place so a satellite that's missed is easy to add.
+TX_KINDS = ("sstv", "digi", "voice", "data", "cw")
+LIGHT_KINDS = ("sstv", "digi")          # few satellites: searched like a handful of picked ones
+
+
+def tx_kind(t):
+    d, m = str(t.get("desc") or t.get("description") or "").lower(), str(t.get("mode") or "").upper()
+    if m == "SSTV" or re.search(r"sstv|robot ?(36|72)|\bpd ?(50|90|120|160|180|240)\b|martin|scottie", d):
+        return "sstv"
+    if re.search(r"digi|aprs", d) and not re.search(r"voice", d) and m not in ("FM", "FMN", "SSB", "USB", "LSB", "CW"):
+        return "digi"
+    if m in ("FM", "FMN", "SSB", "USB", "LSB") or re.search(r"repeater|voice|transponder|linear", d):
+        return "voice"
+    if m == "CW":
+        return "cw"
+    return "data"
+
+
 def candidates(meta=None):
     """Satellites with an active transmitter in the station's antenna range and a TLE."""
     other = meta is not None
@@ -1306,6 +1325,7 @@ def candidates(meta=None):
         s["tx"].append({"uuid": x["uuid"], "desc": ("frequency violator · " if fv else "") + (x.get("description") or ""),
                         "mode": x.get("mode") or "", "freq": round(f / 1e6, 3), "fv": fv,
                         "gr": gr_tx_ok(n, f / 1e6, x.get("mode"))})
+        s["tx"][-1]["kind"] = tx_kind(x)
     return meta, sats
 
 
@@ -1405,11 +1425,14 @@ def obs_brief(o):
 NET_AHEAD = 48 * 3600
 
 
-def compute_passes(hours, min_el, norads=None, target=None):
-    """Passes for this station, or for another station `target` (a green_stations() entry)."""
+def compute_passes(hours, min_el, norads=None, target=None, kind=None):
+    """Passes for this station, or for another station `target` (a green_stations() entry).
+    With `kind`, only satellites with a transmitter of that type (see tx_kind)."""
     meta, sats = candidates(target)
     if norads is not None:
         sats = {n: s for n, s in sats.items() if n in norads}
+    if kind:
+        sats = {n: s for n, s in sats.items() if any(t.get("kind") == kind for t in s["tx"])}
     obs = _observer(meta["lat"], meta["lon"], meta["alt"])
     now = time.time()
     t0, t1 = now + 10 * 60, now + hours * 3600
@@ -1698,18 +1721,22 @@ def pretick(found, pr, limit=PRETICK_MAX):
     return chosen
 
 
-def manual_find(hours, min_el, prio_only, target=None, only=None):
+def manual_find(hours, min_el, prio_only, target=None, only=None, kind=None):
     def job():
         cfg = sched_cfg()
         norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
         if only:
             norads = set(only) if norads is None else norads & set(only)
-        found = compute_passes(hours, min_el, norads, target)
+        found = compute_passes(hours, min_el, norads, target, kind)
         pr = {p["norad"]: p for p in cfg["priorities"]}
         gr_on = gr_on_for(target)
         for p in found:
             p["prio"] = pr.get(p["norad"], {}).get("prio", 0)
-            p["pick"] = choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
+            if kind:                           # the transmitter of the type asked for, GR one first
+                of = [t for t in p["tx"] if t.get("kind") == kind]
+                p["pick"] = choose_tx(of, pr.get(p["norad"]), gr_on) if of else choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
+            else:
+                p["pick"] = choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
             p["preselect"] = False
         if target:                             # someone else's station: suggest, you confirm
             for p in pretick(found, pr):
@@ -3050,24 +3077,28 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/sched/find":
                 try:
                     only = [int(n) for n in (body.get("only") or [])][:10]
-                    # a few chosen satellites can be looked up further ahead
-                    hours = max(1, min(48 if only else 24, int(body.get("hours", 12))))
+                    kind = body.get("kind") or None
+                    if kind is not None and kind not in TX_KINDS:
+                        raise ValueError
+                    light = bool(only) or kind in LIGHT_KINDS
+                    # a few chosen satellites (or a short type list) can be looked up further ahead
+                    hours = max(1, min(48 if light else 24, int(body.get("hours", 12))))
                     min_el = max(0, min(90, int(body.get("min_el", 20))))
                     other = int(body.get("station") or 0)
                 except (TypeError, ValueError):
                     return self.send(400, {"error": "bad request"})
                 # A search for a few picked satellites is light (a handful of orbits), so it may run
                 # during a pass; a full search of every satellite still waits when the guard is on.
-                why = None if only else sched_guard()
+                why = None if light else sched_guard()
                 if why:
-                    return self.send(409, {"error": why + " (Searching for up to 10 picked satellites works during a pass.)"})
+                    return self.send(409, {"error": why + " (Searching for up to 10 picked satellites, or the SSTV or APRS / digipeater type, works during a pass.)"})
                 target = None
                 if other and str(other) != str(station_id()):
                     try:
                         target = other_station(other)
                     except Exception as e:
                         return self.send(409, {"error": str(e)[:300]})
-                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only):
+                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only, kind):
                     return self.send(409, {"error": "Already working on something; try again in a moment."})
                 return self.send(200, {"ok": True})
             items = []

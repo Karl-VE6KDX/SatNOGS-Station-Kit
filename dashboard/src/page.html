@@ -5,7 +5,7 @@
 <style>/*@@CSS@@*/</style></head><body>
 <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
 <button id="refresh" type="button">Refresh</button><button id="theme" type="button" title="Colours: follow this device, always dark, or always light"></button>
-<nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
+<nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_res" class="tab">Results</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
 <div id="stale" class="stale" hidden></div>
 <div id="updnote" class="stale" hidden></div>
 <div id="satnote" class="stale" hidden></div>
@@ -14,15 +14,17 @@
 <section class="card usecard"><div class="hrow"><h2>Who uses this station</h2><div class="seg" id="useseg"><button type="button" data-p="week">Week</button><button type="button" data-p="month">Month</button><button type="button" data-p="year">Year</button></div></div><div id="usage" class="empty">Loading…</div></section></div>
 <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
 <section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
-<details class="card wide fold" id="f_pics"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
-<details class="card wide fold" id="f_digi" hidden><summary><h2>Digipeater traffic</h2><span class="sub small" id="diginote"></span><span class="chev">&#9662;</span></summary>
+<details class="card wide fold" id="f_passes" data-open="1"><summary><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="passes" style="margin-top:10px"></div></details>
+</main>
+<main id="res" hidden>
+<details class="card wide fold" id="f_history" data-open="1"><summary><h2>Grade history</h2><span class="sub small" id="tograde"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="history" style="margin-top:10px"></div></details>
+<details class="card wide fold" id="f_pics" data-open="1"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
+<details class="card wide fold" id="f_digi" data-open="1" hidden><summary><h2>Digipeater traffic</h2><span class="sub small" id="diginote"></span><span class="chev">&#9662;</span></summary>
 <div style="margin-top:10px"><div class="hrow"><div class="seg" id="digiseg"><button type="button" data-d="1">24 h</button><button type="button" data-d="7">7 days</button><button type="button" data-d="30">30 days</button></div>
 <label class="chk small" style="margin:0"><input type="checkbox" id="digibeac"> Show satellite beacons</label></div>
 <div id="digimap" hidden></div><p class="sub small" id="digimapnote" hidden></p>
 <div class="scroll" id="digilist"></div></div></details>
-<details class="card wide fold" id="f_passes" data-open="1"><summary><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="passes" style="margin-top:10px"></div></details>
-<details class="card wide fold" id="f_history" data-open="1"><summary><h2>Grade history</h2><span class="sub small" id="tograde"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="history" style="margin-top:10px"></div></details>
-<details class="card wide fold" id="f_bysat"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
+<details class="card wide fold" id="f_bysat" data-open="1"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
 </main>
 <section id="sched" hidden>
   <div id="s_login" class="card narrow" hidden>
@@ -33,6 +35,7 @@
   <div id="s_main" hidden>
     <div id="s_warn" class="stale" hidden></div>
     <div class="grid2">
+      <div class="col">
       <div class="card">
         <h2>Automatic hourly scheduling</h2>
         <label class="chk"><input type="checkbox" id="s_auto"> Every hour, fill free time with satellites from my priority list</label>
@@ -43,6 +46,8 @@
         <p class="sub small">Short look-aheads leave the later hours free for other SatNOGS users. Passes already scheduled are never overlapped. It never runs during an observation.</p>
         <button type="button" class="primary" id="s_saveauto">Save</button> <span id="s_automsg" class="sub"></span>
         <p class="sub small" id="s_autostate"></p>
+      </div>
+      <div class="card logcard"><h2>Scheduler log</h2><div id="s_log" class="sub small"></div></div>
       </div>
       <div class="card">
         <h2>Find passes to schedule</h2>
@@ -61,6 +66,7 @@
           <div class="satpick"><span id="f_tags"></span><input id="f_sat" placeholder="Type a name, call sign or NORAD number" autocomplete="off"></div>
           <div id="f_sres" class="sres" hidden></div>
         </label>
+        <label>Type <small class="sub">(what the transmitter is for)</small><select id="f_kind"><option value="">All transmitters</option><option value="sstv">SSTV pictures</option><option value="digi">APRS / digipeaters</option><option value="voice">Voice repeaters (FM, linear)</option><option value="data">Telemetry / data</option><option value="cw">CW beacons</option></select></label>
         <label class="chk"><input type="checkbox" id="f_prio"> Only satellites in my priority list</label>
         <label class="chk"><input type="checkbox" id="f_guard"> Wait while this station is recording <small id="f_guardhint"></small></label>
         <p class="sub small" id="f_hint">Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.</p>
@@ -93,7 +99,6 @@
       <p class="sub small">Scheduled from this dashboard, from the last 3 days and upcoming. Your station-side grader only sees your own stations, so vet these on the SatNOGS site.</p>
       <div class="scroll"><table><thead><tr><th>Time</th><th>Station</th><th>Satellite</th><th>Status</th><th>Obs</th></tr></thead><tbody id="o_rows"></tbody></table></div>
     </div>
-    <div class="card"><h2>Scheduler log</h2><div id="s_log" class="sub small"></div></div>
   </div>
 </section>
 <section id="settings" hidden>
