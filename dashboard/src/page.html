@@ -1,9 +1,10 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#f6f4f1" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#120d0b" media="(prefers-color-scheme: dark)">
 <title>SatNOGS station</title>
+<script id="themeinit">try{var t=localStorage.getItem("dash_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>/*@@CSS@@*/</style></head><body>
 <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
-<button id="refresh" type="button">Refresh</button>
+<button id="refresh" type="button">Refresh</button><button id="theme" type="button" title="Colours: follow this device, always dark, or always light"></button>
 <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
 <div id="stale" class="stale" hidden></div>
 <div id="updnote" class="stale" hidden></div>
@@ -14,6 +15,11 @@
 <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
 <section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
 <details class="card wide fold" id="f_pics"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
+<details class="card wide fold" id="f_digi" hidden><summary><h2>Digipeater traffic</h2><span class="sub small" id="diginote"></span><span class="chev">&#9662;</span></summary>
+<div style="margin-top:10px"><div class="hrow"><div class="seg" id="digiseg"><button type="button" data-d="1">24 h</button><button type="button" data-d="7">7 days</button><button type="button" data-d="30">30 days</button></div>
+<label class="chk small" style="margin:0"><input type="checkbox" id="digibeac"> Show satellite beacons</label></div>
+<div id="digimap" hidden></div><p class="sub small" id="digimapnote" hidden></p>
+<div class="scroll" id="digilist"></div></div></details>
 <details class="card wide fold" id="f_passes" data-open="1"><summary><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="passes" style="margin-top:10px"></div></details>
 <details class="card wide fold" id="f_history" data-open="1"><summary><h2>Grade history</h2><span class="sub small" id="tograde"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="history" style="margin-top:10px"></div></details>
 <details class="card wide fold" id="f_bysat"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
@@ -138,6 +144,14 @@
         <div class="bar2"><button type="button" class="primary" id="sv_save">Save</button><button type="button" id="sv_reset">Default list</button><span id="sv_msg" class="small"></span></div>
         <div id="sv_log" class="sub small"></div>
       </div>
+    </div>
+    <div class="card" id="dg_card"><h2>Digipeater traffic</h2>
+      <p class="sub small">Shows the APRS and AX.25 packets this station hears through satellite digipeaters (ISS on 145.825, ERMINAZ-2U on 435.900 and about 25 more, read from SatNOGS DB): who was heard, their path, position on a map, messages. The grader keeps each pass's frames; the last week's passes come from SatNOGS.</p>
+      <p class="bad small" id="dg_none" hidden></p>
+      <label class="chk"><input type="checkbox" id="dg_on"> Show digipeater traffic on the dashboard</label>
+      <label class="chk"><input type="checkbox" id="dg_mqtt"> Also send each new packet to MQTT <small class="sub" id="dg_mqhint"></small></label>
+      <label>MQTT topic <small class="sub">(leave empty for the default)</small><input id="dg_topic" autocomplete="off"></label>
+      <div class="bar2"><button type="button" class="primary" id="dg_save">Save</button><span id="dg_msg" class="small"></span></div>
     </div>
     <div class="card" id="rt_card"><h2>Rotator test</h2>
       <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one. Locked during passes and for 10 minutes before one.</p>

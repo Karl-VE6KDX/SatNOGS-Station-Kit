@@ -54,7 +54,7 @@ if [ -n "$REMOVE" ]; then
 	fi
 	if [ -f "$UNIT_DIR/satnogs-grade-publisher.service" ]; then
 		systemctl disable --now satnogs-grade-publisher >/dev/null 2>&1 || true
-		rm -f "$UNIT_DIR/satnogs-grade-publisher.service" "$BIN_DIR/grade_watcher.py" "$NF/grade_obs.py" "$NF/kit_sstv.py" /var/lib/satnogs-grader/sstv.json
+		rm -f "$UNIT_DIR/satnogs-grade-publisher.service" "$BIN_DIR/grade_watcher.py" "$NF/grade_obs.py" "$NF/kit_sstv.py" /var/lib/satnogs-grader/sstv.json /var/lib/satnogs-grader/digi.json
 		systemctl daemon-reload
 		ok "grader removed (past grades kept in $NF/grades)"
 	fi

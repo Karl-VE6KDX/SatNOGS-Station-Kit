@@ -37,7 +37,7 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
-KIT_VERSION = "2026.35.2"   # SatNOGS Station Kit version
+KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -54,6 +54,20 @@ SSTV_SCRIPT = os.getenv("SSTV_SCRIPT", "/opt/satnogs-non-free/kit_sstv.py")     
 NF_HOST = os.getenv("NF_HOST", "/var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free")
 AUDIO_GLOB = os.getenv("AUDIO_GLOB", "/tmp/.satnogs/data/satnogs_*.ogg")
 AUDIO_RE = re.compile(r"^satnogs_(\d+)_[A-Za-z0-9._-]*\.ogg$")
+# Digipeater traffic: switched on from the dashboard, which writes DIGI_CONF and decodes the frames.
+DIGI_CONF = os.getenv("DIGI_CONF", "/var/lib/satnogs-grader/digi.json")
+FRAME_GLOB = os.getenv("FRAME_GLOB", "/tmp/.satnogs/data/data_*")
+FRAME_DIR = os.getenv("FRAME_KEEP_DIR", "/var/lib/satnogs-grader/frames")
+FRAME_N = int(os.getenv("FRAME_KEEP", "6000"))
+FRAME_RE = re.compile(r"^data_(\d+)_[A-Za-z0-9._-]+$")
+FRAME_PY = ("import base64,json,sys\n"
+            "out={}\n"
+            "for p in sys.argv[1:]:\n"
+            " try:\n"
+            "  out[p]=base64.b64encode(open(p,'rb').read(65536)).decode()\n"
+            " except OSError:\n"
+            "  pass\n"
+            "print(json.dumps(out))")
 SENT = os.path.join(GRADES_DIR, "sent")
 ID_RE = re.compile(r"waterfall_(\d+)_")
 
@@ -245,6 +259,39 @@ def sstv_collect(seen):
             say("couldn't keep SSTV picture %s: %r" % (f, e))
 
 
+def digi_on():
+    try:
+        return bool(json.load(open(DIGI_CONF)).get("on"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def keep_frames(paths):
+    """Copy decoded frames (small data_<obs>_<time> files, not pictures) out of the container in
+    one go, for the dashboard's Digipeater traffic card. Keeps the newest FRAME_N."""
+    import base64
+    want = [p for p in paths if FRAME_RE.match(os.path.basename(p)) and not PIC_RE.match(os.path.basename(p))
+            and not os.path.exists(os.path.join(FRAME_DIR, os.path.basename(p)))]
+    if not want:
+        return
+    os.makedirs(FRAME_DIR, exist_ok=True)
+    for i in range(0, len(want), 100):
+        r = dexec(["python3", "-c", FRAME_PY] + want[i:i + 100], timeout=60)
+        try:
+            got = json.loads(r.stdout or "{}")
+        except ValueError:
+            say("couldn't read frames: %s" % (r.stderr or "").strip()[-200:])
+            return
+        for p, b64 in got.items():
+            name = os.path.basename(p)
+            if FRAME_RE.match(name):
+                with open(os.path.join(FRAME_DIR, name), "wb") as f:
+                    f.write(base64.b64decode(b64))
+    names = sorted(os.listdir(FRAME_DIR), key=lambda f: os.path.getmtime(os.path.join(FRAME_DIR, f)), reverse=True)
+    for f in names[FRAME_N:]:
+        os.remove(os.path.join(FRAME_DIR, f))
+
+
 def main():
     os.makedirs(SENT, exist_ok=True)
     note(last_err=None, err_at=None, watcher_version=KIT_VERSION)   # settings may have changed: start clean
@@ -255,6 +302,7 @@ def main():
     graded = set()      # paths already handled this run
     pic_size, pic_done = {}, set()
     ogg_size, ogg_done, sstv_seen = {}, set(), set()
+    frame_seen = {}
     while True:
         try:
             current = list_waterfalls()
@@ -302,6 +350,12 @@ def main():
                 ogg_size = oggs
                 ogg_done &= set(oggs)
                 sstv_collect(sstv_seen)
+            if digi_on():
+                fr = list_waterfalls(FRAME_GLOB)
+                ready = [p for p, n in fr.items() if n > 0 and frame_seen.get(p) == n]   # same size on two polls
+                frame_seen = fr
+                if ready:
+                    keep_frames(ready)
         except subprocess.TimeoutExpired:
             say("docker exec timed out")
         except Exception as e:
