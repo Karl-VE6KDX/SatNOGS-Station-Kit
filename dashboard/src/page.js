@@ -207,10 +207,74 @@ function renderPics() {
 }
 // folding cards: Upcoming passes and Grade history start open, Pictures and Signal % closed;
 // after that each browser remembers how you left them
-['f_passes', 'f_history', 'f_pics', 'f_bysat'].forEach(id => { const d = $(id);
+['f_passes', 'f_history', 'f_pics', 'f_bysat', 'f_digi'].forEach(id => { const d = $(id);
   let v = null; try { v = localStorage.getItem('dash_' + id); } catch (e) {}
   d.open = v === null ? d.dataset.open === '1' : v === '1';
-  d.addEventListener('toggle', () => { try { localStorage.setItem('dash_' + id, d.open ? '1' : '0'); } catch (e) {} if (id === 'f_pics') renderPics(); }); });
+  d.addEventListener('toggle', () => { try { localStorage.setItem('dash_' + id, d.open ? '1' : '0'); } catch (e) {} if (id === 'f_pics') renderPics(); if (id === 'f_digi' && d.open) renderDigi(); }); });
+// ---------- digipeater traffic (APRS / AX.25 heard through satellites) ----------
+let DG = null, DGD = 7, MAP = null, MAPL = null, MARK = {};
+try { DGD = +localStorage.getItem('dash_digidays') || 7; } catch (e) {}
+async function loadDigi() {
+  try { DG = await (await fetch('/api/digi?days=30&beacons=1', {cache: 'no-store'})).json(); } catch (e) { return; }
+  $('f_digi').hidden = !DG.on; if (DG.on) renderDigi();
+}
+function digiPk() { const cut = Date.now() / 1000 - DGD * 86400; return (DG.packets || []).filter(p => p.t >= cut && ($('digibeac').checked || !p.own)); }
+function digiWhat(p) {
+  if (p.kind === 'msg') return `<span class="kind msg">MSG</span>to <b>${esc(p.to)}</b>: ${esc(p.text)}`;
+  if (p.kind === 'pos') return `<span class="kind pos">POS</span>${esc(p.grid)}${p.km != null ? ' · ' + esc(p.km) + ' km' : ''}${p.object ? ' · object ' + esc(p.object) : ''}${p.text ? ' · ' + esc(p.text) : ''}`;
+  if (p.kind === 'status') return `<span class="kind">STATUS</span>${esc(p.text)}`;
+  if (p.kind === 'ack') return `<span class="kind">ACK</span>to ${esc(p.to)}`;
+  return esc(p.text || '');
+}
+function renderDigi() {
+  if (!DG) return;
+  [...$('digiseg').children].forEach(b => b.classList.toggle('on', +b.dataset.d === DGD));
+  const P = digiPk(), users = new Set(P.filter(p => !p.own).map(p => p.src)), sats = new Set(P.map(p => p.sat || p.norad));
+  const span = DGD === 1 ? '24 h' : DGD + ' days';
+  $('diginote').textContent = P.length ? `${users.size} station${users.size === 1 ? '' : 's'} via ${sats.size} satellite${sats.size === 1 ? '' : 's'} · last ${span}` : `nothing heard in the last ${span}`;
+  if (!$('f_digi').open) return;
+  $('digilist').innerHTML = P.length ? '<table><thead><tr><th>Time</th><th>Satellite</th><th>From</th><th>Path</th><th>Heard</th></tr></thead><tbody>'
+    + P.slice(0, 400).map((p, i) => `<tr data-k="${i}" class="${p.own ? 'own' : ''}"><td class="t">${esc(fmtT(p.t * 1000))}</td><td>${esc(p.sat || '#' + p.norad)}</td>`
+      + `<td class="call"><a href="https://aprs.fi/#!call=a%2F${encodeURIComponent(p.src)}" target="_blank" rel="noopener">${esc(p.src)}</a>${p.own ? ' <span class="sub small">(satellite)</span>' : ''}</td>`
+      + `<td class="path">${esc([p.dst].concat(p.path || []).join(','))}</td><td>${digiWhat(p)}</td></tr>`).join('') + '</tbody></table>'
+    : `<span class="empty">No packets in the last ${span}. Schedule passes of a digipeater satellite (ISS APRS 145.825, ERMINAZ-2U 435.900…) on its digipeater transmitter.</span>`;
+  digiMap(P);
+}
+$('digiseg').addEventListener('click', e => { const d = +e.target.dataset.d; if (!d) return; DGD = d; try { localStorage.setItem('dash_digidays', d); } catch (x) {} renderDigi(); });
+$('digibeac').addEventListener('change', renderDigi);
+$('digilist').addEventListener('click', e => { const tr = e.target.closest('tr[data-k]'); if (!tr || e.target.tagName === 'A') return;
+  const p = digiPk()[+tr.dataset.k]; if (MAP && p && p.lat != null) { MAP.setView([p.lat, p.lon], Math.max(MAP.getZoom(), 6)); const m = MARK[p.src]; if (m) m.openPopup(); } });
+let LEAFLET = null;
+function leaflet() {   // the map library loads only when this card is opened with positions to show
+  if (LEAFLET) return LEAFLET;
+  LEAFLET = new Promise((res, rej) => {
+    const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css';
+    css.integrity = 'sha512-Zcn6bjR/8RZbLEpLIeOwNtzREBAJnUKESxces60Mpoj+2okopSAcSUIUOseddDm0cxnGQzxIR7vJgsLZbdLE3w=='; css.crossOrigin = 'anonymous'; document.head.appendChild(css);
+    const js = document.createElement('script'); js.src = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js';
+    js.integrity = 'sha512-BwHfrr4c9kmRkLw6iXFdzcdWV/PGkVgiIyIWLLlTSXzWQzxuSg4DiQUCpauz/EWjgk5TYQqX/kvn9pG1NpYfqg=='; js.crossOrigin = 'anonymous';
+    js.onload = () => res(window.L); js.onerror = () => { LEAFLET = null; rej(); }; document.head.appendChild(js);
+  });
+  return LEAFLET;
+}
+async function digiMap(P) {
+  const pos = {}; P.filter(p => p.lat != null).forEach(p => { if (!pos[p.src] || pos[p.src].t < p.t) pos[p.src] = p; });
+  const list = Object.values(pos);
+  $('digimap').hidden = !list.length; $('digimapnote').hidden = true;
+  if (!list.length) return;
+  let L; try { L = await leaflet(); } catch (e) { $('digimap').hidden = true; $('digimapnote').hidden = false; $('digimapnote').textContent = 'The map needs internet access in this browser (it loads from cdnjs and OpenStreetMap).'; return; }
+  if (!MAP) {
+    MAP = L.map('digimap', {worldCopyJump: true});
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 12, attribution: '&copy; OpenStreetMap contributors'}).addTo(MAP);
+    MAPL = L.layerGroup().addTo(MAP);
+  }
+  MAPL.clearLayers(); MARK = {};
+  const acc = getComputedStyle(document.documentElement).getPropertyValue('--acc').trim() || '#ff4a1c', b = [];
+  if (DG.me) { L.circleMarker(DG.me, {radius: 7, color: '#fff', weight: 2, fillColor: '#111', fillOpacity: 1}).bindPopup('This station').addTo(MAPL); b.push(DG.me); }
+  list.forEach(p => { const m = L.circleMarker([p.lat, p.lon], {radius: 6, color: p.own ? '#888' : acc, weight: 2, fillOpacity: .6})
+    .bindPopup(`<b>${esc(p.src)}</b> via ${esc(p.sat || '')}<br>${esc(fmtT(p.t * 1000))}<br>${esc(p.grid)}${p.km != null ? ' · ' + esc(p.km) + ' km' : ''}${p.text ? '<br>' + esc(p.text) : ''}`).addTo(MAPL);
+    MARK[p.src] = m; b.push([p.lat, p.lon]); });
+  setTimeout(() => { MAP.invalidateSize(); if (b.length > 1) MAP.fitBounds(b, {padding: [24, 24], maxZoom: 7}); else MAP.setView(b[0], 5); }, 50);
+}
 // ---------- last pass waterfall (the picture the grader kept) ----------
 const obsUrl = g => g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/');
 let WFK = new Set(), WFsel = null, WFshown = null, WFG = null;
@@ -307,6 +371,13 @@ async function load() {
   catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
 }
 $('refresh').addEventListener('click', load);
+// colours: Auto follows the device's Light/Dark setting; Dark or Light is remembered per browser
+function themeShow() { const t = document.documentElement.dataset.theme || 'auto'; $('theme').textContent = {auto: '◐ Auto', dark: '● Dark', light: '○ Light'}[t];
+  const m = document.querySelectorAll('meta[name=theme-color]'); if (t !== 'auto') m.forEach(x => x.content = t === 'dark' ? '#120d0b' : '#f6f4f1'); }
+$('theme').addEventListener('click', () => { const order = ['auto', 'dark', 'light'], cur = document.documentElement.dataset.theme || 'auto', nx = order[(order.indexOf(cur) + 1) % 3];
+  if (nx === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = nx;
+  try { localStorage.setItem('dash_theme', nx); } catch (e) {} themeShow(); if (MAP) MAP.invalidateSize(); });
+themeShow();
 
 // ---------- settings ----------
 // The page's own yes/no box. Browser confirm() pop-ups can be switched off ("don't let this page
@@ -342,7 +413,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor();
+  openMqtt(); openSstv(); openRotor(); openDigi();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -418,6 +489,21 @@ $('sv_save').addEventListener('click', async () => {
   if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
   $('sv_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('sv_msg').textContent = r.j.msg || r.j.error || '';
   if (r.ok) { const m = $('sv_msg').textContent; await openSstv(); $('sv_msg').textContent = m; $('sv_msg').className = 'small ok'; }
+});
+// ---------- digipeater traffic settings ----------
+async function openDigi() {
+  const r = await fetch('/api/digi/config', {cache: 'no-store'}); if (!r.ok) return;
+  const c = await r.json();
+  $('dg_none').hidden = c.grader; $('dg_none').textContent = c.grader ? '' : 'Without the station-side grader only passes from SatNOGS (the last week) are shown; the grader keeps every pass\'s frames.';
+  $('dg_on').checked = c.on; $('dg_mqtt').checked = c.mqtt; $('dg_topic').value = c.topic; $('dg_topic').placeholder = c.default_topic;
+  $('dg_mqhint').textContent = c.mqtt_host ? `(broker ${c.mqtt_host}, set under Grade publishing)` : '(set up the broker under Grade publishing first)';
+}
+$('dg_save').addEventListener('click', async () => {
+  $('dg_msg').className = 'small sub'; $('dg_msg').textContent = 'Saving…';
+  const r = await post('/api/digi/config', {on: $('dg_on').checked, mqtt: $('dg_mqtt').checked, topic: $('dg_topic').value.trim()});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('dg_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('dg_msg').textContent = r.j.msg || r.j.error || '';
+  if (r.ok) loadDigi();
 });
 // ---------- rotator test ----------
 let RT_POLL = null;
@@ -856,4 +942,4 @@ async function loadOthers() {
     <td>${o.id ? `<a href="https://network.satnogs.org/observations/${esc(o.id)}/" target="_blank" rel="noopener">${esc(o.id)}</a>` : ''}</td></tr>`).join('');
 }
 
-load(); setInterval(load, 60000); loadUsage(); setInterval(loadUsage, 300000); loadPics(); setInterval(loadPics, 120000); setInterval(() => data && renderPasses(), 30000);
+load(); setInterval(load, 60000); loadUsage(); setInterval(loadUsage, 300000); loadPics(); setInterval(loadPics, 120000); loadDigi(); setInterval(loadDigi, 180000); setInterval(() => data && renderPasses(), 30000);

@@ -256,6 +256,56 @@ class Sstv(unittest.TestCase):
         self.assertEqual(self.k.decode_file(f)[0], [])
 
 
+def ax25_frame(dst, src, path, info):
+    """Build an AX.25 UI frame (as SatNOGS's decoders hand it over: no flags, no checksum)."""
+    def addr(c, last, h=False):
+        call, _, ssid = c.rstrip("*").partition("-")
+        b = bytes((ord(ch) << 1) for ch in call.ljust(6))
+        return b + bytes([0x60 | (int(ssid or 0) << 1) | (0x80 if h or c.endswith("*") else 0) | (1 if last else 0)])
+    calls = [dst, src] + path
+    return b"".join(addr(c, i == len(calls) - 1) for i, c in enumerate(calls)) + b"\x03\xf0" + info.encode("latin-1")
+
+
+class Digipeater(unittest.TestCase):
+    """AX.25 and APRS decoding for the Digipeater traffic card (cross-checked against aprslib)."""
+
+    def test_position_via_iss(self):
+        f = ax25_frame("APRS", "VE6KDX-7", ["ARISS*"], "!5353.40N/11317.94W>Hello from Plamondon")
+        p = dash.decode_frame(f, 15, 1700000000, 25544, "ISS")
+        self.assertEqual((p["src"], p["path"], p["kind"]), ("VE6KDX-7", ["ARISS*"], "pos"))
+        self.assertAlmostEqual(p["lat"], 53.89, 3)
+        self.assertAlmostEqual(p["lon"], -113.299, 3)
+        self.assertEqual(p["grid"], "DO33iv")
+        self.assertFalse(p["own"])
+
+    def test_mic_e_and_message(self):
+        a = dash.aprs("T2TQ5U", "`c.l+@&'/'\"G:}".encode())
+        self.assertAlmostEqual(a["lat"], 42.6925, 3)
+        self.assertAlmostEqual(a["lon"], -71.3133, 3)
+        m = dash.aprs("APRS", b":VE6KDX-1 :Hello from space{001")
+        self.assertEqual((m["kind"], m["to"], m["text"]), ("msg", "VE6KDX-1", "Hello from space"))
+
+    def test_compressed_and_json_frame(self):
+        self.assertAlmostEqual(dash.aprs("APRS", b"!/5L!!<*e7>7P[")["lon"], -72.75, 3)
+        import base64
+        raw = json.dumps({"pdu": base64.b64encode(ax25_frame("CQ", "DP0PQA", [], ">beacon")).decode()}).encode()
+        dash.catalog["names"]["101098"] = ["ERMINAZ-2U", ["DP0PQA"]]
+        p = dash.decode_frame(raw, 16, 1700000000, 101098, "ERMINAZ-2U")
+        self.assertTrue(p["own"])                                          # the satellite's own beacon
+
+    def test_not_ax25(self):
+        self.assertIsNone(dash.ax25(b"\x00\x01telemetry that isn't AX.25"))
+
+    def test_only_digipeater_satellites_and_no_duplicates(self):
+        dash.digi["packets"], dash.digi["seen"] = [], []
+        f = ax25_frame("APRS", "N0CALL", ["ARISS*"], ">hi")
+        frames = [("a", f, 1, 100, (25544, "ISS")), ("b", f, 1, 101, (25544, "ISS")),     # same packet twice
+                  ("c", f, 2, 102, (43017, "Some telemetry satellite"))]
+        new = dash.digi_add(frames)
+        self.assertEqual([p["obs"] for p in new], [1])
+        self.assertEqual(dash.digi_add(frames), [])                       # files already read
+
+
 class DeletePass(unittest.TestCase):
     """Deleting a pass that's in the way: only future observations on this station."""
 

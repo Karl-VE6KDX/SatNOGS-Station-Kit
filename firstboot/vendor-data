@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.35.2"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -298,6 +298,13 @@ bootcmd:
                        and PIC_EXT.search(str(d.get("payload_demod")))]
                 if img:
                     usage["pics"][str(o["id"])] = {"t": int(a), "sat": (sat_name(o) or "")[:60], "who": str(o.get("observer") or "")[:40], "img": img[:12]}
+                if o.get("norad_cat_id") in digi["norads"] and b > now - 7 * 86400 and digi_conf()["on"]:
+                    fr = [d.get("payload_demod") for d in (o.get("demoddata") or [])
+                          if isinstance(d, dict) and str(d.get("payload_demod") or "").startswith(PIC_HOST + "/")
+                          and not PIC_EXT.search(str(d.get("payload_demod")))]
+                    if fr:
+                        usage.setdefault("frames", {})[str(o["id"])] = {"t": int(a), "urls": fr[:300],
+                                                                        "norad": o.get("norad_cat_id"), "sat": (sat_name(o) or "")[:60]}
         return oldest
 
 
@@ -1879,6 +1886,418 @@ bootcmd:
         return c
 
 
+    # ---------- digipeater traffic: AX.25 / APRS packets relayed by satellites ----------
+    # The grader copies each pass's decoded frames (data_<obs>_<time> files) out of the SatNOGS
+    # client while this is on; passes from the last week also come from SatNOGS (the frame files
+    # of observations the history collector already reads). Packets from satellites with a
+    # digipeater are decoded here and kept for 30 days.
+    FRAMES = os.environ.get("DASH_FRAMES", "/var/lib/satnogs-grader/frames")
+    DIGI_CONF = os.environ.get("DASH_DIGI_CONF", "/var/lib/satnogs-grader/digi.json")
+    DIGI_FILE = STATE + "/digi.json"
+    DIGI_DAYS, DIGI_MAX = 30, 4000
+    # Satellites with an active digipeater/APRS transmitter in SatNOGS DB (December 2026); refreshed
+    # from SatNOGS DB's transmitter list once a day when the DB token is set.
+    DIGI_DEFAULT = {25544, 26931, 32791, 35933, 40908, 40931, 48274, 59112, 60237, 62391, 62394, 66778,
+                    67683, 69916, 69935, 98209, 98236, 98266, 98272, 98526, 98600, 98707, 99914, 101095,
+                    101098, 101101}
+    OWN_CALLS = {25544: {"RS0ISS", "NA1SS", "OR4ISS", "DP0ISS", "IR0ISS", "ARISS"}}
+    digi = {"packets": [], "seen": [], "norads": set(DIGI_DEFAULT), "norads_at": 0, "urls": {}, "err": None, "at": 0}
+    digi_lock = threading.Lock()
+
+
+    def digi_conf():
+        try:
+            c = json.load(open(DIGI_CONF))
+            if isinstance(c, dict):
+                return {"on": bool(c.get("on")), "mqtt": bool(c.get("mqtt")), "topic": str(c.get("topic") or "")}
+        except (OSError, ValueError):
+            pass
+        return {"on": False, "mqtt": False, "topic": ""}
+
+
+    def save_digi_conf(body):
+        topic = str(body.get("topic") or "").strip()
+        if topic and (not re.fullmatch(r"[A-Za-z0-9/_.-]{1,100}", topic) or "//" in topic or topic.startswith("/")):
+            raise ValueError("Topic: letters, digits and / _ . - only, like satnogs/2009/digi")
+        c = {"on": bool(body.get("on")), "mqtt": bool(body.get("mqtt")), "topic": topic}
+        os.makedirs(os.path.dirname(DIGI_CONF), exist_ok=True)
+        tmp = DIGI_CONF + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(c, f)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, DIGI_CONF)
+        return c
+
+
+    def ax25(b):
+        """AX.25 UI frame -> {dst, src, path, info} or None. Path entries end in * once digipeated."""
+        addrs, i, last = [], 0, False
+        while i + 7 <= len(b) and len(addrs) < 10:
+            a = b[i:i + 7]
+            if any(c & 1 for c in a[:6]):
+                return None
+            call = "".join(chr(c >> 1) for c in a[:6]).strip()
+            if not re.fullmatch(r"[A-Z0-9]{1,6}", call):
+                return None
+            ssid = (a[6] >> 1) & 15
+            addrs.append((call + ("-%d" % ssid if ssid else ""), bool(a[6] & 0x80)))
+            i += 7
+            if a[6] & 1:
+                last = True
+                break
+        if not last or len(addrs) < 2 or i + 2 > len(b) or b[i] != 0x03:
+            return None
+        return {"dst": addrs[0][0], "src": addrs[1][0], "path": [c + ("*" if h else "") for c, h in addrs[2:]],
+                "info": bytes(b[i + 2:])}
+
+
+    def _b91(s):
+        v = 0
+        for ch in s:
+            v = v * 91 + ord(ch) - 33
+        return v
+
+
+    def _plain_pos(s):
+        m = re.match(r"(\d\d)([\d ]{2}\.[\d ]{2})([NS])(.)(\d{3})([\d ]{2}\.[\d ]{2})([EW])(.)", s)
+        if not m:
+            return None
+        lat = int(m.group(1)) + float(m.group(2).replace(" ", "0")) / 60
+        lon = int(m.group(5)) + float(m.group(6).replace(" ", "0")) / 60
+        return (-lat if m.group(3) == "S" else lat, -lon if m.group(7) == "W" else lon,
+                m.group(4) + m.group(8), s[m.end():])
+
+
+    def _comp_pos(s):
+        if len(s) < 13 or not (s[0] in "/\\" or "A" <= s[0] <= "Z" or "a" <= s[0] <= "j"):
+            return None
+        if not all(33 <= ord(c) <= 124 for c in s[1:9]):
+            return None
+        return (90 - _b91(s[1:5]) / 380926.0, -180 + _b91(s[5:9]) / 190463.0, s[0] + s[9], s[13:])
+
+
+    def _pos(s):
+        return _plain_pos(s) or _comp_pos(s)
+
+
+    def _mic_e(dst, info):
+        d = dst.split("-")[0]
+        if len(d) != 6 or len(info) < 9:
+            return None
+        digs = []
+        for c in d:
+            if "0" <= c <= "9":
+                digs.append(int(c))
+            elif "A" <= c <= "J":
+                digs.append(ord(c) - 65)
+            elif "P" <= c <= "Y":
+                digs.append(ord(c) - 80)
+            elif c in "KLZ":
+                digs.append(0)
+            else:
+                return None
+        lat = digs[0] * 10 + digs[1] + (digs[2] * 10 + digs[3] + (digs[4] * 10 + digs[5]) / 100) / 60
+        if not ("P" <= d[3] <= "Z"):
+            lat = -lat
+        deg = ord(info[1]) - 28 + (100 if "P" <= d[4] <= "Z" else 0)
+        if 180 <= deg <= 189:
+            deg -= 80
+        elif 190 <= deg <= 199:
+            deg -= 190
+        mins = ord(info[2]) - 28
+        if mins >= 60:
+            mins -= 60
+        lon = deg + (mins + (ord(info[3]) - 28) / 100) / 60
+        if "P" <= d[5] <= "Z":
+            lon = -lon
+        return lat, lon, info[8] + info[7], info[9:]
+
+
+    def aprs(dst, info):
+        """Decode the APRS part. Returns a dict with kind and whatever it carries."""
+        s = info.decode("latin-1", "replace").rstrip("\r\n")
+        t = s[:1]
+        out = {"kind": "other", "text": s[:200]}
+        p = None
+        if t in "!=":
+            p = _pos(s[1:])
+        elif t in "/@":
+            p = _pos(s[8:])
+        elif t == ";" and len(s) > 18:
+            out["object"] = s[1:10].strip()
+            p = _pos(s[18:])
+        elif t == ")":
+            m = re.match(r"\)([^!_]{3,9})[!_](.*)", s)
+            if m:
+                out["object"], p = m.group(1).strip(), _pos(m.group(2))
+        elif t in "`'":
+            p = _mic_e(dst, s)
+        elif t == ":" and len(s) >= 11 and s[10] == ":":
+            text = s[11:]
+            out.update(kind="msg", to=s[1:10].strip(), text=text.split("{")[0][:200])
+            if re.fullmatch(r"(ack|rej)\S*", text):
+                out["kind"] = "ack"
+            return out
+        elif t == ">":
+            out.update(kind="status", text=s[1:200])
+            return out
+        elif t == "}":
+            m = re.match(r"\}([A-Z0-9-]{1,9})>([A-Z0-9-]{1,9})[^:]*:(.*)", s, re.S)
+            if m:
+                inner = aprs(m.group(2), m.group(3).encode("latin-1", "replace"))
+                inner["via3"] = m.group(1)
+                return inner
+        if p and -90 <= p[0] <= 90 and -180 <= p[1] <= 180 and (p[0], p[1]) != (0, 0):
+            out.update(kind="pos", lat=round(p[0], 5), lon=round(p[1], 5), sym=p[2],
+                       text=re.sub(r"[\x00-\x1f\x7f]", "", p[3]).strip()[:200])
+        return out
+
+
+    def grid(lat, lon):
+        """Maidenhead locator, 6 characters."""
+        lon, lat = lon + 180, lat + 90
+        a = chr(65 + int(lon // 20)) + chr(65 + int(lat // 10))
+        b = str(int(lon % 20 // 2)) + str(int(lat % 10))
+        c = chr(97 + int(lon % 2 * 12)) + chr(97 + int(lat % 1 * 24))
+        return a + b + c
+
+
+    def km(lat1, lon1, lat2, lon2):
+        import math
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
+        return round(6371 * 2 * math.asin(min(1, math.sqrt(h))))
+
+
+    def frame_bytes(raw):
+        """A SatNOGS data file: JSON with a base64 'pdu', or the raw frame."""
+        try:
+            d = json.loads(raw.decode("utf-8"))
+            if isinstance(d, dict) and "pdu" in d:
+                import base64
+                return base64.b64decode(d["pdu"])
+        except (ValueError, UnicodeDecodeError):
+            pass
+        return raw
+
+
+    def own_calls(norad):
+        calls = set(OWN_CALLS.get(norad, ()))
+        c = catalog["names"].get(str(norad))
+        for a in (c[1] if c else []):
+            for tok in re.split(r"[\s,/;]+", str(a).upper()):
+                if re.fullmatch(r"[A-Z0-9]{1,2}[0-9][A-Z0-9]{1,4}", tok):
+                    calls.add(tok)
+        return calls
+
+
+    def decode_frame(raw, obs, t, norad, sat):
+        f = ax25(frame_bytes(raw))
+        if not f:
+            return None
+        a = aprs(f["dst"], f["info"])
+        p = {"obs": int(obs), "t": int(t), "norad": norad, "sat": sat, "src": f["src"], "dst": f["dst"],
+             "path": f["path"], **a}
+        p["own"] = f["src"].split("-")[0] in own_calls(norad)
+        if "lat" in p:
+            p["grid"] = grid(p["lat"], p["lon"])
+            v, _ = read_config()
+            try:
+                p["km"] = km(float(v.get("satnogs_station_lat")), float(v.get("satnogs_station_lon")), p["lat"], p["lon"])
+            except (TypeError, ValueError):
+                pass
+        return p
+
+
+    FRAME_RE = re.compile(r"^data_(\d+)_([A-Za-z0-9._-]+)$")
+    TS_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d)")
+
+
+    def frame_time(name, fallback):
+        m = TS_RE.search(name)
+        if m:
+            try:
+                return calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H-%M-%S"))
+            except ValueError:
+                pass
+        return fallback
+
+
+    def obs_norad(oid):
+        """Satellite of one of this station's observations (cached; one lookup at most per call)."""
+        o = obs_cache.get(str(oid))
+        if o:
+            return o.get("norad_cat_id"), sat_name(o)
+        o = fetch_json(f"{API}/observations/{oid}/?format=json")
+        obs_cache[str(oid)] = {k: o.get(k) for k in ("tle0", "norad_cat_id", "start", "end", "max_altitude",
+                                                     "transmitter_mode", "status")}
+        save_obs_cache()
+        return o.get("norad_cat_id"), sat_name(o)
+
+
+    def refresh_digi_norads():
+        """Satellites with an active digipeater or APRS transmitter, from SatNOGS DB."""
+        try:
+            txs = db_cached("transmitters", "/transmitters/?format=json")
+        except Exception:
+            return
+        s = set()
+        for t in txs:
+            d, mode = str(t.get("description") or ""), str(t.get("mode") or "")
+            if t.get("alive") and t.get("status") == "active" and re.search(r"digi|aprs", d, re.I) \
+                    and not re.search(r"voice|store", d, re.I) and mode not in ("FM", "FMN", "CW", "SSB", "USB", "LSB"):
+                if t.get("norad_cat_id"):
+                    s.add(int(t["norad_cat_id"]))
+        if len(s) >= 5:
+            digi["norads"] = s | {25544}
+        digi["norads_at"] = time.time()
+
+
+    def load_digi():
+        try:
+            d = json.load(open(DIGI_FILE))
+            digi["packets"], digi["seen"] = d.get("packets", []), d.get("seen", [])
+        except (OSError, ValueError):
+            pass
+
+
+    def save_digi():
+        tmp = DIGI_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"packets": digi["packets"], "seen": digi["seen"][-20000:]}, f)
+        os.replace(tmp, DIGI_FILE)
+
+
+    def digi_add(frames):
+        """frames: [(key, raw bytes, obs, time, (norad, sat) or None)]. Returns the new packets."""
+        seen, new = set(digi["seen"]), []
+        have = {(p["obs"], p["src"], p.get("text"), p["dst"]) for p in digi["packets"][:3000]}
+        lookups = 0
+        for key, raw, obs, t, known in frames:
+            if key in seen:
+                continue
+            if known:
+                norad, sat = known
+            else:
+                try:
+                    norad, sat = obs_norad(obs) if str(obs) in obs_cache or lookups < 6 else (None, None)
+                except Exception:
+                    norad = sat = None
+                if str(obs) not in obs_cache:
+                    lookups += 1
+                    if norad is None:
+                        continue                     # look it up next round
+            seen.add(key)
+            digi["seen"].append(key)
+            if norad not in digi["norads"]:
+                continue
+            p = decode_frame(raw, obs, t, norad, sat)
+            if not p:
+                continue
+            k = (p["obs"], p["src"], p.get("text"), p["dst"])
+            if k in have:                            # same packet from two decoders
+                continue
+            have.add(k)
+            new.append(p)
+        if new:
+            cut = time.time() - DIGI_DAYS * 86400
+            digi["packets"] = sorted(new + [p for p in digi["packets"] if p["t"] >= cut], key=lambda p: -p["t"])[:DIGI_MAX]
+        return new
+
+
+    def digi_round():
+        if time.time() - digi["norads_at"] > 86400:
+            refresh_digi_norads()
+        frames = []
+        try:
+            names = os.listdir(FRAMES)
+        except OSError:
+            names = []
+        for n in names:
+            m = FRAME_RE.match(n)
+            if not m or ("f:" + n) in digi["seen"]:
+                continue
+            try:
+                path = os.path.join(FRAMES, n)
+                with open(path, "rb") as fh:
+                    raw = fh.read(65536)
+                frames.append(("f:" + n, raw, m.group(1), frame_time(n, os.path.getmtime(path)), None))
+            except OSError:
+                pass
+        # passes from the last week, frame files listed in observations the history collector read
+        with lock:
+            todo = [(oid, u) for oid, d in usage.get("frames", {}).items() if d["t"] > time.time() - 7 * 86400
+                    for u in d["urls"] if ("u:" + u) not in digi["seen"]][:300]
+        for oid, u in todo:
+            try:
+                req = urllib.request.Request(u, headers=UA)
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    raw = r.read(65536)
+                d = usage["frames"][oid]
+                frames.append(("u:" + u, raw, oid, frame_time(u, d["t"]), (d.get("norad"), d.get("sat"))))
+            except Exception:
+                continue
+        frames.sort(key=lambda f: f[3])
+        with digi_lock:
+            new = digi_add(frames)
+            digi["at"] = time.time()
+            if frames:
+                save_digi()
+        c = digi_conf()
+        if c["mqtt"] and new:
+            digi_mqtt([p for p in new if p["t"] > time.time() - 6 * 3600 and not p["own"]][:50], c)
+
+
+    def digi_topic(c):
+        if c.get("topic"):
+            return c["topic"]
+        base = read_env().get("MQTT_TOPIC") or "satnogs/%s/grade" % (station_id() or "grade")
+        return (base.rsplit("/", 1)[0] if "/" in base else base) + "/digi"
+
+
+    def digi_mqtt(pkts, c):
+        e = read_env()
+        if not e.get("MQTT_HOST") or not shutil.which("mosquitto_pub"):
+            return
+        for p in pkts:
+            cmd = ["mosquitto_pub", "-h", e["MQTT_HOST"], "-p", e.get("MQTT_PORT") or "1883", "-t", digi_topic(c),
+                   "-q", "1", "-m", json.dumps(dict(p, station=station_id(), time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(p["t"]))))]
+            if e.get("MQTT_USER"):
+                cmd += ["-u", e["MQTT_USER"]] + (["-P", e["MQTT_PASS"]] if e.get("MQTT_PASS") else [])
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=15)
+            except subprocess.TimeoutExpired:
+                break
+
+
+    def digi_loop():
+        load_digi()
+        time.sleep(45)
+        while True:
+            if digi_conf()["on"]:
+                try:
+                    digi_round()
+                    digi["err"] = None
+                except Exception as e:
+                    digi["err"] = str(e)[:200]
+            time.sleep(120)
+
+
+    def digi_report(days=7, beacons=False):
+        c = digi_conf()
+        v, _ = read_config()
+        cut = time.time() - max(1, min(DIGI_DAYS, days)) * 86400
+        with digi_lock:
+            pk = [p for p in digi["packets"] if p["t"] >= cut and (beacons or not p.get("own"))]
+        calls = {p["src"] for p in pk if not p.get("own")}
+        try:
+            me = [float(v.get("satnogs_station_lat")), float(v.get("satnogs_station_lon"))]
+        except (TypeError, ValueError):
+            me = None
+        return {"on": c["on"], "packets": pk[:1500], "stations": len(calls), "sats": sorted({p["sat"] or str(p["norad"]) for p in pk}),
+                "me": me, "at": digi["at"], "err": digi["err"], "grader": grader_installed()}
+
+
     # ---------- SSTV pictures (decoded by the grader's kit_sstv.py after each pass) ----------
     NF_DIR = os.environ.get("DASH_NF", BIND_ROOT + "/satnogs_satnogs-client/opt/satnogs-non-free")
     SSTV_CONF = os.environ.get("DASH_SSTV_CONF", "/var/lib/satnogs-grader/sstv.json")
@@ -2364,7 +2783,7 @@ bootcmd:
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: https://s3.eu-central-1.wasabisys.com; frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; img-src 'self' data: https://s3.eu-central-1.wasabisys.com https://tile.openstreetmap.org; frame-ancestors 'none'")
             if cookie is not None:
                 self.send_header("Set-Cookie", cookie)
             self.end_headers()
@@ -2392,6 +2811,17 @@ bootcmd:
                 except OSError:
                     return self.send(404, "Not found", "text/plain")
                 self.send(200, data, "image/png" if f.endswith(".png") else "image/jpeg")
+            elif path == "/api/digi":
+                try:
+                    days = int((qs.get("days") or ["7"])[0])
+                except ValueError:
+                    days = 7
+                self.send(200, digi_report(days, (qs.get("beacons") or ["0"])[0] == "1"))
+            elif path == "/api/digi/config":
+                if not self.user():
+                    return self.send(401, {"error": "log in first"})
+                self.send(200, dict(digi_conf(), default_topic=digi_topic(dict(digi_conf(), topic="")),
+                                    mqtt_host=read_env().get("MQTT_HOST", ""), grader=grader_installed()))
             elif path == "/api/session":
                 self.send(200, {"user": self.user()})
             elif path == "/api/settings":
@@ -2592,6 +3022,15 @@ bootcmd:
                     sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
                 return self.send(200, {"ok": True, "cfg": c})
 
+            if path == "/api/digi/config":
+                try:
+                    c = save_digi_conf(body)
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
+                return self.send(200, {"ok": True, "msg": ("Digipeater traffic is on: the grader keeps each pass's frames from now on, "
+                                                         "and the last week's passes come from SatNOGS within the hour." if c["on"]
+                                                         else "Digipeater traffic is off.")})
+
             if path == "/api/sstv":
                 if not grader_installed():
                     return self.send(409, {"error": "SSTV pictures need the station-side grader (it runs the decoder after each pass)."})
@@ -2694,11 +3133,15 @@ bootcmd:
     PAGE = r"""<!DOCTYPE html>
     <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#f6f4f1" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#120d0b" media="(prefers-color-scheme: dark)">
     <title>SatNOGS station</title>
+    <script id="themeinit">try{var t=localStorage.getItem("dash_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t}catch(e){}</script>
     <style>
     :root{color-scheme:light dark;--bg:#f6f4f1;--card:#fff;--ink:#111;--mute:#6b645f;--line:#e3ded9;--acc:#ff4a1c;
     --ok:#11713a;--warn:#9a5300;--bad:#b3001b;-webkit-text-size-adjust:100%;text-size-adjust:100%}
-    @media (prefers-color-scheme:dark){:root{--bg:#120d0b;--card:#1b1411;--ink:#f3eee9;--mute:#b3aaa3;--line:#2e2622;
+    @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#120d0b;--card:#1b1411;--ink:#f3eee9;--mute:#b3aaa3;--line:#2e2622;
     --ok:#5fd38d;--warn:#ffb35c;--bad:#ff7b8a}}
+    :root[data-theme=dark]{color-scheme:dark;--bg:#120d0b;--card:#1b1411;--ink:#f3eee9;--mute:#b3aaa3;--line:#2e2622;
+    --ok:#5fd38d;--warn:#ffb35c;--bad:#ff7b8a}:root[data-theme=light]{color-scheme:light}
+    #theme{padding:4px 10px;font-size:13px}
     *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
     header{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 16px;padding:18px 22px 6px}
     h1{font-size:24px;margin:0}h2{font-size:15px;margin:0 0 10px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
@@ -2774,9 +3217,14 @@ bootcmd:
     }
     #askdlg{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink);padding:18px 20px;max-width:min(460px,92vw);box-shadow:0 10px 40px rgba(0,0,0,.35)}#askdlg::backdrop{background:rgba(0,0,0,.45)}#askmsg{margin:0 0 14px;white-space:pre-line}
     .txall{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 8px;font-weight:600}.txall select{width:auto;min-width:0;max-width:100%}
+    #digimap{height:340px;border-radius:10px;margin:4px 0 10px;border:1px solid var(--line);z-index:0}#digilist td.call{white-space:nowrap;font-weight:600}#digilist td.path{color:var(--mute);font-size:12px;max-width:180px;word-break:break-all}#digilist tr.own td{opacity:.6}#digilist tr.sel td{background:color-mix(in srgb,var(--acc) 14%,transparent)}.kind{display:inline-block;font-size:11px;font-weight:700;border-radius:6px;padding:0 5px;margin-right:4px;border:1px solid currentColor;color:var(--mute)}.kind.msg{color:var(--acc)}.kind.pos{color:var(--ok)}.leaflet-container{font:inherit}
+    @media (max-width:640px){#digimap{height:260px}#digilist thead{display:none}
+    #digilist tr{display:grid;grid-template-columns:auto 1fr auto;column-gap:10px;row-gap:2px;padding:7px 4px;border-bottom:1px solid var(--line)}
+    #digilist tr td{border:0;padding:0}#digilist td:nth-child(1){grid-column:1/span 2;color:var(--mute)}#digilist td:nth-child(2){grid-column:3;text-align:right;color:var(--mute)}
+    #digilist td:nth-child(3){grid-row:2;grid-column:1}#digilist td:nth-child(4){display:none}#digilist td:nth-child(5){grid-row:2;grid-column:2/span 2}}
     </style></head><body>
     <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
-    <button id="refresh" type="button">Refresh</button>
+    <button id="refresh" type="button">Refresh</button><button id="theme" type="button" title="Colours: follow this device, always dark, or always light"></button>
     <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
     <div id="stale" class="stale" hidden></div>
     <div id="updnote" class="stale" hidden></div>
@@ -2787,6 +3235,11 @@ bootcmd:
     <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
     <section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
     <details class="card wide fold" id="f_pics"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
+    <details class="card wide fold" id="f_digi" hidden><summary><h2>Digipeater traffic</h2><span class="sub small" id="diginote"></span><span class="chev">&#9662;</span></summary>
+    <div style="margin-top:10px"><div class="hrow"><div class="seg" id="digiseg"><button type="button" data-d="1">24 h</button><button type="button" data-d="7">7 days</button><button type="button" data-d="30">30 days</button></div>
+    <label class="chk small" style="margin:0"><input type="checkbox" id="digibeac"> Show satellite beacons</label></div>
+    <div id="digimap" hidden></div><p class="sub small" id="digimapnote" hidden></p>
+    <div class="scroll" id="digilist"></div></div></details>
     <details class="card wide fold" id="f_passes" data-open="1"><summary><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="passes" style="margin-top:10px"></div></details>
     <details class="card wide fold" id="f_history" data-open="1"><summary><h2>Grade history</h2><span class="sub small" id="tograde"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="history" style="margin-top:10px"></div></details>
     <details class="card wide fold" id="f_bysat"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
@@ -2911,6 +3364,14 @@ bootcmd:
             <div class="bar2"><button type="button" class="primary" id="sv_save">Save</button><button type="button" id="sv_reset">Default list</button><span id="sv_msg" class="small"></span></div>
             <div id="sv_log" class="sub small"></div>
           </div>
+        </div>
+        <div class="card" id="dg_card"><h2>Digipeater traffic</h2>
+          <p class="sub small">Shows the APRS and AX.25 packets this station hears through satellite digipeaters (ISS on 145.825, ERMINAZ-2U on 435.900 and about 25 more, read from SatNOGS DB): who was heard, their path, position on a map, messages. The grader keeps each pass's frames; the last week's passes come from SatNOGS.</p>
+          <p class="bad small" id="dg_none" hidden></p>
+          <label class="chk"><input type="checkbox" id="dg_on"> Show digipeater traffic on the dashboard</label>
+          <label class="chk"><input type="checkbox" id="dg_mqtt"> Also send each new packet to MQTT <small class="sub" id="dg_mqhint"></small></label>
+          <label>MQTT topic <small class="sub">(leave empty for the default)</small><input id="dg_topic" autocomplete="off"></label>
+          <div class="bar2"><button type="button" class="primary" id="dg_save">Save</button><span id="dg_msg" class="small"></span></div>
         </div>
         <div class="card" id="rt_card"><h2>Rotator test</h2>
           <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one. Locked during passes and for 10 minutes before one.</p>
@@ -3143,10 +3604,74 @@ bootcmd:
     }
     // folding cards: Upcoming passes and Grade history start open, Pictures and Signal % closed;
     // after that each browser remembers how you left them
-    ['f_passes', 'f_history', 'f_pics', 'f_bysat'].forEach(id => { const d = $(id);
+    ['f_passes', 'f_history', 'f_pics', 'f_bysat', 'f_digi'].forEach(id => { const d = $(id);
       let v = null; try { v = localStorage.getItem('dash_' + id); } catch (e) {}
       d.open = v === null ? d.dataset.open === '1' : v === '1';
-      d.addEventListener('toggle', () => { try { localStorage.setItem('dash_' + id, d.open ? '1' : '0'); } catch (e) {} if (id === 'f_pics') renderPics(); }); });
+      d.addEventListener('toggle', () => { try { localStorage.setItem('dash_' + id, d.open ? '1' : '0'); } catch (e) {} if (id === 'f_pics') renderPics(); if (id === 'f_digi' && d.open) renderDigi(); }); });
+    // ---------- digipeater traffic (APRS / AX.25 heard through satellites) ----------
+    let DG = null, DGD = 7, MAP = null, MAPL = null, MARK = {};
+    try { DGD = +localStorage.getItem('dash_digidays') || 7; } catch (e) {}
+    async function loadDigi() {
+      try { DG = await (await fetch('/api/digi?days=30&beacons=1', {cache: 'no-store'})).json(); } catch (e) { return; }
+      $('f_digi').hidden = !DG.on; if (DG.on) renderDigi();
+    }
+    function digiPk() { const cut = Date.now() / 1000 - DGD * 86400; return (DG.packets || []).filter(p => p.t >= cut && ($('digibeac').checked || !p.own)); }
+    function digiWhat(p) {
+      if (p.kind === 'msg') return `<span class="kind msg">MSG</span>to <b>${esc(p.to)}</b>: ${esc(p.text)}`;
+      if (p.kind === 'pos') return `<span class="kind pos">POS</span>${esc(p.grid)}${p.km != null ? ' · ' + esc(p.km) + ' km' : ''}${p.object ? ' · object ' + esc(p.object) : ''}${p.text ? ' · ' + esc(p.text) : ''}`;
+      if (p.kind === 'status') return `<span class="kind">STATUS</span>${esc(p.text)}`;
+      if (p.kind === 'ack') return `<span class="kind">ACK</span>to ${esc(p.to)}`;
+      return esc(p.text || '');
+    }
+    function renderDigi() {
+      if (!DG) return;
+      [...$('digiseg').children].forEach(b => b.classList.toggle('on', +b.dataset.d === DGD));
+      const P = digiPk(), users = new Set(P.filter(p => !p.own).map(p => p.src)), sats = new Set(P.map(p => p.sat || p.norad));
+      const span = DGD === 1 ? '24 h' : DGD + ' days';
+      $('diginote').textContent = P.length ? `${users.size} station${users.size === 1 ? '' : 's'} via ${sats.size} satellite${sats.size === 1 ? '' : 's'} · last ${span}` : `nothing heard in the last ${span}`;
+      if (!$('f_digi').open) return;
+      $('digilist').innerHTML = P.length ? '<table><thead><tr><th>Time</th><th>Satellite</th><th>From</th><th>Path</th><th>Heard</th></tr></thead><tbody>'
+        + P.slice(0, 400).map((p, i) => `<tr data-k="${i}" class="${p.own ? 'own' : ''}"><td class="t">${esc(fmtT(p.t * 1000))}</td><td>${esc(p.sat || '#' + p.norad)}</td>`
+          + `<td class="call"><a href="https://aprs.fi/#!call=a%2F${encodeURIComponent(p.src)}" target="_blank" rel="noopener">${esc(p.src)}</a>${p.own ? ' <span class="sub small">(satellite)</span>' : ''}</td>`
+          + `<td class="path">${esc([p.dst].concat(p.path || []).join(','))}</td><td>${digiWhat(p)}</td></tr>`).join('') + '</tbody></table>'
+        : `<span class="empty">No packets in the last ${span}. Schedule passes of a digipeater satellite (ISS APRS 145.825, ERMINAZ-2U 435.900…) on its digipeater transmitter.</span>`;
+      digiMap(P);
+    }
+    $('digiseg').addEventListener('click', e => { const d = +e.target.dataset.d; if (!d) return; DGD = d; try { localStorage.setItem('dash_digidays', d); } catch (x) {} renderDigi(); });
+    $('digibeac').addEventListener('change', renderDigi);
+    $('digilist').addEventListener('click', e => { const tr = e.target.closest('tr[data-k]'); if (!tr || e.target.tagName === 'A') return;
+      const p = digiPk()[+tr.dataset.k]; if (MAP && p && p.lat != null) { MAP.setView([p.lat, p.lon], Math.max(MAP.getZoom(), 6)); const m = MARK[p.src]; if (m) m.openPopup(); } });
+    let LEAFLET = null;
+    function leaflet() {   // the map library loads only when this card is opened with positions to show
+      if (LEAFLET) return LEAFLET;
+      LEAFLET = new Promise((res, rej) => {
+        const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css';
+        css.integrity = 'sha512-Zcn6bjR/8RZbLEpLIeOwNtzREBAJnUKESxces60Mpoj+2okopSAcSUIUOseddDm0cxnGQzxIR7vJgsLZbdLE3w=='; css.crossOrigin = 'anonymous'; document.head.appendChild(css);
+        const js = document.createElement('script'); js.src = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js';
+        js.integrity = 'sha512-BwHfrr4c9kmRkLw6iXFdzcdWV/PGkVgiIyIWLLlTSXzWQzxuSg4DiQUCpauz/EWjgk5TYQqX/kvn9pG1NpYfqg=='; js.crossOrigin = 'anonymous';
+        js.onload = () => res(window.L); js.onerror = () => { LEAFLET = null; rej(); }; document.head.appendChild(js);
+      });
+      return LEAFLET;
+    }
+    async function digiMap(P) {
+      const pos = {}; P.filter(p => p.lat != null).forEach(p => { if (!pos[p.src] || pos[p.src].t < p.t) pos[p.src] = p; });
+      const list = Object.values(pos);
+      $('digimap').hidden = !list.length; $('digimapnote').hidden = true;
+      if (!list.length) return;
+      let L; try { L = await leaflet(); } catch (e) { $('digimap').hidden = true; $('digimapnote').hidden = false; $('digimapnote').textContent = 'The map needs internet access in this browser (it loads from cdnjs and OpenStreetMap).'; return; }
+      if (!MAP) {
+        MAP = L.map('digimap', {worldCopyJump: true});
+        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 12, attribution: '&copy; OpenStreetMap contributors'}).addTo(MAP);
+        MAPL = L.layerGroup().addTo(MAP);
+      }
+      MAPL.clearLayers(); MARK = {};
+      const acc = getComputedStyle(document.documentElement).getPropertyValue('--acc').trim() || '#ff4a1c', b = [];
+      if (DG.me) { L.circleMarker(DG.me, {radius: 7, color: '#fff', weight: 2, fillColor: '#111', fillOpacity: 1}).bindPopup('This station').addTo(MAPL); b.push(DG.me); }
+      list.forEach(p => { const m = L.circleMarker([p.lat, p.lon], {radius: 6, color: p.own ? '#888' : acc, weight: 2, fillOpacity: .6})
+        .bindPopup(`<b>${esc(p.src)}</b> via ${esc(p.sat || '')}<br>${esc(fmtT(p.t * 1000))}<br>${esc(p.grid)}${p.km != null ? ' · ' + esc(p.km) + ' km' : ''}${p.text ? '<br>' + esc(p.text) : ''}`).addTo(MAPL);
+        MARK[p.src] = m; b.push([p.lat, p.lon]); });
+      setTimeout(() => { MAP.invalidateSize(); if (b.length > 1) MAP.fitBounds(b, {padding: [24, 24], maxZoom: 7}); else MAP.setView(b[0], 5); }, 50);
+    }
     // ---------- last pass waterfall (the picture the grader kept) ----------
     const obsUrl = g => g.url || ('https://network.satnogs.org/observations/' + g.obs_id + '/');
     let WFK = new Set(), WFsel = null, WFshown = null, WFG = null;
@@ -3243,6 +3768,13 @@ bootcmd:
       catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
     }
     $('refresh').addEventListener('click', load);
+    // colours: Auto follows the device's Light/Dark setting; Dark or Light is remembered per browser
+    function themeShow() { const t = document.documentElement.dataset.theme || 'auto'; $('theme').textContent = {auto: '◐ Auto', dark: '● Dark', light: '○ Light'}[t];
+      const m = document.querySelectorAll('meta[name=theme-color]'); if (t !== 'auto') m.forEach(x => x.content = t === 'dark' ? '#120d0b' : '#f6f4f1'); }
+    $('theme').addEventListener('click', () => { const order = ['auto', 'dark', 'light'], cur = document.documentElement.dataset.theme || 'auto', nx = order[(order.indexOf(cur) + 1) % 3];
+      if (nx === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = nx;
+      try { localStorage.setItem('dash_theme', nx); } catch (e) {} themeShow(); if (MAP) MAP.invalidateSize(); });
+    themeShow();
 
     // ---------- settings ----------
     // The page's own yes/no box. Browser confirm() pop-ups can be switched off ("don't let this page
@@ -3278,7 +3810,7 @@ bootcmd:
       S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
       const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
       drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-      openMqtt(); openSstv(); openRotor();
+      openMqtt(); openSstv(); openRotor(); openDigi();
       if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
       $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
     }
@@ -3354,6 +3886,21 @@ bootcmd:
       if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
       $('sv_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('sv_msg').textContent = r.j.msg || r.j.error || '';
       if (r.ok) { const m = $('sv_msg').textContent; await openSstv(); $('sv_msg').textContent = m; $('sv_msg').className = 'small ok'; }
+    });
+    // ---------- digipeater traffic settings ----------
+    async function openDigi() {
+      const r = await fetch('/api/digi/config', {cache: 'no-store'}); if (!r.ok) return;
+      const c = await r.json();
+      $('dg_none').hidden = c.grader; $('dg_none').textContent = c.grader ? '' : 'Without the station-side grader only passes from SatNOGS (the last week) are shown; the grader keeps every pass\'s frames.';
+      $('dg_on').checked = c.on; $('dg_mqtt').checked = c.mqtt; $('dg_topic').value = c.topic; $('dg_topic').placeholder = c.default_topic;
+      $('dg_mqhint').textContent = c.mqtt_host ? `(broker ${c.mqtt_host}, set under Grade publishing)` : '(set up the broker under Grade publishing first)';
+    }
+    $('dg_save').addEventListener('click', async () => {
+      $('dg_msg').className = 'small sub'; $('dg_msg').textContent = 'Saving…';
+      const r = await post('/api/digi/config', {on: $('dg_on').checked, mqtt: $('dg_mqtt').checked, topic: $('dg_topic').value.trim()});
+      if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+      $('dg_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('dg_msg').textContent = r.j.msg || r.j.error || '';
+      if (r.ok) loadDigi();
     });
     // ---------- rotator test ----------
     let RT_POLL = null;
@@ -3792,7 +4339,7 @@ bootcmd:
         <td>${o.id ? `<a href="https://network.satnogs.org/observations/${esc(o.id)}/" target="_blank" rel="noopener">${esc(o.id)}</a>` : ''}</td></tr>`).join('');
     }
 
-    load(); setInterval(load, 60000); loadUsage(); setInterval(loadUsage, 300000); loadPics(); setInterval(loadPics, 120000); setInterval(() => data && renderPasses(), 30000);
+    load(); setInterval(load, 60000); loadUsage(); setInterval(loadUsage, 300000); loadPics(); setInterval(loadPics, 120000); loadDigi(); setInterval(loadDigi, 180000); setInterval(() => data && renderPasses(), 30000);
     </script></body></html>
     """
     PAGE_GZ[0] = gzip.compress(PAGE.encode(), 9)
@@ -3853,6 +4400,7 @@ bootcmd:
             threading.Thread(target=usage_loop, daemon=True).start()
             threading.Thread(target=catalog_loop, daemon=True).start()
             threading.Thread(target=to_grade_loop, daemon=True).start()
+            threading.Thread(target=digi_loop, daemon=True).start()
             ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
     DASHPY
     chmod 755 /usr/local/sbin/satnogs-dash
@@ -3894,7 +4442,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.35.2"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -4255,7 +4803,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.35.2"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -4272,6 +4820,20 @@ bootcmd:
     NF_HOST = os.getenv("NF_HOST", "/var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free")
     AUDIO_GLOB = os.getenv("AUDIO_GLOB", "/tmp/.satnogs/data/satnogs_*.ogg")
     AUDIO_RE = re.compile(r"^satnogs_(\d+)_[A-Za-z0-9._-]*\.ogg$")
+    # Digipeater traffic: switched on from the dashboard, which writes DIGI_CONF and decodes the frames.
+    DIGI_CONF = os.getenv("DIGI_CONF", "/var/lib/satnogs-grader/digi.json")
+    FRAME_GLOB = os.getenv("FRAME_GLOB", "/tmp/.satnogs/data/data_*")
+    FRAME_DIR = os.getenv("FRAME_KEEP_DIR", "/var/lib/satnogs-grader/frames")
+    FRAME_N = int(os.getenv("FRAME_KEEP", "6000"))
+    FRAME_RE = re.compile(r"^data_(\d+)_[A-Za-z0-9._-]+$")
+    FRAME_PY = ("import base64,json,sys\n"
+                "out={}\n"
+                "for p in sys.argv[1:]:\n"
+                " try:\n"
+                "  out[p]=base64.b64encode(open(p,'rb').read(65536)).decode()\n"
+                " except OSError:\n"
+                "  pass\n"
+                "print(json.dumps(out))")
     SENT = os.path.join(GRADES_DIR, "sent")
     ID_RE = re.compile(r"waterfall_(\d+)_")
 
@@ -4463,6 +5025,39 @@ bootcmd:
                 say("couldn't keep SSTV picture %s: %r" % (f, e))
 
 
+    def digi_on():
+        try:
+            return bool(json.load(open(DIGI_CONF)).get("on"))
+        except (OSError, ValueError, AttributeError):
+            return False
+
+
+    def keep_frames(paths):
+        """Copy decoded frames (small data_<obs>_<time> files, not pictures) out of the container in
+        one go, for the dashboard's Digipeater traffic card. Keeps the newest FRAME_N."""
+        import base64
+        want = [p for p in paths if FRAME_RE.match(os.path.basename(p)) and not PIC_RE.match(os.path.basename(p))
+                and not os.path.exists(os.path.join(FRAME_DIR, os.path.basename(p)))]
+        if not want:
+            return
+        os.makedirs(FRAME_DIR, exist_ok=True)
+        for i in range(0, len(want), 100):
+            r = dexec(["python3", "-c", FRAME_PY] + want[i:i + 100], timeout=60)
+            try:
+                got = json.loads(r.stdout or "{}")
+            except ValueError:
+                say("couldn't read frames: %s" % (r.stderr or "").strip()[-200:])
+                return
+            for p, b64 in got.items():
+                name = os.path.basename(p)
+                if FRAME_RE.match(name):
+                    with open(os.path.join(FRAME_DIR, name), "wb") as f:
+                        f.write(base64.b64decode(b64))
+        names = sorted(os.listdir(FRAME_DIR), key=lambda f: os.path.getmtime(os.path.join(FRAME_DIR, f)), reverse=True)
+        for f in names[FRAME_N:]:
+            os.remove(os.path.join(FRAME_DIR, f))
+
+
     def main():
         os.makedirs(SENT, exist_ok=True)
         note(last_err=None, err_at=None, watcher_version=KIT_VERSION)   # settings may have changed: start clean
@@ -4473,6 +5068,7 @@ bootcmd:
         graded = set()      # paths already handled this run
         pic_size, pic_done = {}, set()
         ogg_size, ogg_done, sstv_seen = {}, set(), set()
+        frame_seen = {}
         while True:
             try:
                 current = list_waterfalls()
@@ -4520,6 +5116,12 @@ bootcmd:
                     ogg_size = oggs
                     ogg_done &= set(oggs)
                     sstv_collect(sstv_seen)
+                if digi_on():
+                    fr = list_waterfalls(FRAME_GLOB)
+                    ready = [p for p, n in fr.items() if n > 0 and frame_seen.get(p) == n]   # same size on two polls
+                    frame_seen = fr
+                    if ready:
+                        keep_frames(ready)
             except subprocess.TimeoutExpired:
                 say("docker exec timed out")
             except Exception as e:
@@ -4568,7 +5170,7 @@ bootcmd:
     import time
     import urllib.request
 
-    KIT_VERSION = "2026.35.2"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version
     HOME = os.getenv("KIT_SSTV_HOME", "/opt/satnogs-non-free/sstv")
     DATA = os.getenv("SATNOGS_OUTPUT_PATH", "/tmp/.satnogs/data")
     API = os.getenv("SATNOGS_NETWORK_API_URL", "https://network.satnogs.org/api/").rstrip("/") + "/"
