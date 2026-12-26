@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.34.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.35.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -1134,8 +1134,8 @@ def slog(msg):
         del sched["log"][50:]
 
 
-def http_json(url, token=None, body=None, timeout=60):
-    """GET (or POST JSON) with an optional SatNOGS token. Returns (status, data)."""
+def http_json(url, token=None, body=None, timeout=60, method=None):
+    """GET (or POST JSON, or `method`) with an optional SatNOGS token. Returns (status, data)."""
     hdrs = dict(UA)
     if token:
         hdrs["Authorization"] = "Token " + token
@@ -1143,7 +1143,7 @@ def http_json(url, token=None, body=None, timeout=60):
     if body is not None:
         data = json.dumps(body).encode()
         hdrs["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if body is not None else "GET")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method or ("POST" if body is not None else "GET"))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
@@ -1379,12 +1379,18 @@ def existing_obs(sid):
             fresh = time.time() - pass_check["at"] < 60 and pass_check["err"] is None and pass_check["ups"] is not None
             ups = pass_check["ups"]
         if fresh:                         # the pass check read the full list seconds ago: reuse it
-            return [(iso_s(o["start"]), iso_s(o["end"])) for o in ups]
+            return [(iso_s(o["start"]), iso_s(o["end"]), obs_brief(o)) for o in ups]
     try:
         d = fetch_all("%s/observations/?ground_station=%s&status=future&format=json" % (NET, sid), fresh=True)
     except Exception as e:
         raise RuntimeError("couldn't read this station's scheduled observations (%s)" % e)
-    return [(iso_s(o["start"]), iso_s(o["end"])) for o in d]
+    return [(iso_s(o["start"]), iso_s(o["end"]), obs_brief(o)) for o in d]
+
+
+def obs_brief(o):
+    """What the Delete button needs to say about a scheduled observation."""
+    return {"id": o.get("id"), "observer": o.get("observer") or "", "start": o.get("start"),
+            "sat": o.get("sat") or sat_name(o)}
 
 
 def compute_passes(hours, min_el, norads=None, target=None):
@@ -1407,9 +1413,12 @@ def compute_passes(hours, min_el, norads=None, target=None):
             a, b = a + 10, b - 10            # a little inside SatNOGS's own pass window
             if a < t0 or b - a < 180 or mx < min_max or a > t1:   # SatNOGS needs at least 3 minutes
                 continue
-            clash = any(a < e + 60 and b > s0 - 60 for s0, e in busy)
-            found.append({"norad": n, "name": s["name"], "tx": s["tx"], "start": iso(a), "end": iso(b),
-                          "max_el": round(mx), "mins": round((b - a) / 60), "conflict": clash})
+            hits = [info for s0, e, info in busy if a < e + 60 and b > s0 - 60]
+            p = {"norad": n, "name": s["name"], "tx": s["tx"], "start": iso(a), "end": iso(b),
+                 "max_el": round(mx), "mins": round((b - a) / 60), "conflict": bool(hits)}
+            if hits and not target:          # own station: the page can offer to delete what's in the way
+                p["clash"] = hits[:4]
+            found.append(p)
     found.sort(key=lambda p: p["start"])
     return found
 
@@ -1481,6 +1490,32 @@ def _why(err):
     if isinstance(err, dict):
         return "; ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v) for v in err.values())
     return str(err)[:200]
+
+
+def delete_obs(obs_id):
+    """Delete a future observation on THIS station (as the station owner can on the SatNOGS
+    site). Returns (ok, message). Only ever called after the person confirmed it on the page."""
+    nettok, _ = tokens()
+    if not nettok:
+        return False, "No SatNOGS Network API token in Settings."
+    sid = station_id()
+    st, o = http_json("%s/observations/%d/?format=json" % (NET, obs_id), timeout=30)
+    if st != 200 or not isinstance(o, dict):
+        return False, "Couldn't read observation #%d from SatNOGS (%s)." % (obs_id, st)
+    if str(o.get("ground_station")) != str(sid):
+        return False, "Observation #%d isn't on this station; only your own station's passes can be deleted here." % obs_id
+    start = iso_s(o.get("start") or "")
+    if o.get("status") != "future" or not start or start < time.time() + 60:
+        return False, "Observation #%d has started (or starts within a minute), so SatNOGS won't delete it." % obs_id
+    st, r = http_json("%s/observations/%d/" % (NET, obs_id), nettok, timeout=30, method="DELETE")
+    if st in (200, 204):
+        with lock:
+            pass_check["at"] = 0             # the schedule changed: read it again
+        slog("Deleted observation #%d (%s, scheduled by %s, %s)"
+             % (obs_id, sat_name(o), o.get("observer") or "?", (o.get("start") or "")[:16].replace("T", " ")))
+        return True, "Deleted #%d." % obs_id
+    detail = r.get("detail") if isinstance(r, dict) else str(r)[:200]
+    return False, "SatNOGS refused to delete #%d (%s): %s" % (obs_id, st, detail)
 
 
 def schedule_obs(items, target=None):
@@ -1812,6 +1847,126 @@ def clean_cfg(body):
             pl.append(e)
         c["priorities"] = pl
     return c
+
+
+# ---------- SSTV pictures (decoded by the grader's kit_sstv.py after each pass) ----------
+NF_DIR = os.environ.get("DASH_NF", BIND_ROOT + "/satnogs_satnogs-client/opt/satnogs-non-free")
+SSTV_CONF = os.environ.get("DASH_SSTV_CONF", "/var/lib/satnogs-grader/sstv.json")
+# Satellites with an active SSTV transmitter in SatNOGS DB (December 2026)
+SSTV_DEFAULT = [25544, 57172, 57189, 57180, 57182, 57203, 48274, 59112, 67287, 67290, 67291, 67279,
+                100470, 49396, 32791, 39435, 60239]
+
+
+def sstv_conf():
+    try:
+        c = json.load(open(SSTV_CONF))
+        if isinstance(c, dict):
+            return {"on": bool(c.get("on")), "upload": bool(c.get("upload", True)),
+                    "sats": [int(n) for n in c.get("sats", []) if str(n).isdigit()]}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"on": False, "upload": True, "sats": list(SSTV_DEFAULT)}
+
+
+def sstv_view():
+    c = sstv_conf()
+    try:
+        log = json.load(open(os.path.join(NF_DIR, "sstv", "log.json")))[:8]
+    except (OSError, ValueError):
+        log = []
+    name = lambda n: sat_name({"norad_cat_id": n}) or str(n)
+    return dict(c, grader=grader_installed(), decoder=os.path.exists(os.path.join(NF_DIR, "kit_sstv.py")),
+                names={str(n): name(n) for n in set(c["sats"]) | set(SSTV_DEFAULT)},
+                default=SSTV_DEFAULT, log=log)
+
+
+def save_sstv(body):
+    sats = []
+    for n in (body.get("sats") or [])[:60]:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            continue
+        if 0 < n < 10 ** 6 and n not in sats:
+            sats.append(n)
+    c = {"on": bool(body.get("on")), "upload": bool(body.get("upload", True)), "sats": sats}
+    os.makedirs(os.path.dirname(SSTV_CONF), exist_ok=True)
+    tmp = SSTV_CONF + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(c, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SSTV_CONF)
+    return c
+
+
+# ---------- rotator test (moves the rotator the same way the SatNOGS client does) ----------
+CLIENT = "satnogs_satnogs-client"
+ROT_PY = r"""
+import json, os, sys
+import Hamlib
+Hamlib.rig_set_debug(Hamlib.RIG_DEBUG_NONE)
+m, p = os.environ.get("SATNOGS_ROT_MODEL", ""), os.environ.get("SATNOGS_ROT_PORT", "")
+out = {"model": m, "port": p}
+try:
+    r = Hamlib.Rot(int(m) if m.isdigit() else getattr(Hamlib, m))
+    if p:
+        r.set_conf("rot_pathname", p)
+    r.open()
+    e = r.error_status
+    if not e:
+        c = sys.argv[1]
+        if c == "goto":
+            r.set_position(float(sys.argv[2]), float(sys.argv[3]))
+        elif c == "stop":
+            r.stop()
+        elif c == "park":
+            r.park()
+        e = r.error_status
+        pos = r.get_position()
+        if not e:
+            e = r.error_status
+        out["az"], out["el"] = round(pos[0], 1), round(pos[1], 1)
+    if e:
+        out["error"] = Hamlib.rigerror(e).strip()
+    r.close()
+except Exception as ex:
+    out["error"] = repr(ex)[:200]
+print(json.dumps(out))
+"""
+rot_lock = threading.Lock()
+
+
+def rotor_info():
+    v, _ = read_config()
+    return {"enabled": as_bool(v.get("satnogs_rot_enabled", "false")), "model": v.get("satnogs_rot_model", ""),
+            "port": v.get("satnogs_rot_port", ""), "flip": as_bool(v.get("satnogs_rot_flip", "false"))}
+
+
+def rotor_cmd(cmd, az=None, el=None):
+    """Run one rotator command inside the client container. Returns a dict with az/el or error."""
+    info = rotor_info()
+    if not info["enabled"]:
+        return {"error": "No rotator is set up: turn on 'Rotator in use' in Settings and Apply first."}
+    busy, why = pass_now(station_id(), 600 if cmd != "read" else 60)
+    if busy or busy is None:                 # even reading opens the rotator, which the client owns in a pass
+        return {"error": "Not now: " + why + ". The rotator belongs to the SatNOGS client during a pass."}
+    args = [cmd] + (["%.1f" % az, "%.1f" % el] if cmd == "goto" else [])
+    if not rot_lock.acquire(timeout=25):
+        return {"error": "Another rotator command is still running."}
+    try:
+        r = subprocess.run(["docker", "exec", CLIENT, "python3", "-c", ROT_PY] + args,
+                           capture_output=True, text=True, timeout=40)
+    except subprocess.TimeoutExpired:
+        return {"error": "The rotator didn't answer within 40 seconds."}
+    finally:
+        rot_lock.release()
+    try:
+        out = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": "Couldn't talk to the SatNOGS client container: " + (r.stderr or "no answer").strip()[-200:]}
+    if cmd != "read" and "error" not in out:
+        slog("Rotator test: %s%s" % (cmd, " az %.0f el %.0f" % (az, el) if cmd == "goto" else ""))
+    return out
 
 
 # ---------- grade publishing (station-side grader + MQTT) ----------
@@ -2217,6 +2372,14 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, mqtt_view())
+        elif path == "/api/sstv":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, sstv_view())
+        elif path == "/api/rotor":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, rotor_info())             # position only on Read: opening Settings never touches the rotator
         elif path == "/api/apply":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -2399,13 +2562,47 @@ class Handler(BaseHTTPRequestHandler):
                 sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
             return self.send(200, {"ok": True, "cfg": c})
 
+        if path == "/api/sstv":
+            if not grader_installed():
+                return self.send(409, {"error": "SSTV pictures need the station-side grader (it runs the decoder after each pass)."})
+            c = save_sstv(body)
+            return self.send(200, {"ok": True, "msg": ("SSTV decoding is on for %d satellites. It starts with the next pass "
+                                                     "(the grader reads this within seconds; no restart needed)." % len(c["sats"]))
+                                   if c["on"] else "SSTV decoding is off."})
+
+        if path == "/api/rotor":
+            cmd = str(body.get("cmd", ""))
+            if cmd not in ("read", "goto", "stop", "park"):
+                return self.send(400, {"error": "bad command"})
+            az = el = None
+            if cmd == "goto":
+                try:
+                    az, el = float(body.get("az")), float(body.get("el"))
+                except (TypeError, ValueError):
+                    return self.send(400, {"error": "Azimuth and elevation must be numbers."})
+                top = 180 if rotor_info()["flip"] else 90
+                if not (0 <= az <= 360 and 0 <= el <= top):
+                    return self.send(400, {"error": "Azimuth 0-360 and elevation 0-%d, please." % top})
+            out = rotor_cmd(cmd, az, el)
+            return self.send(409 if "error" in out else 200, out)
+
+        if path == "/api/sched/delete":
+            try:
+                oid = int(body.get("id"))
+                if not 0 < oid < 10 ** 10:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return self.send(400, {"error": "bad observation id"})
+            try:
+                ok, msg = delete_obs(oid)
+            except Exception as e:
+                ok, msg = False, "Couldn't reach SatNOGS: %s" % str(e)[:200]
+            return self.send(200 if ok else 409, {"ok": ok, "msg": msg} if ok else {"error": msg})
+
         if path in ("/api/sched/find", "/api/sched/schedule"):
             if not HAVE_SGP4:
                 return self.send(503, {"error": "The scheduler needs python3-sgp4: sudo apt install python3-sgp4, then re-run the installer."})
             if path == "/api/sched/find":
-                why = sched_guard()
-                if why:
-                    return self.send(409, {"error": why})
                 try:
                     only = [int(n) for n in (body.get("only") or [])][:10]
                     # a few chosen satellites can be looked up further ahead
@@ -2414,6 +2611,11 @@ class Handler(BaseHTTPRequestHandler):
                     other = int(body.get("station") or 0)
                 except (TypeError, ValueError):
                     return self.send(400, {"error": "bad request"})
+                # A search for a few picked satellites is light (a handful of orbits), so it may run
+                # during a pass; a full search of every satellite still waits when the guard is on.
+                why = None if only else sched_guard()
+                if why:
+                    return self.send(409, {"error": why + " (Searching for up to 10 picked satellites works during a pass.)"})
                 target = None
                 if other and str(other) != str(station_id()):
                     try:

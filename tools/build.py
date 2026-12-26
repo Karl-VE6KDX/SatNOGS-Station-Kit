@@ -7,8 +7,8 @@
     dashboard/src/page.js     the page's script
         -> dashboard/satnogs-dash.py   (one file, as stations install it)
 
-    dashboard/satnogs-dash.py, grader/grade_obs.py, grader/grade_watcher.py
-        -> firstboot/vendor-data       (the first-boot installer carries all three)
+    dashboard/satnogs-dash.py, grader/grade_obs.py, grader/grade_watcher.py, grader/kit_sstv.py
+        -> firstboot/vendor-data       (the first-boot installer carries all four)
         -> docs/index.html             (the setup wizard carries the installer)
 
 The version number lives in KIT_VERSION and is written into every file.
@@ -22,7 +22,7 @@ import base64, os, re, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 P = lambda *a: os.path.join(ROOT, *a)
 VERSION_RE = re.compile(r'^KIT_VERSION = "([0-9.]+)"', re.M)
-VERSIONED = ["dashboard/src/app.py", "grader/grade_obs.py", "grader/grade_watcher.py"]
+VERSIONED = ["dashboard/src/app.py", "grader/grade_obs.py", "grader/grade_watcher.py", "grader/kit_sstv.py"]
 
 
 def read(path):
@@ -62,12 +62,12 @@ def build_dashboard(v):
     return app.replace("@@PAGE@@", page)
 
 
-def build_vendor_data(dash, obs, watcher):
+def build_vendor_data(dash, obs, watcher, sstv):
     import yaml                                   # PyYAML: apt install python3-yaml / pip install pyyaml
     vd = read("firstboot/vendor-data")
     d = yaml.safe_load(vd)
     bc = d["bootcmd"][0]
-    for tag, new in (("DASHPY", dash), ("GRADEOBS", obs), ("GRADEW", watcher)):
+    for tag, new in (("DASHPY", dash), ("GRADEOBS", obs), ("GRADEW", watcher), ("KITSSTV", sstv)):
         start = "<<'%s'\n" % tag
         a = bc.index(start) + len(start)
         b = bc.index("\n%s\n" % tag, a)
@@ -121,7 +121,7 @@ def main():
         want[path] = set_version(read(path), v, path)
     want["dashboard/src/app.py"] = set_version(read("dashboard/src/app.py"), v, "app.py")
     want["dashboard/satnogs-dash.py"] = build_dashboard(v)
-    want["firstboot/vendor-data"] = build_vendor_data(want["dashboard/satnogs-dash.py"], want["grader/grade_obs.py"], want["grader/grade_watcher.py"])
+    want["firstboot/vendor-data"] = build_vendor_data(want["dashboard/satnogs-dash.py"], want["grader/grade_obs.py"], want["grader/grade_watcher.py"], want["grader/kit_sstv.py"])
     want["docs/index.html"] = build_wizard(want["firstboot/vendor-data"], v)
     stale = [p for p, text in want.items() if not os.path.exists(P(p)) or read(p) != text]
     if "--check" in args:

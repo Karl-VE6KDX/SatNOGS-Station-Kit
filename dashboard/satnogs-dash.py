@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.34.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.35.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -1134,8 +1134,8 @@ def slog(msg):
         del sched["log"][50:]
 
 
-def http_json(url, token=None, body=None, timeout=60):
-    """GET (or POST JSON) with an optional SatNOGS token. Returns (status, data)."""
+def http_json(url, token=None, body=None, timeout=60, method=None):
+    """GET (or POST JSON, or `method`) with an optional SatNOGS token. Returns (status, data)."""
     hdrs = dict(UA)
     if token:
         hdrs["Authorization"] = "Token " + token
@@ -1143,7 +1143,7 @@ def http_json(url, token=None, body=None, timeout=60):
     if body is not None:
         data = json.dumps(body).encode()
         hdrs["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if body is not None else "GET")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method or ("POST" if body is not None else "GET"))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
@@ -1379,12 +1379,18 @@ def existing_obs(sid):
             fresh = time.time() - pass_check["at"] < 60 and pass_check["err"] is None and pass_check["ups"] is not None
             ups = pass_check["ups"]
         if fresh:                         # the pass check read the full list seconds ago: reuse it
-            return [(iso_s(o["start"]), iso_s(o["end"])) for o in ups]
+            return [(iso_s(o["start"]), iso_s(o["end"]), obs_brief(o)) for o in ups]
     try:
         d = fetch_all("%s/observations/?ground_station=%s&status=future&format=json" % (NET, sid), fresh=True)
     except Exception as e:
         raise RuntimeError("couldn't read this station's scheduled observations (%s)" % e)
-    return [(iso_s(o["start"]), iso_s(o["end"])) for o in d]
+    return [(iso_s(o["start"]), iso_s(o["end"]), obs_brief(o)) for o in d]
+
+
+def obs_brief(o):
+    """What the Delete button needs to say about a scheduled observation."""
+    return {"id": o.get("id"), "observer": o.get("observer") or "", "start": o.get("start"),
+            "sat": o.get("sat") or sat_name(o)}
 
 
 def compute_passes(hours, min_el, norads=None, target=None):
@@ -1407,9 +1413,12 @@ def compute_passes(hours, min_el, norads=None, target=None):
             a, b = a + 10, b - 10            # a little inside SatNOGS's own pass window
             if a < t0 or b - a < 180 or mx < min_max or a > t1:   # SatNOGS needs at least 3 minutes
                 continue
-            clash = any(a < e + 60 and b > s0 - 60 for s0, e in busy)
-            found.append({"norad": n, "name": s["name"], "tx": s["tx"], "start": iso(a), "end": iso(b),
-                          "max_el": round(mx), "mins": round((b - a) / 60), "conflict": clash})
+            hits = [info for s0, e, info in busy if a < e + 60 and b > s0 - 60]
+            p = {"norad": n, "name": s["name"], "tx": s["tx"], "start": iso(a), "end": iso(b),
+                 "max_el": round(mx), "mins": round((b - a) / 60), "conflict": bool(hits)}
+            if hits and not target:          # own station: the page can offer to delete what's in the way
+                p["clash"] = hits[:4]
+            found.append(p)
     found.sort(key=lambda p: p["start"])
     return found
 
@@ -1481,6 +1490,32 @@ def _why(err):
     if isinstance(err, dict):
         return "; ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v) for v in err.values())
     return str(err)[:200]
+
+
+def delete_obs(obs_id):
+    """Delete a future observation on THIS station (as the station owner can on the SatNOGS
+    site). Returns (ok, message). Only ever called after the person confirmed it on the page."""
+    nettok, _ = tokens()
+    if not nettok:
+        return False, "No SatNOGS Network API token in Settings."
+    sid = station_id()
+    st, o = http_json("%s/observations/%d/?format=json" % (NET, obs_id), timeout=30)
+    if st != 200 or not isinstance(o, dict):
+        return False, "Couldn't read observation #%d from SatNOGS (%s)." % (obs_id, st)
+    if str(o.get("ground_station")) != str(sid):
+        return False, "Observation #%d isn't on this station; only your own station's passes can be deleted here." % obs_id
+    start = iso_s(o.get("start") or "")
+    if o.get("status") != "future" or not start or start < time.time() + 60:
+        return False, "Observation #%d has started (or starts within a minute), so SatNOGS won't delete it." % obs_id
+    st, r = http_json("%s/observations/%d/" % (NET, obs_id), nettok, timeout=30, method="DELETE")
+    if st in (200, 204):
+        with lock:
+            pass_check["at"] = 0             # the schedule changed: read it again
+        slog("Deleted observation #%d (%s, scheduled by %s, %s)"
+             % (obs_id, sat_name(o), o.get("observer") or "?", (o.get("start") or "")[:16].replace("T", " ")))
+        return True, "Deleted #%d." % obs_id
+    detail = r.get("detail") if isinstance(r, dict) else str(r)[:200]
+    return False, "SatNOGS refused to delete #%d (%s): %s" % (obs_id, st, detail)
 
 
 def schedule_obs(items, target=None):
@@ -1812,6 +1847,126 @@ def clean_cfg(body):
             pl.append(e)
         c["priorities"] = pl
     return c
+
+
+# ---------- SSTV pictures (decoded by the grader's kit_sstv.py after each pass) ----------
+NF_DIR = os.environ.get("DASH_NF", BIND_ROOT + "/satnogs_satnogs-client/opt/satnogs-non-free")
+SSTV_CONF = os.environ.get("DASH_SSTV_CONF", "/var/lib/satnogs-grader/sstv.json")
+# Satellites with an active SSTV transmitter in SatNOGS DB (December 2026)
+SSTV_DEFAULT = [25544, 57172, 57189, 57180, 57182, 57203, 48274, 59112, 67287, 67290, 67291, 67279,
+                100470, 49396, 32791, 39435, 60239]
+
+
+def sstv_conf():
+    try:
+        c = json.load(open(SSTV_CONF))
+        if isinstance(c, dict):
+            return {"on": bool(c.get("on")), "upload": bool(c.get("upload", True)),
+                    "sats": [int(n) for n in c.get("sats", []) if str(n).isdigit()]}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"on": False, "upload": True, "sats": list(SSTV_DEFAULT)}
+
+
+def sstv_view():
+    c = sstv_conf()
+    try:
+        log = json.load(open(os.path.join(NF_DIR, "sstv", "log.json")))[:8]
+    except (OSError, ValueError):
+        log = []
+    name = lambda n: sat_name({"norad_cat_id": n}) or str(n)
+    return dict(c, grader=grader_installed(), decoder=os.path.exists(os.path.join(NF_DIR, "kit_sstv.py")),
+                names={str(n): name(n) for n in set(c["sats"]) | set(SSTV_DEFAULT)},
+                default=SSTV_DEFAULT, log=log)
+
+
+def save_sstv(body):
+    sats = []
+    for n in (body.get("sats") or [])[:60]:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            continue
+        if 0 < n < 10 ** 6 and n not in sats:
+            sats.append(n)
+    c = {"on": bool(body.get("on")), "upload": bool(body.get("upload", True)), "sats": sats}
+    os.makedirs(os.path.dirname(SSTV_CONF), exist_ok=True)
+    tmp = SSTV_CONF + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(c, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SSTV_CONF)
+    return c
+
+
+# ---------- rotator test (moves the rotator the same way the SatNOGS client does) ----------
+CLIENT = "satnogs_satnogs-client"
+ROT_PY = r"""
+import json, os, sys
+import Hamlib
+Hamlib.rig_set_debug(Hamlib.RIG_DEBUG_NONE)
+m, p = os.environ.get("SATNOGS_ROT_MODEL", ""), os.environ.get("SATNOGS_ROT_PORT", "")
+out = {"model": m, "port": p}
+try:
+    r = Hamlib.Rot(int(m) if m.isdigit() else getattr(Hamlib, m))
+    if p:
+        r.set_conf("rot_pathname", p)
+    r.open()
+    e = r.error_status
+    if not e:
+        c = sys.argv[1]
+        if c == "goto":
+            r.set_position(float(sys.argv[2]), float(sys.argv[3]))
+        elif c == "stop":
+            r.stop()
+        elif c == "park":
+            r.park()
+        e = r.error_status
+        pos = r.get_position()
+        if not e:
+            e = r.error_status
+        out["az"], out["el"] = round(pos[0], 1), round(pos[1], 1)
+    if e:
+        out["error"] = Hamlib.rigerror(e).strip()
+    r.close()
+except Exception as ex:
+    out["error"] = repr(ex)[:200]
+print(json.dumps(out))
+"""
+rot_lock = threading.Lock()
+
+
+def rotor_info():
+    v, _ = read_config()
+    return {"enabled": as_bool(v.get("satnogs_rot_enabled", "false")), "model": v.get("satnogs_rot_model", ""),
+            "port": v.get("satnogs_rot_port", ""), "flip": as_bool(v.get("satnogs_rot_flip", "false"))}
+
+
+def rotor_cmd(cmd, az=None, el=None):
+    """Run one rotator command inside the client container. Returns a dict with az/el or error."""
+    info = rotor_info()
+    if not info["enabled"]:
+        return {"error": "No rotator is set up: turn on 'Rotator in use' in Settings and Apply first."}
+    busy, why = pass_now(station_id(), 600 if cmd != "read" else 60)
+    if busy or busy is None:                 # even reading opens the rotator, which the client owns in a pass
+        return {"error": "Not now: " + why + ". The rotator belongs to the SatNOGS client during a pass."}
+    args = [cmd] + (["%.1f" % az, "%.1f" % el] if cmd == "goto" else [])
+    if not rot_lock.acquire(timeout=25):
+        return {"error": "Another rotator command is still running."}
+    try:
+        r = subprocess.run(["docker", "exec", CLIENT, "python3", "-c", ROT_PY] + args,
+                           capture_output=True, text=True, timeout=40)
+    except subprocess.TimeoutExpired:
+        return {"error": "The rotator didn't answer within 40 seconds."}
+    finally:
+        rot_lock.release()
+    try:
+        out = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": "Couldn't talk to the SatNOGS client container: " + (r.stderr or "no answer").strip()[-200:]}
+    if cmd != "read" and "error" not in out:
+        slog("Rotator test: %s%s" % (cmd, " az %.0f el %.0f" % (az, el) if cmd == "goto" else ""))
+    return out
 
 
 # ---------- grade publishing (station-side grader + MQTT) ----------
@@ -2217,6 +2372,14 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, mqtt_view())
+        elif path == "/api/sstv":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, sstv_view())
+        elif path == "/api/rotor":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, rotor_info())             # position only on Read: opening Settings never touches the rotator
         elif path == "/api/apply":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -2399,13 +2562,47 @@ class Handler(BaseHTTPRequestHandler):
                 sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
             return self.send(200, {"ok": True, "cfg": c})
 
+        if path == "/api/sstv":
+            if not grader_installed():
+                return self.send(409, {"error": "SSTV pictures need the station-side grader (it runs the decoder after each pass)."})
+            c = save_sstv(body)
+            return self.send(200, {"ok": True, "msg": ("SSTV decoding is on for %d satellites. It starts with the next pass "
+                                                     "(the grader reads this within seconds; no restart needed)." % len(c["sats"]))
+                                   if c["on"] else "SSTV decoding is off."})
+
+        if path == "/api/rotor":
+            cmd = str(body.get("cmd", ""))
+            if cmd not in ("read", "goto", "stop", "park"):
+                return self.send(400, {"error": "bad command"})
+            az = el = None
+            if cmd == "goto":
+                try:
+                    az, el = float(body.get("az")), float(body.get("el"))
+                except (TypeError, ValueError):
+                    return self.send(400, {"error": "Azimuth and elevation must be numbers."})
+                top = 180 if rotor_info()["flip"] else 90
+                if not (0 <= az <= 360 and 0 <= el <= top):
+                    return self.send(400, {"error": "Azimuth 0-360 and elevation 0-%d, please." % top})
+            out = rotor_cmd(cmd, az, el)
+            return self.send(409 if "error" in out else 200, out)
+
+        if path == "/api/sched/delete":
+            try:
+                oid = int(body.get("id"))
+                if not 0 < oid < 10 ** 10:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return self.send(400, {"error": "bad observation id"})
+            try:
+                ok, msg = delete_obs(oid)
+            except Exception as e:
+                ok, msg = False, "Couldn't reach SatNOGS: %s" % str(e)[:200]
+            return self.send(200 if ok else 409, {"ok": ok, "msg": msg} if ok else {"error": msg})
+
         if path in ("/api/sched/find", "/api/sched/schedule"):
             if not HAVE_SGP4:
                 return self.send(503, {"error": "The scheduler needs python3-sgp4: sudo apt install python3-sgp4, then re-run the installer."})
             if path == "/api/sched/find":
-                why = sched_guard()
-                if why:
-                    return self.send(409, {"error": why})
                 try:
                     only = [int(n) for n in (body.get("only") or [])][:10]
                     # a few chosen satellites can be looked up further ahead
@@ -2414,6 +2611,11 @@ class Handler(BaseHTTPRequestHandler):
                     other = int(body.get("station") or 0)
                 except (TypeError, ValueError):
                     return self.send(400, {"error": "bad request"})
+                # A search for a few picked satellites is light (a handful of orbits), so it may run
+                # during a pass; a full search of every satellite still waits when the guard is on.
+                why = None if only else sched_guard()
+                if why:
+                    return self.send(409, {"error": why + " (Searching for up to 10 picked satellites works during a pass.)"})
                 target = None
                 if other and str(other) != str(station_id()):
                     try:
@@ -2460,16 +2662,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 PAGE = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#f6f4f1" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#120d0b" media="(prefers-color-scheme: dark)">
 <title>SatNOGS station</title>
 <style>
-:root{color-scheme:light dark;--bg:light-dark(#f6f4f1,#120d0b);--card:light-dark(#fff,#1b1411);--ink:light-dark(#111,#f3eee9);
---mute:light-dark(#6b645f,#b3aaa3);--line:light-dark(#e3ded9,#2e2622);--acc:#ff4a1c;--ok:light-dark(#11713a,#5fd38d);
---warn:light-dark(#9a5300,#ffb35c);--bad:light-dark(#b3001b,#ff7b8a)}
+:root{color-scheme:light dark;--bg:#f6f4f1;--card:#fff;--ink:#111;--mute:#6b645f;--line:#e3ded9;--acc:#ff4a1c;
+--ok:#11713a;--warn:#9a5300;--bad:#b3001b;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+@media (prefers-color-scheme:dark){:root{--bg:#120d0b;--card:#1b1411;--ink:#f3eee9;--mute:#b3aaa3;--line:#2e2622;
+--ok:#5fd38d;--warn:#ffb35c;--bad:#ff7b8a}}
 *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
 header{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 16px;padding:18px 22px 6px}
 h1{font-size:24px;margin:0}h2{font-size:15px;margin:0 0 10px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
-.sub{color:var(--mute)}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;padding:12px 22px 28px}
+.sub{color:var(--mute)}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:16px;padding:12px 22px 28px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;min-width:0}
 .wide{grid-column:1/-1}.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 14px}.kv dt{color:var(--mute)}.kv dd{margin:0}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:13px;font-weight:600;border:1px solid currentColor}
@@ -2481,7 +2684,7 @@ th{color:var(--mute);font-weight:600}tr.now td{background:color-mix(in srgb,var(
 .bar div{height:12px;border-radius:6px;background:color-mix(in srgb,var(--mute) 14%,transparent)}.bar i{display:block;height:12px;border-radius:6px;background:var(--ok)}.bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scroll{max-height:420px;overflow:auto}a{color:inherit}button{font:inherit;padding:6px 16px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
 .empty{color:var(--mute)}
-.col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}.satpick{display:flex;flex-wrap:wrap;gap:6px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:4px 6px;background:var(--bg)}#sched .satpick input{border:0;flex:1;min-width:180px;width:auto;background:none;padding:4px;box-shadow:none;outline:none}.tag{display:inline-flex;gap:6px;align-items:center;background:var(--ink);color:var(--bg);border-radius:999px;padding:2px 4px 2px 10px;font-size:13px;font-weight:600}.tag button{border:0;background:none;color:inherit;padding:0 6px;cursor:pointer;font-size:14px}.sres{border:1px solid var(--line);border-radius:10px;margin-top:4px;max-height:260px;overflow:auto;background:var(--card)}.sres div{padding:6px 10px;border-bottom:1px solid var(--line);cursor:pointer;font-size:14px}.sres div:last-child{border:0}.sres div:hover,.sres div.hl{background:color-mix(in srgb,var(--acc) 12%,transparent)}.sres div.no{cursor:default;opacity:.75}details.fold>summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary h2{margin:0}details.fold .chev{margin-left:auto;color:var(--mute);transition:transform .15s}details.fold[open] .chev{transform:rotate(180deg)}#pics.strip2{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}.pic{flex:0 0 auto;text-align:center;font-size:12px;color:var(--mute);max-width:200px}.pic img{display:block;height:150px;max-width:200px;object-fit:contain;border-radius:8px;background:#000;cursor:zoom-in}.pic b{color:var(--ink);font-weight:600}.hrow{display:flex;align-items:center;gap:10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}.usecard{flex:1}.satpick{display:flex;flex-wrap:wrap;gap:6px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:4px 6px;background:var(--bg)}#sched .satpick input{border:0;flex:1;min-width:180px;width:auto;background:none;padding:4px;box-shadow:none;outline:none}.tag{display:inline-flex;gap:6px;align-items:center;background:var(--ink);color:var(--bg);border-radius:999px;padding:2px 4px 2px 10px;font-size:13px;font-weight:600}.tag button{border:0;background:none;color:inherit;padding:0 6px;cursor:pointer;font-size:14px}.sres{border:1px solid var(--line);border-radius:10px;margin-top:4px;max-height:260px;overflow:auto;background:var(--card)}.sres div{padding:6px 10px;border-bottom:1px solid var(--line);cursor:pointer;font-size:14px}.sres div:last-child{border:0}.sres div:hover,.sres div.hl{background:color-mix(in srgb,var(--acc) 12%,transparent)}.sres div.no{cursor:default;opacity:.75}details.fold>summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary h2{margin:0}details.fold .chev{margin-left:auto;color:var(--mute);transition:transform .15s}details.fold[open] .chev{transform:rotate(180deg)}#pics.strip2{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}.pic{flex:0 0 auto;text-align:center;font-size:12px;color:var(--mute);max-width:200px}.pic img{display:block;height:150px;max-width:200px;object-fit:contain;border-radius:8px;background:#000;cursor:zoom-in}.pic b{color:var(--ink);font-weight:600}.hrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-bottom:8px}.hrow h2{margin:0}.seg{display:inline-flex;margin-left:auto;border:1px solid var(--line);border-radius:999px;overflow:hidden}.seg button{border:0;border-radius:0;padding:2px 11px;font-size:13px;background:none;color:var(--ink)}.seg button.on{background:var(--ink);color:var(--bg)}.shb{display:inline-block;height:7px;border-radius:4px;background:var(--acc);vertical-align:middle;margin-right:6px;min-width:2px}tr.me td{background:color-mix(in srgb,var(--acc) 12%,transparent)}tr.other td{background:color-mix(in srgb,var(--acc) 6%,transparent)}.you{color:var(--acc)}.wfcard{flex:1;display:flex;flex-direction:column}
 #wf{flex:1;display:flex;flex-direction:column;min-height:0}#wfbox{position:relative;flex:1;min-height:240px;border-radius:8px;overflow:hidden;background:#000;cursor:zoom-in}
 #wfbox canvas{position:absolute;inset:0;width:100%;height:100%}.wfcap{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;margin-top:6px}#wfbox:focus-visible{outline:2px solid var(--acc)}
 .gr{display:inline-block;margin-left:6px;padding:0 6px;border-radius:6px;font-size:11px;font-weight:700;background:#6f42c1;color:#fff;vertical-align:1px}
@@ -2492,13 +2695,53 @@ nav{margin-left:auto;display:flex;gap:6px}.tab.on{background:var(--ink);color:va
 label{display:block;margin:10px 0 4px;font-weight:600;font-size:14px}label small{font-weight:400;color:var(--mute);display:block}
 input:not([type=checkbox]),select{width:100%;font:inherit;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
 input.err{border-color:var(--bad)}.ferr{color:var(--bad);font-size:13px}.chk{display:flex;gap:8px;align-items:center;font-weight:600}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px}.bar2{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:16px}.bar2{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .sticky{position:sticky;bottom:0;background:var(--bg);padding:10px 0}button.primary{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}
 #alog{max-height:360px;overflow:auto;font-size:12px;background:var(--bg);padding:10px;border-radius:10px;white-space:pre-wrap}.small{font-size:13px}
 .chg{font-weight:600}
-#sched{padding:12px 22px 28px;display:grid;gap:16px}.row3{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:0 14px}
-button.mini{padding:3px 10px;font-size:13px;white-space:nowrap}tr.clash td{background:color-mix(in srgb,var(--bad) 22%,transparent)}tr.near td{background:color-mix(in srgb,var(--bad) 11%,transparent)}td.t{white-space:nowrap}tr.day td{font-weight:700;color:var(--mute);font-size:13px;text-transform:uppercase;letter-spacing:.05em;padding-top:12px;background:none}.clashnote{color:var(--bad);font-size:12px;font-weight:600}tr.dim td{opacity:.45}#sched select{min-width:160px}#sched select.txs{width:auto;min-width:0;max-width:100%}#sched .stale{margin:0 0 12px}
+#sched{padding:12px 22px 28px;display:grid;gap:16px}.row3{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr));gap:0 14px}
+button.mini{padding:3px 10px;font-size:13px;white-space:nowrap}tr.clash td{background:color-mix(in srgb,var(--bad) 22%,transparent)}tr.near td{background:color-mix(in srgb,var(--bad) 11%,transparent)}td.t{white-space:nowrap}tr.day td{font-weight:700;color:var(--mute);font-size:13px;text-transform:uppercase;letter-spacing:.05em;padding-top:12px;background:none}.clashnote{color:var(--bad);font-size:12px;font-weight:600}tr.dim td{opacity:.45}tr.dim td:last-child{opacity:1}.clashby{display:inline-flex;gap:6px;align-items:center;margin:0 6px 4px 0;flex-wrap:wrap}button.danger{border-color:var(--bad);color:var(--bad)}button.danger:hover{background:var(--bad);color:#fff}#sched select{min-width:160px}#sched select.txs{width:auto;min-width:0;max-width:100%}#sched .stale{margin:0 0 12px}
 .stale{margin:6px 22px 0;padding:10px 14px;border-radius:10px;border-left:4px solid var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);font-size:14px}
+.rtpos{display:flex;gap:18px;align-items:center;margin:4px 0 10px}.rtpos>div{display:flex;flex-direction:column}.rtpos b{font-size:26px;font-variant-numeric:tabular-nums}.rtquick{margin:6px 0 2px}#sv_log ul{margin:8px 0 0;padding-left:18px}#sv_card .satpick input{min-width:0}
+
+/* touch screens: 16px text in fields stops iPhone/iPad Safari zooming in when you tap one */
+@media (pointer:coarse){input,select,textarea{font-size:16px}}
+/* phones */
+@media (max-width:640px){
+header{padding:12px 14px 4px;gap:4px 10px}h1{font-size:19px;line-height:1.25;flex-basis:100%}
+nav{margin-left:0;flex-basis:100%;order:9}nav .tab{flex:1;padding:7px 4px}
+main{padding:10px 12px 22px;gap:12px}.card{padding:13px 14px;border-radius:12px}
+.grid2{gap:12px}.col{gap:12px}#stale,#updnote,#satnote{margin-left:12px;margin-right:12px}
+.scroll{max-height:none;overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{font-size:13px}th,td{padding:5px 6px}
+#passes td:first-child,#history td:first-child{white-space:nowrap}
+.hrow{flex-wrap:wrap}details.fold>summary{flex-wrap:wrap;gap:4px 10px}details.fold>summary .sub{order:3;flex-basis:100%}
+.kv{gap:3px 10px}
+/* Find passes: each pass as a small card instead of eight squeezed columns */
+#f_box table thead{display:none}
+#f_box tr:not(.day){display:grid;grid-template-columns:30px 1fr auto;column-gap:8px;row-gap:3px;padding:8px 0;border-bottom:1px solid var(--line)}
+#f_box tr:not(.day) td{border:0;padding:0}
+#f_box tr:not(.day) td:nth-child(1){grid-row:1/span 3}
+#f_box tr:not(.day) td:nth-child(2){grid-column:2}
+#f_box tr:not(.day) td:nth-child(3){grid-column:2;grid-row:2}
+#f_box tr:not(.day) td:nth-child(4){grid-column:3;grid-row:1;text-align:right}
+#f_box tr:not(.day) td:nth-child(5){grid-column:3;grid-row:2;text-align:right}
+#f_box tr:not(.day) td:nth-child(6){grid-column:2/span 2;grid-row:3}
+#f_box tr:not(.day) td:nth-child(7){display:none}
+#f_box tr:not(.day) td:nth-child(8){grid-column:2/span 2;grid-row:4}
+#f_box tr:not(.day) td:nth-child(6) select{width:100%;max-width:100%}
+#f_box tr.day td{padding-top:12px}
+#f_box tr td[colspan]{grid-column:1/-1}
+/* Upcoming passes: two short lines per pass */
+#passes table thead{display:none}
+#passes tr{display:grid;grid-template-columns:1fr auto auto;column-gap:10px;padding:6px 6px;border-bottom:1px solid var(--line)}
+#passes tr td{border:0;padding:0;background:none!important}
+#passes tr.other,#passes tr.me{background:color-mix(in srgb,var(--acc) 7%,transparent)}
+#passes td:nth-child(1){grid-column:1/span 2}#passes td:nth-child(2){grid-column:3;text-align:right;color:var(--mute)}
+#passes td:nth-child(3){grid-row:2;grid-column:1;font-weight:600}#passes td:nth-child(4){grid-row:2;grid-column:2;text-align:right}
+#passes td:nth-child(5){display:none}#passes td:nth-child(6){grid-row:2;grid-column:3;text-align:right}
+#passes tr.now{background:color-mix(in srgb,var(--warn) 14%,transparent)}
+}
 </style></head><body>
 <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
 <button id="refresh" type="button">Refresh</button>
@@ -2623,6 +2866,30 @@ button.mini{padding:3px 10px;font-size:13px;white-space:nowrap}tr.clash td{backg
         <div class="bar2"><button type="button" class="primary" id="mq_save">Save</button><button type="button" id="mq_test">Send test message</button><button type="button" id="mq_undo">Undo last change</button></div>
         <p id="mq_msg" class="small"></p>
       </div>
+    </div>
+    <div class="grid2">
+    <div class="card" id="sv_card"><h2>SSTV pictures</h2>
+      <p class="sub small">After each pass of a satellite on this list, the station-side grader looks for SSTV pictures in the recording (Robot 36/72, Martin, Scottie, PD 90/120/180), at low priority. Pictures show in the dashboard's Pictures box. Schedule the satellite's SSTV or FM transmitter: other modes don't record FM audio.</p>
+      <p class="bad small" id="sv_none" hidden></p>
+      <div id="sv_form">
+        <label class="chk"><input type="checkbox" id="sv_on"> Decode SSTV pictures after each pass</label>
+        <label class="chk"><input type="checkbox" id="sv_up"> Also upload them to the observation on SatNOGS</label>
+        <label>Satellites <small class="sub">(NORAD numbers)</small><div class="satpick"><span id="sv_tags"></span><input id="sv_add" inputmode="numeric" placeholder="Add a NORAD number, e.g. 57172" autocomplete="off"></div></label>
+        <div class="bar2"><button type="button" class="primary" id="sv_save">Save</button><button type="button" id="sv_reset">Default list</button><span id="sv_msg" class="small"></span></div>
+        <div id="sv_log" class="sub small"></div>
+      </div>
+    </div>
+    <div class="card" id="rt_card"><h2>Rotator test</h2>
+      <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one. Locked during passes and for 10 minutes before one.</p>
+      <p class="small" id="rt_none" hidden></p>
+      <div id="rt_form">
+        <div class="rtpos"><div><span class="sub small">Azimuth</span><b id="rt_az">–</b></div><div><span class="sub small">Elevation</span><b id="rt_el">–</b></div><button type="button" class="mini" id="rt_read">Read</button></div>
+        <div class="row3"><label>Azimuth<input id="rt_taz" inputmode="decimal" value="180"></label><label>Elevation<input id="rt_tel" inputmode="decimal" value="45"></label></div>
+        <div class="bar2 rtquick"><span class="sub small">Quick:</span><button type="button" class="mini" data-q="0,0">N 0°</button><button type="button" class="mini" data-q="90,0">E</button><button type="button" class="mini" data-q="180,0">S</button><button type="button" class="mini" data-q="270,0">W</button><button type="button" class="mini" data-q="0,90">Up</button></div>
+        <div class="bar2"><button type="button" class="primary" id="rt_go">Go</button><button type="button" id="rt_stop" class="danger">Stop</button><button type="button" id="rt_park">Park</button></div>
+        <p id="rt_msg" class="small"></p>
+      </div>
+    </div>
     </div>
     <div class="card"><h2>Other settings in config.yml</h2><p class="sub" id="other"></p></div>
     <div class="bar2 sticky"><button type="button" id="review" class="primary">Review changes</button><span id="emsg" class="bad"></span></div>
@@ -2964,7 +3231,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt();
+  openMqtt(); openSstv(); openRotor();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -3010,6 +3277,78 @@ $('mq_save').addEventListener('click', () => mqSend('/api/mqtt', 'Saving…'));
 $('mq_test').addEventListener('click', () => mqSend('/api/mqtt/test', 'Sending a test message…'));
 $('mq_undo').addEventListener('click', () => { if (confirm('Put back the MQTT settings from before the last change?')) mqSend('/api/mqtt/undo', 'Restoring…'); });
 $('mq_copy').addEventListener('click', () => navigator.clipboard && navigator.clipboard.writeText($('mq_cmd').textContent));
+// ---------- SSTV pictures ----------
+let SV = null;
+async function openSstv() {
+  const r = await fetch('/api/sstv', {cache: 'no-store'}); if (!r.ok) return;
+  SV = await r.json();
+  const why = !SV.grader ? 'Needs the station-side grader, which runs the decoder after each pass. Install it with the install.sh line shown under Grade publishing.'
+    : !SV.decoder ? 'The SSTV decoder (kit_sstv.py) isn\'t on this station yet: re-run install.sh to add it.' : '';
+  $('sv_none').hidden = !why; $('sv_none').textContent = why; $('sv_form').hidden = !SV.grader;
+  $('sv_on').checked = SV.on; $('sv_up').checked = SV.upload; svTags(); svLog();
+}
+function svName(n) { return (SV.names && SV.names[n]) || ('#' + n); }
+function svTags() { $('sv_tags').innerHTML = SV.sats.map((n, i) => `<span class="tag" title="NORAD ${esc(n)}">${esc(svName(n))}<button type="button" data-unsv="${i}" title="Remove">&times;</button></span>`).join(''); }
+function svLog() {
+  const L = SV.log || [];
+  $('sv_log').innerHTML = L.length ? 'Recent SSTV checks:<ul>' + L.map(e => `<li>${esc(new Date(e.at * 1000).toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}))} · <a href="https://network.satnogs.org/observations/${esc(e.obs)}/" target="_blank" rel="noopener">#${esc(e.obs)}</a> ${esc(svName(e.norad))}: ${esc(e.note || '')}${(e.pictures || []).length ? ' (' + esc(e.pictures.map(p => p.mode).join(', ')) + ')' : ''}</li>`).join('') + '</ul>'
+    : (SV.on ? 'No SSTV passes checked yet.' : '');
+}
+$('sv_tags').addEventListener('click', e => { const i = e.target.dataset.unsv; if (i === undefined) return; SV.sats.splice(+i, 1); svTags(); });
+$('sv_add').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' && e.key !== ',') return; e.preventDefault();
+  const n = parseInt($('sv_add').value, 10); if (n > 0 && !SV.sats.includes(n)) { SV.sats.push(n); svTags(); } $('sv_add').value = '';
+});
+$('sv_add').addEventListener('blur', () => { const n = parseInt($('sv_add').value, 10); if (n > 0 && !SV.sats.includes(n)) { SV.sats.push(n); svTags(); } $('sv_add').value = ''; });
+$('sv_reset').addEventListener('click', () => { SV.sats = SV.default.slice(); svTags(); $('sv_msg').className = 'small sub'; $('sv_msg').textContent = 'Default list back: click Save.'; });
+$('sv_save').addEventListener('click', async () => {
+  $('sv_msg').className = 'small sub'; $('sv_msg').textContent = 'Saving…';
+  const r = await post('/api/sstv', {on: $('sv_on').checked, upload: $('sv_up').checked, sats: SV.sats});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('sv_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('sv_msg').textContent = r.j.msg || r.j.error || '';
+  if (r.ok) { const m = $('sv_msg').textContent; await openSstv(); $('sv_msg').textContent = m; $('sv_msg').className = 'small ok'; }
+});
+// ---------- rotator test ----------
+let RT_POLL = null;
+function rtShow(j) {
+  if (j.az !== undefined) { $('rt_az').textContent = Math.round(j.az) + '°'; $('rt_el').textContent = Math.round(j.el) + '°'; }
+  if (j.error) { $('rt_msg').className = 'small bad'; $('rt_msg').textContent = j.error; }
+}
+async function openRotor() {
+  const r = await fetch('/api/rotor', {cache: 'no-store'}); if (!r.ok) return;
+  const j = await r.json();
+  $('rt_none').hidden = j.enabled; $('rt_form').hidden = !j.enabled;
+  $('rt_none').className = 'small sub';
+  $('rt_none').textContent = j.enabled ? '' : 'No rotator is set up on this station ("Rotator in use" is off above).';
+  $('rt_tel').max = j.flip ? 180 : 90;
+  if (j.enabled) { $('rt_msg').className = 'small sub'; $('rt_msg').textContent = j.model ? `${j.model}${j.port ? ' on ' + j.port : ''}` : ''; rtShow(j); }
+}
+async function rtCmd(cmd, extra, busy) {
+  clearInterval(RT_POLL); RT_POLL = null;
+  ['rt_go', 'rt_park', 'rt_read'].forEach(i => $(i).disabled = true);
+  $('rt_msg').className = 'small sub'; $('rt_msg').textContent = busy;
+  const r = await post('/api/rotor', Object.assign({cmd}, extra || {}));
+  ['rt_go', 'rt_park', 'rt_read'].forEach(i => $(i).disabled = false);
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  rtShow(r.j);
+  if (!r.ok) return;
+  $('rt_msg').className = 'small ok';
+  if (cmd === 'goto' || cmd === 'park') {
+    $('rt_msg').textContent = 'Moving… (position updates every 3 s; Stop halts it)';
+    let n = 0, last = '';
+    RT_POLL = setInterval(async () => {
+      const p = await post('/api/rotor', {cmd: 'read'}); rtShow(p.j);
+      const now = p.j.az + ',' + p.j.el;
+      if (!p.ok || ++n > 60 || now === last) { clearInterval(RT_POLL); RT_POLL = null; if (p.ok) { $('rt_msg').className = 'small ok'; $('rt_msg').textContent = 'Stopped moving.'; } }
+      last = now;
+    }, 3000);
+  } else $('rt_msg').textContent = cmd === 'stop' ? 'Stop sent.' : 'Position read.';
+}
+$('rt_read').addEventListener('click', () => rtCmd('read', null, 'Reading…'));
+$('rt_go').addEventListener('click', () => rtCmd('goto', {az: $('rt_taz').value, el: $('rt_tel').value}, 'Sending…'));
+$('rt_stop').addEventListener('click', () => rtCmd('stop', null, 'Stopping…'));
+$('rt_park').addEventListener('click', () => { if (confirm('Send the rotator to its park position?')) rtCmd('park', null, 'Parking…'); });
+document.querySelector('.rtquick').addEventListener('click', e => { const q = e.target.dataset.q; if (!q) return; const [a, b] = q.split(','); $('rt_taz').value = a; $('rt_tel').value = b; });
 function drawFields() {
   const groups = {};
   S.fields.forEach(f => (groups[f.group] = groups[f.group] || []).push(f));
@@ -3147,7 +3486,7 @@ async function openSched() {
   $('s_log').innerHTML = SS.log.length ? SS.log.map(l => '<div>' + esc(new Date(l[0]).toLocaleString()) + ' &middot; ' + esc(l[1]) + '</div>').join('') : 'Nothing yet.';
   $('f_go').disabled = SS.busy;
   $('f_guard').checked = !!SS.guard_find;
-  $('f_guardhint').textContent = SS.light_pi ? '(recommended on this Pi: it protects recordings)' : '(optional on a Pi 4 or 5; also applies to automatic scheduling)';
+  $('f_guardhint').textContent = SS.light_pi ? '(recommended on this Pi: it protects recordings; picked satellites can still be searched)' : '(optional on a Pi 4 or 5; also applies to automatic scheduling; picked satellites can still be searched)';
   $('f_msg').textContent = SS.busy ? SS.what + '…' : (SS.error ? SS.error : (SS.found_at ? 'Found ' + SS.found.length + ' passes at ' + new Date(SS.found_at * 1000).toLocaleTimeString() + '.' : ''));
   $('f_msg').className = SS.error && !SS.busy ? 'bad' : 'sub';
   if (SS.found && !SS.busy) drawFound();
@@ -3170,7 +3509,7 @@ function drawFound() {
     <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td class="t">${esc(p.mins)} min</td>
     <td><select data-tx="${i}" class="txs">${p.tx.map(t => `<option value="${esc(t.uuid)}" data-full="${esc(txLabel(t))}" data-short="${esc(txShort(t))}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txShort(t))}</option>`).join('')}</select></td>
     <td>${p.prio ? esc(p.prio) : ''}</td>
-    <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? `<span class="sub">${FS ? 'already taken on that station' : 'overlaps a scheduled pass'}</span> ` : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
+    <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? (!FS && p.clash && p.clash.length ? clashCell(p) : `<span class="sub">${FS ? 'already taken on that station' : 'overlaps a scheduled pass'}</span> `) : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
     : '<tr><td colspan="8" class="empty">No passes found. Try more hours or a lower elevation.</td></tr>';
   document.querySelectorAll('#f_rows select.txs').forEach(sel => txFull(sel, false));
   markClashes();
@@ -3198,7 +3537,25 @@ $('f_rows').addEventListener('focusin', e => { if (e.target.classList.contains('
 $('f_rows').addEventListener('focusout', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); });
 $('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value); }
   if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.' : ''; } });
+// what's in the way on your own station, with Delete (as the station owner can on the SatNOGS site)
+function clashCell(p) {
+  return p.clash.map(c => `<span class="clashby"><span class="sub">overlaps <a href="https://network.satnogs.org/observations/${esc(c.id)}/" target="_blank" rel="noopener">#${esc(c.id)}</a> ${esc(c.sat || '')}${c.observer ? ' by ' + esc(c.observer) + (isMe(c.observer) ? ' (you)' : '') : ''}</span>
+    <button type="button" class="mini danger" data-del="${esc(c.id)}" title="Delete this observation from your station">Delete</button></span>`).join('') + ' ';
+}
+async function delObs(id, btn) {
+  const c = SS.found.flatMap(p => p.clash || []).find(x => String(x.id) === String(id)) || {id};
+  const when = c.start ? new Date(c.start).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'}) : '';
+  if (!confirm(`Delete observation #${id}${c.sat ? ' (' + c.sat + ')' : ''}${when ? ' at ' + when : ''}${c.observer ? ', scheduled by ' + c.observer : ''}, from your station?\n\nThis can't be undone. SatNOGS lets station owners do this; it's polite to only remove passes that really get in the way.`)) return;
+  btn.disabled = true; $('f_smsg').className = 'sub'; $('f_smsg').textContent = `Deleting #${id}…`;
+  const r = await post('/api/sched/delete', {id: +id});
+  if (r.status === 401) { afterLogin = 'sched'; return openSettings(); }
+  $('f_smsg').className = r.ok ? 'ok' : 'bad'; $('f_smsg').textContent = r.j.msg || r.j.error || (r.ok ? 'Deleted.' : 'Failed.');
+  if (!r.ok) { btn.disabled = false; return; }
+  SS.found.forEach(p => { if (p.clash) { p.clash = p.clash.filter(x => String(x.id) !== String(id)); if (!p.clash.length && !p.scheduled) { p.conflict = false; delete p.clash; } } });
+  drawFound(); load();
+}
 $('f_rows').addEventListener('click', e => {
+  if (e.target.dataset.del !== undefined) return delObs(e.target.dataset.del, e.target);
   const i = e.target.dataset.star; if (i === undefined) return;
   const p = SS.found[+i], tx = document.querySelector(`[data-tx="${i}"]`).value;
   if (!PL.some(x => x.norad === p.norad)) { PL.push({norad: p.norad, name: p.name, prio: 50, tx: (p.tx.find(t => t.uuid === tx) || {}).gr ? tx : grTx(p.tx, tx), txs: p.tx}); PLdirty = true; drawPL(); $('p_msg').textContent = p.name + ' added: click Save list.'; }

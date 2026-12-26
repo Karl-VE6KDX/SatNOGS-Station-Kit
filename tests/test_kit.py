@@ -39,7 +39,7 @@ class Build(unittest.TestCase):
 
     def test_versions_match(self):
         v = open(os.path.join(ROOT, "KIT_VERSION")).read().strip()
-        for path in ("dashboard/satnogs-dash.py", "grader/grade_obs.py", "grader/grade_watcher.py"):
+        for path in ("dashboard/satnogs-dash.py", "grader/grade_obs.py", "grader/grade_watcher.py", "grader/kit_sstv.py"):
             self.assertIn('KIT_VERSION = "%s"' % v, open(os.path.join(ROOT, path)).read(), path)
 
     def test_old_version_file_frozen(self):
@@ -188,6 +188,116 @@ class History(unittest.TestCase):
         self.assertNotIn("43", dash.usage["pics"])
 
 
+try:
+    import numpy, scipy, soundfile, PIL      # what the SatNOGS client container has
+    HAVE_DSP = True
+except ImportError:
+    HAVE_DSP = False
+
+
+def sstv_audio(path, kind="r36", noise=0.25, rate=48000, gap=5.0):
+    """A test recording: noise, an SSTV picture (Robot 36 or Martin 2), noise. Made here so the
+    tests don't need an SSTV encoder."""
+    import numpy as np, soundfile
+    seg = [(1900, 300), (1200, 10), (1900, 300), (1200, 30)]            # leader, break, leader, start bit
+    vis = 8 if kind == "r36" else 40
+    bits = [(vis >> k) & 1 for k in range(7)]
+    seg += [(1100 if b else 1300, 30) for b in bits + [sum(bits) % 2]] + [(1200, 30)]
+    lum = lambda v: 1500 + v * 800 / 255
+    def scan(vals, ms):
+        return [(lum(v), ms / len(vals)) for v in vals]
+    x = np.arange(320)
+    for y in range(240 if kind == "r36" else 256):
+        bar = ((x // 40 + y // 40) % 2) * 200 + 30                       # a checkerboard
+        if kind == "r36":
+            seg += [(1200, 9), (1500, 3)] + scan(bar, 88) + [(1500 if y % 2 == 0 else 2300, 4.5), (1900, 1.5)] + scan(np.full(320, 128), 44)
+        else:
+            seg += [(1200, 4.862), (1500, 0.572)]
+            for c in range(3):
+                seg += scan(bar, 73.216) + [(1500, 0.572)]
+    t_end = np.cumsum([ms for _, ms in seg]) / 1000
+    n = int(t_end[-1] * rate)
+    idx = np.searchsorted(t_end, (np.arange(n) + 0.5) / rate)
+    freqs = np.array([hz for hz, _ in seg])[np.minimum(idx, len(seg) - 1)]
+    sig = 0.5 * np.sin(2 * np.pi * np.cumsum(freqs) / rate)
+    rng = np.random.default_rng(3)
+    pad = rng.normal(0, noise, int(gap * rate))
+    a = np.concatenate([pad, sig + rng.normal(0, noise, n), pad]).astype("float32")
+    soundfile.write(path, a / np.abs(a).max() * 0.9, rate)
+
+
+@unittest.skipUnless(HAVE_DSP, "numpy/scipy/soundfile/Pillow not installed")
+class Sstv(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.k = load("kit_sstv", "grader/kit_sstv.py")
+
+    def test_robot36_found_and_straight(self):
+        f = os.path.join(TMP, "r36.wav")
+        sstv_audio(f, "r36")
+        pics, notes = self.k.decode_file(f)
+        self.assertEqual(len(pics), 1, notes)
+        img, info = pics[0]
+        self.assertEqual((info["mode"], img.shape[:2]), ("Robot 36", (240, 320)))
+        self.assertGreater(info["corr"], 0.5)
+        g = img.mean(-1)
+        self.assertGreater(g[100, 60] - g[100, 20], 80)                     # checkerboard squares where they belong
+
+    def test_martin2(self):
+        f = os.path.join(TMP, "m2.wav")
+        sstv_audio(f, "m2")
+        pics, notes = self.k.decode_file(f)
+        self.assertEqual([p[1]["mode"] for p in pics], ["Martin 2"], notes)
+
+    def test_noise_gives_nothing(self):
+        import numpy as np, soundfile
+        f = os.path.join(TMP, "noise.wav")
+        soundfile.write(f, np.random.default_rng(5).normal(0, 0.3, 48000 * 120).astype("float32"), 48000)
+        self.assertEqual(self.k.decode_file(f)[0], [])
+
+
+class DeletePass(unittest.TestCase):
+    """Deleting a pass that's in the way: only future observations on this station."""
+
+    def setUp(self):
+        self.calls = []
+        self.orig = (dash.http_json, dash.tokens, dash.station_id)
+        dash.tokens = lambda: ("tok", "")
+        dash.station_id = lambda: "2009"
+
+    def tearDown(self):
+        dash.http_json, dash.tokens, dash.station_id = self.orig
+
+    def fake(self, obs):
+        def http_json(url, token=None, body=None, timeout=60, method=None):
+            self.calls.append((method or "GET", url))
+            return (200, {"detail": "Observation deleted successfully."}) if method == "DELETE" else (200, obs)
+        dash.http_json = http_json
+
+    def test_deletes_future_obs_on_this_station(self):
+        self.fake({"id": 5, "ground_station": 2009, "status": "future", "start": iso(time.time() + 3600), "norad_cat_id": 25544})
+        ok, msg = dash.delete_obs(5)
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.calls[-1], ("DELETE", dash.NET + "/observations/5/"))
+
+    def test_refuses_other_station_and_started(self):
+        self.fake({"id": 6, "ground_station": 1920, "status": "future", "start": iso(time.time() + 3600)})
+        self.assertFalse(dash.delete_obs(6)[0])
+        self.fake({"id": 7, "ground_station": 2009, "status": "future", "start": iso(time.time() + 20)})
+        self.assertFalse(dash.delete_obs(7)[0])
+        self.assertFalse(any(m == "DELETE" for m, _ in self.calls))
+
+
+class Rotator(unittest.TestCase):
+    def test_no_rotator_no_command(self):
+        orig = dash.rotor_info
+        dash.rotor_info = lambda: {"enabled": False, "model": "", "port": "", "flip": False}
+        try:
+            self.assertIn("error", dash.rotor_cmd("goto", 10, 10))
+        finally:
+            dash.rotor_info = orig
+
+
 class Grader(unittest.TestCase):
     """The grader copies waterfalls and decoded pictures out of the SatNOGS container with
     'docker exec ... cat' (its /tmp is a tmpfs that 'docker cp' can't see)."""
@@ -221,6 +331,19 @@ class Grader(unittest.TestCase):
         self.w.keep_picture(self.put("data_8_x.png", b"not a picture"))
         self.w.keep_picture(self.put("waterfall_9_x.png", PNG))               # not a decoded picture
         self.assertEqual(os.listdir(os.environ["PICTURE_KEEP_DIR"]), ["data_7_x.png"])
+
+    def test_sstv_pictures_collected(self):
+        out = os.path.join(TMP, "nf", "sstv", "out")
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "data_77_sstv_1.png"), "wb") as f:
+            f.write(PNG)
+        self.w.NF_HOST = os.path.join(TMP, "nf")
+        self.w.sstv_collect(set())
+        self.assertIn("data_77_sstv_1.png", os.listdir(os.environ["PICTURE_KEEP_DIR"]))
+
+    def test_sstv_off_without_settings(self):
+        self.w.SSTV_CONF = os.path.join(TMP, "none.json")
+        self.assertIsNone(self.w.sstv_conf())
 
 
 if __name__ == "__main__":
