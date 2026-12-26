@@ -205,7 +205,7 @@ function renderPics() {
     + `<div><b>${esc(p.sat || 'Observation')}</b></div><div>${esc(fmtT(p.t * 1000))}</div>`
     + `<div><a href="https://network.satnogs.org/observations/${esc(p.obs)}/" target="_blank" rel="noopener">#${esc(p.obs)}</a>${p.who && !isMe(p.who) ? ' · ' + esc(p.who) : ''}</div></div>`).join('');
 }
-// folding cards: Upcoming passes and Grade history start open, Pictures and Signal % closed;
+// folding cards (Upcoming passes on the Dashboard; the Results tab's cards) start open;
 // after that each browser remembers how you left them
 ['f_passes', 'f_history', 'f_pics', 'f_bysat', 'f_digi'].forEach(id => { const d = $(id);
   let v = null; try { v = localStorage.getItem('dash_' + id); } catch (e) {}
@@ -365,7 +365,7 @@ function drawWF() {
 }
 window.addEventListener('resize', () => { clearTimeout(drawWF.t); drawWF.t = setTimeout(drawWF, 150); });
 $('history').addEventListener('click', e => { const id = e.target.dataset.wf; if (!id) return;
-  WFsel = +id === +((WFG || [])[0] || {}).obs_id ? null : +id; WFshown = null; showWF(WFG); $('wf').scrollIntoView({behavior: 'smooth', block: 'center'}); });
+  WFsel = +id === +((WFG || [])[0] || {}).obs_id ? null : +id; WFshown = null; showTab('dash'); showWF(WFG); $('wf').scrollIntoView({behavior: 'smooth', block: 'center'}); });
 async function load() {
   try { const r = await fetch('/api/status', {cache: 'no-store'}); data = await r.json(); render(); renderUsage(); }
   catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
@@ -398,14 +398,18 @@ const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\
 const PRESETS = [['', 'SDR presets…'], ['rtl', 'RTL-SDR', 'driver=rtlsdr', '2.048e6', 'RX', '42'], ['rtl3', 'RTL-SDR on a Pi 3', 'driver=rtlsdr', '1.024e6', 'RX', '42'], ['airspyr2', 'Airspy R2', 'driver=airspy', '2.5e6', '', '43'], ['airspymini', 'Airspy Mini', 'driver=airspy', '3e6', '', '43'], ['lime', 'LimeSDR Mini', 'driver=lime', '2.048e6', 'LNAW', '20'], ['pluto', 'PlutoSDR', 'driver=plutosdr', '2e6', 'A_BALANCED', '50'], ['sdrplay', 'SDRplay', 'driver=sdrplay', '2e6', 'Tuner 1 50 ohm', '34'], ['usrp', 'USRP B200/B210', 'driver=uhd', '2e6', 'RX2', '50']];
 let S = null, applyTimer = null;
 function showTab(name) {
-  [['dash', 'tab_dash', 'dash'], ['sched', 'tab_sched', 'sched'], ['set', 'tab_set', 'settings']].forEach(([n, b, sec]) => {
+  [['dash', 'tab_dash', 'dash'], ['res', 'tab_res', 'res'], ['sched', 'tab_sched', 'sched'], ['set', 'tab_set', 'settings']].forEach(([n, b, sec]) => {
     $(b).classList.toggle('on', n === name); $(sec).hidden = n !== name; });
-  $('refresh').hidden = name !== 'dash';
+  $('refresh').hidden = name !== 'dash' && name !== 'res';
+  try { if (name === 'dash' || name === 'res') localStorage.setItem('dash_tab', name); } catch (e) {}
+  if (name === 'res') { renderPics(); if ($('f_digi').open) renderDigi(); }
   if (name === 'set') openSettings();
   if (name === 'sched') openSched();
 }
 $('tab_dash').addEventListener('click', () => showTab('dash'));
 $('tab_sched').addEventListener('click', () => showTab('sched'));
+$('tab_res').addEventListener('click', () => showTab('res'));
+try { if (localStorage.getItem('dash_tab') === 'res') showTab('res'); } catch (e) {}
 $('tab_set').addEventListener('click', () => showTab('set'));
 async function openSettings() {
   const r = await fetch('/api/settings', {cache: 'no-store'});
@@ -702,7 +706,7 @@ function drawFound() {
     if (d === lastDay) return ''; lastDay = d; return `<tr class="day"><td colspan="8">${esc(d)}</td></tr>`; };
   $('f_rows').innerHTML = F.length ? F.map((p, i) => dayRow(p) + `<tr${p.conflict ? ' class="dim"' : ''}>
     <td><input type="checkbox" data-i="${i}" ${p.conflict ? 'disabled' : ''} ${p.preselect && !p.conflict ? 'checked' : ''}></td>
-    <td class="t">${esc(hm(p.start))}&ndash;${esc(hm(p.end))}</td><td><b>${esc(p.name)}</b><span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
+    <td class="t">${esc(hm(p.start))}&ndash;${esc(hm(p.end))}</td><td><span id="kb_${i}">${kindBadge(p.tx.find(t => t.uuid === p.pick))}</span><b>${esc(p.name)}</b><span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
     <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td class="t">${esc(p.mins)} min</td>
     <td><select data-tx="${i}" class="txs">${p.tx.map(t => `<option value="${esc(t.uuid)}" data-full="${esc(txLabel(t))}" data-short="${esc(txShort(t))}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txShort(t))}</option>`).join('')}</select></td>
     <td>${p.prio ? esc(p.prio) : ''}</td>
@@ -741,12 +745,12 @@ function markClashes() {
 $('f_txallsel').addEventListener('change', e => {
   const v = e.target.value; if (!v) return;
   (SS.found || []).forEach((p, i) => { p.pick = v; const sel = document.querySelector(`[data-tx="${i}"]`);
-    if (sel) { sel.value = v; txFull(sel, false); const g = $('gr_' + i); if (g) g.hidden = !grBadge(p, v); } });
+    if (sel) { sel.value = v; txFull(sel, false); const g = $('gr_' + i); if (g) g.hidden = !grBadge(p, v); const kb = $('kb_' + i); if (kb) kb.innerHTML = kindBadge(p.tx.find(t => t.uuid === v)); } });
   const m = e.target.querySelector('option[value=""]'); if (m) m.remove();
 });
 $('f_rows').addEventListener('focusin', e => { if (e.target.classList.contains('txs')) txFull(e.target, true); });
 $('f_rows').addEventListener('focusout', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); });
-$('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; SS.found[i].pick = e.target.value; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value);
+$('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; SS.found[i].pick = e.target.value; $('kb_' + i).innerHTML = kindBadge(SS.found[i].tx.find(t => t.uuid === e.target.value)); $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value);
     const ps = new Set(SS.found.map(p => p.pick)); if ($('f_txall').hidden === false) { if (ps.size === 1) $('f_txallsel').value = e.target.value; else if (!$('f_txallsel').querySelector('option[value=""]')) { $('f_txallsel').insertAdjacentHTML('afterbegin', '<option value="">(mixed)</option>'); $('f_txallsel').value = ''; } else $('f_txallsel').value = ''; } }
   if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.' : ''; } });
 // what's in the way on your own station, with Delete (as the station owner can on the SatNOGS site)
@@ -777,8 +781,9 @@ let FSEL = [], SRES = [], SHL = -1;
 function drawTags() {
   $('f_tags').innerHTML = FSEL.map((x, i) => `<span class="tag">${esc(x.name)}<button type="button" data-untag="${i}" title="Remove">&times;</button></span>`).join('');
   // longer windows only make sense (and stay quick) for a few chosen satellites
-  [...$('f_hours').options].forEach(o => { if (o.dataset.only !== undefined) { o.disabled = !FSEL.length; o.hidden = !FSEL.length; } });
-  if (!FSEL.length && +$('f_hours').value > 24) $('f_hours').value = '24';
+  const light = FSEL.length > 0 || ['sstv', 'digi'].includes($('f_kind').value);
+  [...$('f_hours').options].forEach(o => { if (o.dataset.only !== undefined) { o.disabled = !light; o.hidden = !light; } });
+  if (!light && +$('f_hours').value > 24) $('f_hours').value = '24';
   $('f_prio').disabled = FSEL.length > 0;
 }
 $('f_tags').addEventListener('click', e => { const i = e.target.dataset.untag; if (i === undefined) return; FSEL.splice(+i, 1); drawTags(); $('f_sat').focus(); });
@@ -809,9 +814,14 @@ $('f_sat').addEventListener('keydown', e => {
 $('f_sat').addEventListener('blur', () => setTimeout(() => { $('f_sres').hidden = true; }, 150));
 $('f_st').addEventListener('change', () => { $('f_sres').hidden = true; });
 drawTags();
+// Type: SSTV, APRS/digipeaters, voice, data, CW (from SatNOGS DB modes and descriptions); remembered per browser
+const KINDS = {sstv: 'SSTV', digi: 'APRS/DIGI', voice: 'VOICE', data: 'DATA', cw: 'CW'};
+const kindBadge = t => t && t.kind ? `<span class="kind k-${esc(t.kind)}" title="Transmitter type">${esc(KINDS[t.kind] || t.kind)}</span>` : '';
+try { const k = localStorage.getItem('dash_kind'); if (k !== null) $('f_kind').value = k; } catch (e) {}
+$('f_kind').addEventListener('change', () => { try { localStorage.setItem('dash_kind', $('f_kind').value); } catch (e) {} drawTags(); });
 $('f_go').addEventListener('click', async () => {
   $('f_msg').className = 'sub'; $('f_msg').textContent = 'Starting…';
-  const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad)});
+  const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad), kind: $('f_kind').value});
   if (r.status === 401) return openSched();
   if (!r.ok) { $('f_msg').className = 'bad'; $('f_msg').textContent = r.j.error || 'Failed'; return; }
   setTimeout(openSched, 800);

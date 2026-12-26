@@ -306,6 +306,20 @@ class Digipeater(unittest.TestCase):
         self.assertEqual(dash.digi_add(frames), [])                       # files already read
 
 
+class TransmitterTypes(unittest.TestCase):
+    """Find passes > Type: what each transmitter is for, from SatNOGS DB mode and description."""
+
+    def test_kinds(self):
+        k = lambda d, m: dash.tx_kind({"description": d, "mode": m})
+        self.assertEqual(k("Mode U - SSTV", "SSTV"), "sstv")
+        self.assertEqual(k("Mode U - Robot 36 SSTV", "FM"), "sstv")
+        self.assertEqual(k("Mode V APRS", "AFSK"), "digi")
+        self.assertEqual(k("Mode U/U - FSK9k6 - Digipeater", "FSK"), "digi")
+        self.assertEqual(k("Mode V/U FM - Voice Repeater CTCSS 67.0 Hz", "FM"), "voice")
+        self.assertEqual(k("Mode U - CW", "CW"), "cw")
+        self.assertEqual(k("Mode U - GMSK4k8 - AX.25", "GMSK"), "data")
+
+
 class DeletePass(unittest.TestCase):
     """Deleting a pass that's in the way: only future observations on this station."""
 

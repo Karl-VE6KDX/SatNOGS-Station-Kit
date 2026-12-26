@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.37.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
     SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
@@ -1302,6 +1302,25 @@ bootcmd:
         return {"stations": rows, "me": me["owner"], "can_others": can, "favs_offline": gone}
 
 
+    # What a transmitter is for, read from its SatNOGS DB mode and description. Used by Find passes
+    # "Type" and shown on each pass. Rules in one place so a satellite that's missed is easy to add.
+    TX_KINDS = ("sstv", "digi", "voice", "data", "cw")
+    LIGHT_KINDS = ("sstv", "digi")          # few satellites: searched like a handful of picked ones
+
+
+    def tx_kind(t):
+        d, m = str(t.get("desc") or t.get("description") or "").lower(), str(t.get("mode") or "").upper()
+        if m == "SSTV" or re.search(r"sstv|robot ?(36|72)|\bpd ?(50|90|120|160|180|240)\b|martin|scottie", d):
+            return "sstv"
+        if re.search(r"digi|aprs", d) and not re.search(r"voice", d) and m not in ("FM", "FMN", "SSB", "USB", "LSB", "CW"):
+            return "digi"
+        if m in ("FM", "FMN", "SSB", "USB", "LSB") or re.search(r"repeater|voice|transponder|linear", d):
+            return "voice"
+        if m == "CW":
+            return "cw"
+        return "data"
+
+
     def candidates(meta=None):
         """Satellites with an active transmitter in the station's antenna range and a TLE."""
         other = meta is not None
@@ -1330,6 +1349,7 @@ bootcmd:
             s["tx"].append({"uuid": x["uuid"], "desc": ("frequency violator · " if fv else "") + (x.get("description") or ""),
                             "mode": x.get("mode") or "", "freq": round(f / 1e6, 3), "fv": fv,
                             "gr": gr_tx_ok(n, f / 1e6, x.get("mode"))})
+            s["tx"][-1]["kind"] = tx_kind(x)
         return meta, sats
 
 
@@ -1429,11 +1449,14 @@ bootcmd:
     NET_AHEAD = 48 * 3600
 
 
-    def compute_passes(hours, min_el, norads=None, target=None):
-        """Passes for this station, or for another station `target` (a green_stations() entry)."""
+    def compute_passes(hours, min_el, norads=None, target=None, kind=None):
+        """Passes for this station, or for another station `target` (a green_stations() entry).
+        With `kind`, only satellites with a transmitter of that type (see tx_kind)."""
         meta, sats = candidates(target)
         if norads is not None:
             sats = {n: s for n, s in sats.items() if n in norads}
+        if kind:
+            sats = {n: s for n, s in sats.items() if any(t.get("kind") == kind for t in s["tx"])}
         obs = _observer(meta["lat"], meta["lon"], meta["alt"])
         now = time.time()
         t0, t1 = now + 10 * 60, now + hours * 3600
@@ -1722,18 +1745,22 @@ bootcmd:
         return chosen
 
 
-    def manual_find(hours, min_el, prio_only, target=None, only=None):
+    def manual_find(hours, min_el, prio_only, target=None, only=None, kind=None):
         def job():
             cfg = sched_cfg()
             norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
             if only:
                 norads = set(only) if norads is None else norads & set(only)
-            found = compute_passes(hours, min_el, norads, target)
+            found = compute_passes(hours, min_el, norads, target, kind)
             pr = {p["norad"]: p for p in cfg["priorities"]}
             gr_on = gr_on_for(target)
             for p in found:
                 p["prio"] = pr.get(p["norad"], {}).get("prio", 0)
-                p["pick"] = choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
+                if kind:                           # the transmitter of the type asked for, GR one first
+                    of = [t for t in p["tx"] if t.get("kind") == kind]
+                    p["pick"] = choose_tx(of, pr.get(p["norad"]), gr_on) if of else choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
+                else:
+                    p["pick"] = choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
                 p["preselect"] = False
             if target:                             # someone else's station: suggest, you confirm
                 for p in pretick(found, pr):
@@ -3074,24 +3101,28 @@ bootcmd:
                 if path == "/api/sched/find":
                     try:
                         only = [int(n) for n in (body.get("only") or [])][:10]
-                        # a few chosen satellites can be looked up further ahead
-                        hours = max(1, min(48 if only else 24, int(body.get("hours", 12))))
+                        kind = body.get("kind") or None
+                        if kind is not None and kind not in TX_KINDS:
+                            raise ValueError
+                        light = bool(only) or kind in LIGHT_KINDS
+                        # a few chosen satellites (or a short type list) can be looked up further ahead
+                        hours = max(1, min(48 if light else 24, int(body.get("hours", 12))))
                         min_el = max(0, min(90, int(body.get("min_el", 20))))
                         other = int(body.get("station") or 0)
                     except (TypeError, ValueError):
                         return self.send(400, {"error": "bad request"})
                     # A search for a few picked satellites is light (a handful of orbits), so it may run
                     # during a pass; a full search of every satellite still waits when the guard is on.
-                    why = None if only else sched_guard()
+                    why = None if light else sched_guard()
                     if why:
-                        return self.send(409, {"error": why + " (Searching for up to 10 picked satellites works during a pass.)"})
+                        return self.send(409, {"error": why + " (Searching for up to 10 picked satellites, or the SSTV or APRS / digipeater type, works during a pass.)"})
                     target = None
                     if other and str(other) != str(station_id()):
                         try:
                             target = other_station(other)
                         except Exception as e:
                             return self.send(409, {"error": str(e)[:300]})
-                    if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only):
+                    if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only, kind):
                         return self.send(409, {"error": "Already working on something; try again in a moment."})
                     return self.send(200, {"ok": True})
                 items = []
@@ -3182,7 +3213,7 @@ bootcmd:
     /* phones */
     @media (max-width:640px){
     header{padding:12px 14px 4px;gap:4px 10px}h1{font-size:19px;line-height:1.25;flex-basis:100%}
-    nav{margin-left:0;flex-basis:100%;order:9}nav .tab{flex:1;padding:7px 4px}
+    nav{margin-left:0;flex-basis:100%;order:9;gap:4px}nav .tab{flex:1;padding:7px 2px;font-size:14px;min-width:0}
     main{padding:10px 12px 22px;gap:12px}.card{padding:13px 14px;border-radius:12px}
     .grid2{gap:12px}.col{gap:12px}#stale,#updnote,#satnote{margin-left:12px;margin-right:12px}
     .scroll{max-height:none;overflow-x:auto;-webkit-overflow-scrolling:touch}
@@ -3222,10 +3253,12 @@ bootcmd:
     #digilist tr{display:grid;grid-template-columns:auto 1fr auto;column-gap:10px;row-gap:2px;padding:7px 4px;border-bottom:1px solid var(--line)}
     #digilist tr td{border:0;padding:0}#digilist td:nth-child(1){grid-column:1/span 2;color:var(--mute)}#digilist td:nth-child(2){grid-column:3;text-align:right;color:var(--mute)}
     #digilist td:nth-child(3){grid-row:2;grid-column:1}#digilist td:nth-child(4){display:none}#digilist td:nth-child(5){grid-row:2;grid-column:2/span 2}}
+    .logcard{flex:1;display:flex;flex-direction:column;min-height:0}.logcard #s_log{flex:1;overflow:auto;max-height:340px}
+    .kind.k-sstv{color:#b05cff}.kind.k-digi{color:var(--acc)}.kind.k-voice{color:var(--ok)}.kind.k-cw{color:var(--warn)}
     </style></head><body>
     <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
     <button id="refresh" type="button">Refresh</button><button id="theme" type="button" title="Colours: follow this device, always dark, or always light"></button>
-    <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
+    <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_res" class="tab">Results</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
     <div id="stale" class="stale" hidden></div>
     <div id="updnote" class="stale" hidden></div>
     <div id="satnote" class="stale" hidden></div>
@@ -3234,15 +3267,17 @@ bootcmd:
     <section class="card usecard"><div class="hrow"><h2>Who uses this station</h2><div class="seg" id="useseg"><button type="button" data-p="week">Week</button><button type="button" data-p="month">Month</button><button type="button" data-p="year">Year</button></div></div><div id="usage" class="empty">Loading…</div></section></div>
     <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
     <section class="card wfcard"><h2>Last pass waterfall</h2><div id="wf" class="empty">Loading…</div></section></div></div>
-    <details class="card wide fold" id="f_pics"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
-    <details class="card wide fold" id="f_digi" hidden><summary><h2>Digipeater traffic</h2><span class="sub small" id="diginote"></span><span class="chev">&#9662;</span></summary>
+    <details class="card wide fold" id="f_passes" data-open="1"><summary><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="passes" style="margin-top:10px"></div></details>
+    </main>
+    <main id="res" hidden>
+    <details class="card wide fold" id="f_history" data-open="1"><summary><h2>Grade history</h2><span class="sub small" id="tograde"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="history" style="margin-top:10px"></div></details>
+    <details class="card wide fold" id="f_pics" data-open="1"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
+    <details class="card wide fold" id="f_digi" data-open="1" hidden><summary><h2>Digipeater traffic</h2><span class="sub small" id="diginote"></span><span class="chev">&#9662;</span></summary>
     <div style="margin-top:10px"><div class="hrow"><div class="seg" id="digiseg"><button type="button" data-d="1">24 h</button><button type="button" data-d="7">7 days</button><button type="button" data-d="30">30 days</button></div>
     <label class="chk small" style="margin:0"><input type="checkbox" id="digibeac"> Show satellite beacons</label></div>
     <div id="digimap" hidden></div><p class="sub small" id="digimapnote" hidden></p>
     <div class="scroll" id="digilist"></div></div></details>
-    <details class="card wide fold" id="f_passes" data-open="1"><summary><h2>Upcoming passes</h2><span class="sub small" id="passcount"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="passes" style="margin-top:10px"></div></details>
-    <details class="card wide fold" id="f_history" data-open="1"><summary><h2>Grade history</h2><span class="sub small" id="tograde"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="history" style="margin-top:10px"></div></details>
-    <details class="card wide fold" id="f_bysat"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
+    <details class="card wide fold" id="f_bysat" data-open="1"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
     </main>
     <section id="sched" hidden>
       <div id="s_login" class="card narrow" hidden>
@@ -3253,6 +3288,7 @@ bootcmd:
       <div id="s_main" hidden>
         <div id="s_warn" class="stale" hidden></div>
         <div class="grid2">
+          <div class="col">
           <div class="card">
             <h2>Automatic hourly scheduling</h2>
             <label class="chk"><input type="checkbox" id="s_auto"> Every hour, fill free time with satellites from my priority list</label>
@@ -3263,6 +3299,8 @@ bootcmd:
             <p class="sub small">Short look-aheads leave the later hours free for other SatNOGS users. Passes already scheduled are never overlapped. It never runs during an observation.</p>
             <button type="button" class="primary" id="s_saveauto">Save</button> <span id="s_automsg" class="sub"></span>
             <p class="sub small" id="s_autostate"></p>
+          </div>
+          <div class="card logcard"><h2>Scheduler log</h2><div id="s_log" class="sub small"></div></div>
           </div>
           <div class="card">
             <h2>Find passes to schedule</h2>
@@ -3281,6 +3319,7 @@ bootcmd:
               <div class="satpick"><span id="f_tags"></span><input id="f_sat" placeholder="Type a name, call sign or NORAD number" autocomplete="off"></div>
               <div id="f_sres" class="sres" hidden></div>
             </label>
+            <label>Type <small class="sub">(what the transmitter is for)</small><select id="f_kind"><option value="">All transmitters</option><option value="sstv">SSTV pictures</option><option value="digi">APRS / digipeaters</option><option value="voice">Voice repeaters (FM, linear)</option><option value="data">Telemetry / data</option><option value="cw">CW beacons</option></select></label>
             <label class="chk"><input type="checkbox" id="f_prio"> Only satellites in my priority list</label>
             <label class="chk"><input type="checkbox" id="f_guard"> Wait while this station is recording <small id="f_guardhint"></small></label>
             <p class="sub small" id="f_hint">Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.</p>
@@ -3313,7 +3352,6 @@ bootcmd:
           <p class="sub small">Scheduled from this dashboard, from the last 3 days and upcoming. Your station-side grader only sees your own stations, so vet these on the SatNOGS site.</p>
           <div class="scroll"><table><thead><tr><th>Time</th><th>Station</th><th>Satellite</th><th>Status</th><th>Obs</th></tr></thead><tbody id="o_rows"></tbody></table></div>
         </div>
-        <div class="card"><h2>Scheduler log</h2><div id="s_log" class="sub small"></div></div>
       </div>
     </section>
     <section id="settings" hidden>
@@ -3602,7 +3640,7 @@ bootcmd:
         + `<div><b>${esc(p.sat || 'Observation')}</b></div><div>${esc(fmtT(p.t * 1000))}</div>`
         + `<div><a href="https://network.satnogs.org/observations/${esc(p.obs)}/" target="_blank" rel="noopener">#${esc(p.obs)}</a>${p.who && !isMe(p.who) ? ' · ' + esc(p.who) : ''}</div></div>`).join('');
     }
-    // folding cards: Upcoming passes and Grade history start open, Pictures and Signal % closed;
+    // folding cards (Upcoming passes on the Dashboard; the Results tab's cards) start open;
     // after that each browser remembers how you left them
     ['f_passes', 'f_history', 'f_pics', 'f_bysat', 'f_digi'].forEach(id => { const d = $(id);
       let v = null; try { v = localStorage.getItem('dash_' + id); } catch (e) {}
@@ -3762,7 +3800,7 @@ bootcmd:
     }
     window.addEventListener('resize', () => { clearTimeout(drawWF.t); drawWF.t = setTimeout(drawWF, 150); });
     $('history').addEventListener('click', e => { const id = e.target.dataset.wf; if (!id) return;
-      WFsel = +id === +((WFG || [])[0] || {}).obs_id ? null : +id; WFshown = null; showWF(WFG); $('wf').scrollIntoView({behavior: 'smooth', block: 'center'}); });
+      WFsel = +id === +((WFG || [])[0] || {}).obs_id ? null : +id; WFshown = null; showTab('dash'); showWF(WFG); $('wf').scrollIntoView({behavior: 'smooth', block: 'center'}); });
     async function load() {
       try { const r = await fetch('/api/status', {cache: 'no-store'}); data = await r.json(); render(); renderUsage(); }
       catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
@@ -3795,14 +3833,18 @@ bootcmd:
     const PRESETS = [['', 'SDR presets…'], ['rtl', 'RTL-SDR', 'driver=rtlsdr', '2.048e6', 'RX', '42'], ['rtl3', 'RTL-SDR on a Pi 3', 'driver=rtlsdr', '1.024e6', 'RX', '42'], ['airspyr2', 'Airspy R2', 'driver=airspy', '2.5e6', '', '43'], ['airspymini', 'Airspy Mini', 'driver=airspy', '3e6', '', '43'], ['lime', 'LimeSDR Mini', 'driver=lime', '2.048e6', 'LNAW', '20'], ['pluto', 'PlutoSDR', 'driver=plutosdr', '2e6', 'A_BALANCED', '50'], ['sdrplay', 'SDRplay', 'driver=sdrplay', '2e6', 'Tuner 1 50 ohm', '34'], ['usrp', 'USRP B200/B210', 'driver=uhd', '2e6', 'RX2', '50']];
     let S = null, applyTimer = null;
     function showTab(name) {
-      [['dash', 'tab_dash', 'dash'], ['sched', 'tab_sched', 'sched'], ['set', 'tab_set', 'settings']].forEach(([n, b, sec]) => {
+      [['dash', 'tab_dash', 'dash'], ['res', 'tab_res', 'res'], ['sched', 'tab_sched', 'sched'], ['set', 'tab_set', 'settings']].forEach(([n, b, sec]) => {
         $(b).classList.toggle('on', n === name); $(sec).hidden = n !== name; });
-      $('refresh').hidden = name !== 'dash';
+      $('refresh').hidden = name !== 'dash' && name !== 'res';
+      try { if (name === 'dash' || name === 'res') localStorage.setItem('dash_tab', name); } catch (e) {}
+      if (name === 'res') { renderPics(); if ($('f_digi').open) renderDigi(); }
       if (name === 'set') openSettings();
       if (name === 'sched') openSched();
     }
     $('tab_dash').addEventListener('click', () => showTab('dash'));
     $('tab_sched').addEventListener('click', () => showTab('sched'));
+    $('tab_res').addEventListener('click', () => showTab('res'));
+    try { if (localStorage.getItem('dash_tab') === 'res') showTab('res'); } catch (e) {}
     $('tab_set').addEventListener('click', () => showTab('set'));
     async function openSettings() {
       const r = await fetch('/api/settings', {cache: 'no-store'});
@@ -4099,7 +4141,7 @@ bootcmd:
         if (d === lastDay) return ''; lastDay = d; return `<tr class="day"><td colspan="8">${esc(d)}</td></tr>`; };
       $('f_rows').innerHTML = F.length ? F.map((p, i) => dayRow(p) + `<tr${p.conflict ? ' class="dim"' : ''}>
         <td><input type="checkbox" data-i="${i}" ${p.conflict ? 'disabled' : ''} ${p.preselect && !p.conflict ? 'checked' : ''}></td>
-        <td class="t">${esc(hm(p.start))}&ndash;${esc(hm(p.end))}</td><td><b>${esc(p.name)}</b><span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
+        <td class="t">${esc(hm(p.start))}&ndash;${esc(hm(p.end))}</td><td><span id="kb_${i}">${kindBadge(p.tx.find(t => t.uuid === p.pick))}</span><b>${esc(p.name)}</b><span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
         <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td class="t">${esc(p.mins)} min</td>
         <td><select data-tx="${i}" class="txs">${p.tx.map(t => `<option value="${esc(t.uuid)}" data-full="${esc(txLabel(t))}" data-short="${esc(txShort(t))}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txShort(t))}</option>`).join('')}</select></td>
         <td>${p.prio ? esc(p.prio) : ''}</td>
@@ -4138,12 +4180,12 @@ bootcmd:
     $('f_txallsel').addEventListener('change', e => {
       const v = e.target.value; if (!v) return;
       (SS.found || []).forEach((p, i) => { p.pick = v; const sel = document.querySelector(`[data-tx="${i}"]`);
-        if (sel) { sel.value = v; txFull(sel, false); const g = $('gr_' + i); if (g) g.hidden = !grBadge(p, v); } });
+        if (sel) { sel.value = v; txFull(sel, false); const g = $('gr_' + i); if (g) g.hidden = !grBadge(p, v); const kb = $('kb_' + i); if (kb) kb.innerHTML = kindBadge(p.tx.find(t => t.uuid === v)); } });
       const m = e.target.querySelector('option[value=""]'); if (m) m.remove();
     });
     $('f_rows').addEventListener('focusin', e => { if (e.target.classList.contains('txs')) txFull(e.target, true); });
     $('f_rows').addEventListener('focusout', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); });
-    $('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; SS.found[i].pick = e.target.value; $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value);
+    $('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; SS.found[i].pick = e.target.value; $('kb_' + i).innerHTML = kindBadge(SS.found[i].tx.find(t => t.uuid === e.target.value)); $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value);
         const ps = new Set(SS.found.map(p => p.pick)); if ($('f_txall').hidden === false) { if (ps.size === 1) $('f_txallsel').value = e.target.value; else if (!$('f_txallsel').querySelector('option[value=""]')) { $('f_txallsel').insertAdjacentHTML('afterbegin', '<option value="">(mixed)</option>'); $('f_txallsel').value = ''; } else $('f_txallsel').value = ''; } }
       if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.' : ''; } });
     // what's in the way on your own station, with Delete (as the station owner can on the SatNOGS site)
@@ -4174,8 +4216,9 @@ bootcmd:
     function drawTags() {
       $('f_tags').innerHTML = FSEL.map((x, i) => `<span class="tag">${esc(x.name)}<button type="button" data-untag="${i}" title="Remove">&times;</button></span>`).join('');
       // longer windows only make sense (and stay quick) for a few chosen satellites
-      [...$('f_hours').options].forEach(o => { if (o.dataset.only !== undefined) { o.disabled = !FSEL.length; o.hidden = !FSEL.length; } });
-      if (!FSEL.length && +$('f_hours').value > 24) $('f_hours').value = '24';
+      const light = FSEL.length > 0 || ['sstv', 'digi'].includes($('f_kind').value);
+      [...$('f_hours').options].forEach(o => { if (o.dataset.only !== undefined) { o.disabled = !light; o.hidden = !light; } });
+      if (!light && +$('f_hours').value > 24) $('f_hours').value = '24';
       $('f_prio').disabled = FSEL.length > 0;
     }
     $('f_tags').addEventListener('click', e => { const i = e.target.dataset.untag; if (i === undefined) return; FSEL.splice(+i, 1); drawTags(); $('f_sat').focus(); });
@@ -4206,9 +4249,14 @@ bootcmd:
     $('f_sat').addEventListener('blur', () => setTimeout(() => { $('f_sres').hidden = true; }, 150));
     $('f_st').addEventListener('change', () => { $('f_sres').hidden = true; });
     drawTags();
+    // Type: SSTV, APRS/digipeaters, voice, data, CW (from SatNOGS DB modes and descriptions); remembered per browser
+    const KINDS = {sstv: 'SSTV', digi: 'APRS/DIGI', voice: 'VOICE', data: 'DATA', cw: 'CW'};
+    const kindBadge = t => t && t.kind ? `<span class="kind k-${esc(t.kind)}" title="Transmitter type">${esc(KINDS[t.kind] || t.kind)}</span>` : '';
+    try { const k = localStorage.getItem('dash_kind'); if (k !== null) $('f_kind').value = k; } catch (e) {}
+    $('f_kind').addEventListener('change', () => { try { localStorage.setItem('dash_kind', $('f_kind').value); } catch (e) {} drawTags(); });
     $('f_go').addEventListener('click', async () => {
       $('f_msg').className = 'sub'; $('f_msg').textContent = 'Starting…';
-      const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad)});
+      const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad), kind: $('f_kind').value});
       if (r.status === 401) return openSched();
       if (!r.ok) { $('f_msg').className = 'bad'; $('f_msg').textContent = r.j.error || 'Failed'; return; }
       setTimeout(openSched, 800);
@@ -4442,7 +4490,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.37.0"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -4803,7 +4851,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.37.0"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -5170,7 +5218,7 @@ bootcmd:
     import time
     import urllib.request
 
-    KIT_VERSION = "2026.36.0"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.37.0"   # SatNOGS Station Kit version
     HOME = os.getenv("KIT_SSTV_HOME", "/opt/satnogs-non-free/sstv")
     DATA = os.getenv("SATNOGS_OUTPUT_PATH", "/tmp/.satnogs/data")
     API = os.getenv("SATNOGS_NETWORK_API_URL", "https://network.satnogs.org/api/").rstrip("/") + "/"
