@@ -9,6 +9,8 @@ Every few seconds it:
      a pass until the client uploads them a few minutes later),
   2. waits until the file has stopped growing, then runs
      grade_obs.py --grade <ID> <PNG> inside the container,
+  2b. with SSTV pictures switched on, hands each finished pass recording to
+     kit_sstv.py in the container and copies the pictures it finds,
   3. if MQTT_HOST is set, publishes every result JSON in the shared grades
      folder to MQTT with mosquitto_pub and moves it into grades/sent/.
      Without MQTT the results simply stay in the grades folder, where the
@@ -35,7 +37,7 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
-KIT_VERSION = "2026.34.0"   # SatNOGS Station Kit version
+KIT_VERSION = "2026.35.0"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -46,6 +48,12 @@ PIC_DIR = os.getenv("PICTURE_KEEP_DIR", "/var/lib/satnogs-grader/pictures")
 PIC_N = int(os.getenv("PICTURE_KEEP", "40"))
 PIC_RE = re.compile(r"^data_(\d+)_[A-Za-z0-9._-]*\.(png|jpg)$")
 
+# SSTV pictures: switched on from the dashboard (Settings > SSTV pictures), which writes SSTV_CONF.
+SSTV_CONF = os.getenv("SSTV_CONF", "/var/lib/satnogs-grader/sstv.json")
+SSTV_SCRIPT = os.getenv("SSTV_SCRIPT", "/opt/satnogs-non-free/kit_sstv.py")             # in the container
+NF_HOST = os.getenv("NF_HOST", "/var/lib/docker-bindmounts/satnogs_satnogs-client/opt/satnogs-non-free")
+AUDIO_GLOB = os.getenv("AUDIO_GLOB", "/tmp/.satnogs/data/satnogs_*.ogg")
+AUDIO_RE = re.compile(r"^satnogs_(\d+)_[A-Za-z0-9._-]*\.ogg$")
 SENT = os.path.join(GRADES_DIR, "sent")
 ID_RE = re.compile(r"waterfall_(\d+)_")
 
@@ -180,6 +188,63 @@ def keep_picture(path):
         say("couldn't keep picture %s: %r" % (name, e))
 
 
+def sstv_conf():
+    try:
+        c = json.load(open(SSTV_CONF))
+        return c if c.get("on") else None
+    except (OSError, ValueError):
+        return None
+
+
+def sstv_start(path, conf):
+    """Start the SSTV decoder for a finished pass, in the background inside the container."""
+    m = AUDIO_RE.match(os.path.basename(path))
+    if not m:
+        return
+    home = os.path.join(NF_HOST, "sstv")
+    try:                     # the decoder runs as the container's user, so that user must own its folder
+        os.makedirs(os.path.join(home, "out"), exist_ok=True)
+        uid = int((dexec(["id", "-u"], timeout=20).stdout or "500").strip() or 500)
+        gid = int((dexec(["id", "-g"], timeout=20).stdout or "500").strip() or 500)
+        for d, _, files in os.walk(home):
+            os.chown(d, uid, gid)
+            for f in files:
+                os.chown(os.path.join(d, f), uid, gid)
+    except (OSError, ValueError) as e:
+        say("sstv folder: %r" % e)
+    sats = ",".join(str(int(n)) for n in conf.get("sats", []) if str(n).isdigit())
+    cmd = [DOCKER, "exec", "-d", CONTAINER, "nice", "-n", "19", "python3", SSTV_SCRIPT,
+           "--obs", m.group(1), "--audio", path, "--sats", sats]
+    if conf.get("upload", True):
+        cmd.append("--upload")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        say("couldn't start the SSTV decoder for %s: %s" % (m.group(1), (r.stderr or "").strip()[-300:]))
+
+
+def sstv_collect(seen):
+    """Copy new SSTV pictures (sstv/out on the shared folder) into the dashboard's Pictures box."""
+    out = os.path.join(NF_HOST, "sstv", "out")
+    try:
+        names = [f for f in os.listdir(out) if PIC_RE.match(f)]
+    except OSError:
+        return
+    for f in names:
+        if f in seen:
+            continue
+        seen.add(f)
+        dst = os.path.join(PIC_DIR, f)
+        if os.path.exists(dst) or time.time() - os.path.getmtime(os.path.join(out, f)) > 7 * 86400:
+            continue
+        try:
+            os.makedirs(PIC_DIR, exist_ok=True)
+            shutil.copyfile(os.path.join(out, f), dst + ".tmp")
+            os.replace(dst + ".tmp", dst)
+            say("kept SSTV picture %s" % f)
+        except OSError as e:
+            say("couldn't keep SSTV picture %s: %r" % (f, e))
+
+
 def main():
     os.makedirs(SENT, exist_ok=True)
     note(last_err=None, err_at=None, watcher_version=KIT_VERSION)   # settings may have changed: start clean
@@ -189,6 +254,7 @@ def main():
     last_size = {}      # path -> size seen on previous poll
     graded = set()      # paths already handled this run
     pic_size, pic_done = {}, set()
+    ogg_size, ogg_done, sstv_seen = {}, set(), set()
     while True:
         try:
             current = list_waterfalls()
@@ -226,6 +292,16 @@ def main():
                         pic_done.add(path)
                 pic_size = pics
                 pic_done &= set(pics)
+            conf = sstv_conf()
+            if conf:
+                oggs = list_waterfalls(AUDIO_GLOB)
+                for path, size in oggs.items():
+                    if path not in ogg_done and size > 0 and ogg_size.get(path) == size:
+                        sstv_start(path, conf)
+                        ogg_done.add(path)
+                ogg_size = oggs
+                ogg_done &= set(oggs)
+                sstv_collect(sstv_seen)
         except subprocess.TimeoutExpired:
             say("docker exec timed out")
         except Exception as e:

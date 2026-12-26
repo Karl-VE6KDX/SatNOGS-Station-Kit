@@ -54,7 +54,7 @@ if [ -n "$REMOVE" ]; then
 	fi
 	if [ -f "$UNIT_DIR/satnogs-grade-publisher.service" ]; then
 		systemctl disable --now satnogs-grade-publisher >/dev/null 2>&1 || true
-		rm -f "$UNIT_DIR/satnogs-grade-publisher.service" "$BIN_DIR/grade_watcher.py" "$NF/grade_obs.py"
+		rm -f "$UNIT_DIR/satnogs-grade-publisher.service" "$BIN_DIR/grade_watcher.py" "$NF/grade_obs.py" "$NF/kit_sstv.py" /var/lib/satnogs-grader/sstv.json
 		systemctl daemon-reload
 		ok "grader removed (past grades kept in $NF/grades)"
 	fi
@@ -84,9 +84,10 @@ get() {	# download $1 (path in the repository) to $TMP and check it's Python/sys
 if [ -n "$DO_GRADER" ]; then
 	say ""; say "Installing the station-side grader..."
 	[ -d "$NF" ] || fail "$NF not found; is the SatNOGS client set up with satnogs-setup?"
-	get grader/grade_obs.py; get grader/grade_watcher.py; get grader/satnogs-grade-publisher.service
-	python3 -m py_compile "$TMP/grade_obs.py" "$TMP/grade_watcher.py" 2>/dev/null || fail "downloaded grader files look damaged; try again"
+	get grader/grade_obs.py; get grader/grade_watcher.py; get grader/kit_sstv.py; get grader/satnogs-grade-publisher.service
+	python3 -m py_compile "$TMP/grade_obs.py" "$TMP/grade_watcher.py" "$TMP/kit_sstv.py" 2>/dev/null || fail "downloaded grader files look damaged; try again"
 	install -m 755 "$TMP/grade_obs.py" "$NF/grade_obs.py"
+	install -m 755 "$TMP/kit_sstv.py" "$NF/kit_sstv.py"     # SSTV decoder; off until switched on in the dashboard
 	install -m 755 "$TMP/grade_watcher.py" "$BIN_DIR/grade_watcher.py"
 	# the grader runs inside the SatNOGS container as its own user, so that user must own the grades folder
 	CU=$(docker exec "$CONTAINER" id -u 2>/dev/null || echo 500); CG=$(docker exec "$CONTAINER" id -g 2>/dev/null || echo 500)
