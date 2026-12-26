@@ -1393,6 +1393,11 @@ def obs_brief(o):
             "sat": o.get("sat") or sat_name(o)}
 
 
+# SatNOGS Network only accepts observations that end within about 48 hours ("at most 2895 minutes
+# from now", December 2026), so searches stop there.
+NET_AHEAD = 48 * 3600
+
+
 def compute_passes(hours, min_el, norads=None, target=None):
     """Passes for this station, or for another station `target` (a green_stations() entry)."""
     meta, sats = candidates(target)
@@ -1401,6 +1406,7 @@ def compute_passes(hours, min_el, norads=None, target=None):
     obs = _observer(meta["lat"], meta["lon"], meta["alt"])
     now = time.time()
     t0, t1 = now + 10 * 60, now + hours * 3600
+    last_end = now + NET_AHEAD - 600          # SatNOGS refuses observations ending later than this
     busy = existing_obs(target["id"] if target else station_id())
     min_max = max(min_el, meta["min_culmination"])
     found = []
@@ -1411,7 +1417,7 @@ def compute_passes(hours, min_el, norads=None, target=None):
             continue
         for a, b, mx in ps:
             a, b = a + 10, b - 10            # a little inside SatNOGS's own pass window
-            if a < t0 or b - a < 180 or mx < min_max or a > t1:   # SatNOGS needs at least 3 minutes
+            if a < t0 or b - a < 180 or mx < min_max or a > t1 or b > last_end:   # SatNOGS needs at least 3 minutes
                 continue
             hits = [info for s0, e, info in busy if a < e + 60 and b > s0 - 60]
             p = {"norad": n, "name": s["name"], "tx": s["tx"], "start": iso(a), "end": iso(b),
@@ -2606,7 +2612,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     only = [int(n) for n in (body.get("only") or [])][:10]
                     # a few chosen satellites can be looked up further ahead
-                    hours = max(1, min(72 if only else 24, int(body.get("hours", 12))))
+                    hours = max(1, min(48 if only else 24, int(body.get("hours", 12))))
                     min_el = max(0, min(90, int(body.get("min_el", 20))))
                     other = int(body.get("station") or 0)
                 except (TypeError, ValueError):
@@ -2784,7 +2790,7 @@ table{font-size:13px}th,td{padding:5px 6px}
       <div class="card">
         <h2>Find passes to schedule</h2>
         <div class="row3">
-          <label>Next<select id="f_hours"><option value="6">6 hours</option><option value="12" selected>12 hours</option><option value="24">24 hours</option><option value="48" data-only>2 days</option><option value="72" data-only>3 days</option></select></label>
+          <label>Next<select id="f_hours"><option value="6">6 hours</option><option value="12" selected>12 hours</option><option value="24">24 hours</option><option value="48" data-only>2 days</option></select></label>
           <label>Lowest max elevation<input id="f_minel" inputmode="numeric" value="20"></label>
         </div>
         <label>Station
