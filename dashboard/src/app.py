@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.40.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.40.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -1238,7 +1238,11 @@ def meta_of(d):
 
 def station_meta(sid):
     def get():
-        st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid), net_token() or None)
+        # Read it without the token first: SatNOGS has been seen answering signed-in requests
+        # with an old copy of the station (a changed antenna still showed the old range).
+        st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid))
+        if (st != 200 or not d) and net_token():
+            st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid), net_token())
         if st != 200 or not d:
             raise RuntimeError("couldn't read station %s from SatNOGS Network" % sid)
         return meta_of(d[0])
