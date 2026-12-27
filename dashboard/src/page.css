@@ -93,3 +93,5 @@ header{position:sticky;top:0;z-index:30;background:var(--bg);transition:padding 
 body.scrolled header{padding-top:8px;padding-bottom:8px;border-bottom:1px solid var(--line);box-shadow:0 4px 14px rgba(0,0,0,.18)}
 body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
 @media (max-width:640px){body.scrolled header>:not(nav){display:none}body.scrolled header{padding:6px 12px}}
+#sh_log{margin:6px 0 0;padding-left:18px}#sh_status{margin-bottom:8px}#sh_status .mini{margin-left:6px}input.changed,select.changed{outline:2px solid var(--acc)}
+.sharepill{cursor:pointer}

@@ -158,6 +158,23 @@
       <label>MQTT topic <small class="sub">(leave empty for the default)</small><input id="dg_topic" autocomplete="off"></label>
       <div class="bar2"><button type="button" class="primary" id="dg_save">Save</button><span id="dg_msg" class="small"></span></div>
     </div>
+    <div class="card" id="sh_card"><h2>Shared rotator</h2>
+      <div id="sh_status" class="small"></div>
+      <div id="sh_form">
+      <p class="sub small">One rotator for two stations (say a VHF and a UHF yagi on one mast), first come, first served. A station that finds it busy still records.</p>
+      <label>This station<select id="sh_mode"><option value="off">Doesn't share a rotator</option><option value="host">Has the rotator: share it</option><option value="client">Uses the rotator of another station</option></select></label>
+      <div id="sh_host" hidden>
+        <label>Controller model<input id="sh_model" list="rotmodels" spellcheck="false" placeholder="e.g. ROT_MODEL_GS232B"></label>
+        <label>Controller device<input id="sh_dev" spellcheck="false" placeholder="/dev/ttyUSB0"></label>
+        <label>Controller baud<select id="sh_baud"></select></label>
+      </div>
+      <div id="sh_client" hidden><label>Rotator address <small>host:port</small><input id="sh_addr" spellcheck="false" placeholder="192.168.0.224:4533"></label></div>
+      <label id="sh_linkbox" hidden>Other station's number<input id="sh_linked" inputmode="numeric" placeholder="e.g. 1920"></label>
+      <div class="bar2"><button type="button" class="primary" id="sh_save">Save</button></div>
+      </div>
+      <p id="sh_msg" class="small"></p>
+      <details id="sh_logbox" hidden><summary class="small sub">Log</summary><ul id="sh_log" class="small sub"></ul></details>
+    </div>
     <div class="card" id="ct_card"><h2>Kit user count</h2>
       <p class="sub small">Once a day the station checks GitHub for a new kit version. Counted stations read the version file attached to the latest release, and GitHub counts those downloads, so the kit's author can see roughly how many stations use it. Nothing about the station is sent: it's the same file for everyone.</p>
       <label class="chk"><input type="checkbox" id="ct_on"> Count this station</label>
@@ -172,6 +189,7 @@
         <div class="bar2 rtquick"><span class="sub small">Quick:</span><button type="button" class="mini" data-q="0,0">N 0°</button><button type="button" class="mini" data-q="90,0">E</button><button type="button" class="mini" data-q="180,0">S</button><button type="button" class="mini" data-q="270,0">W</button><button type="button" class="mini" data-q="0,90">Up</button></div>
         <div class="bar2"><button type="button" class="primary" id="rt_go">Go</button><button type="button" id="rt_stop" class="danger">Stop</button><button type="button" id="rt_park">Park</button></div>
         <div class="bar2 rtparkrow"><span class="sub small">Park position:</span><input id="rt_paz" inputmode="decimal" placeholder="az" aria-label="Park azimuth"><input id="rt_pel" inputmode="decimal" placeholder="el" aria-label="Park elevation"><button type="button" class="mini" id="rt_psave">Save</button><span class="sub small" id="rt_pnote"></span></div>
+        <label class="chk"><input type="checkbox" id="rt_after"> Park after each pass</label>
         <p id="rt_msg" class="small"></p>
       </div>
     </div>

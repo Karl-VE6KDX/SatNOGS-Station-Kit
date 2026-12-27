@@ -106,7 +106,9 @@ function render() {
     + (satUpd ? ` <span class="net update" data-go="satnote" title="Newer SatNOGS software is available: click for details">${S.dev_update ? 'SatNOGS dev update' : 'SatNOGS update'}</span>` : '')
     + (S.start_error || S.trouble ? ` <span class="net offline" data-go="satnote" title="${S.start_error ? 'The SatNOGS client couldn\'t start' : 'The client isn\'t running properly on the chosen version'}">Client problem</span>` : '')
     + (!satUpd && !S.trouble && S.dev_available ? ` <span class="net ver" data-go="health" title="Development build ${esc(S.dev_available)} is published. For testing only: choose it in Settings > SatNOGS software if you want to try it.">Dev build available</span>` : '');
+  $('verpill').insertAdjacentHTML('beforeend', sharePill(data.share));
   $('verpill').querySelectorAll('[data-go]').forEach(el => el.onclick = () => $(el.dataset.go).scrollIntoView({behavior: 'smooth', block: 'center'}));
+  $('verpill').querySelectorAll('[data-share]').forEach(el => el.onclick = () => { showTab('set'); setTimeout(() => $('sh_card').scrollIntoView({behavior: 'smooth', block: 'center'}), 600); });
   $('satnote').hidden = !(satUpd || S.trouble || S.start_error);
   let sn = '';
   if (S.start_error) sn += `<b>Client problem:</b> the SatNOGS client couldn't start: ${esc(startWhy(S.start_error))}<br>`;
@@ -435,7 +437,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor(); openDigi(); openCount();
+  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -527,6 +529,73 @@ $('dg_save').addEventListener('click', async () => {
   $('dg_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('dg_msg').textContent = r.j.msg || r.j.error || '';
   if (r.ok) loadDigi();
 });
+// ---------- shared rotator ----------
+let SH = null;
+function sharePill(sh) {
+  if (!sh) return '';
+  const other = sh.linked ? 'station ' + sh.linked : 'the other station';
+  const [cls, txt, tip] = {
+    free: ['ver', `Rotator: shared with ${sh.linked || 'another station'}`, 'The shared rotator is free: the first pass to start takes it'],
+    here: ['online', 'Rotator: in use here', "This station's pass has the shared rotator"],
+    other: ['update', `Rotator: in use by ${sh.linked || 'another station'}`, `${other} has the shared rotator; a pass here records with the antenna where that pass points it`],
+    down: ['offline', `Rotator: ${sh.linked || 'host'} not answering`, sh.err || "Can't reach the station that has the rotator"],
+    trouble: ['offline', 'Rotator: problem', sh.err || "rotctld isn't running"],
+  }[sh.state] || ['ver', 'Rotator: shared', ''];
+  return ` <span class="net ${cls} sharepill" data-share="1" title="${esc(tip)}">${esc(txt)}</span>`;
+}
+function shWho(ip) { return !ip ? '' : (SH && (ip === SH.me || /^172\.(1[6-9]|2\d|3[01])\./.test(ip))) ? 'this station' : ip; }
+let SH_EDIT = false;
+function shDraw() {
+  const m = $('sh_mode').value;
+  $('sh_host').hidden = m !== 'host'; $('sh_client').hidden = m !== 'client'; $('sh_linkbox').hidden = m === 'off';
+  if (!SH) return;
+  const on = SH.mode && SH.mode !== 'off';
+  $('sh_form').hidden = on && !SH_EDIT;
+  if (!on) { $('sh_status').innerHTML = ''; $('sh_logbox').hidden = true; return; }
+  const c = SH.conf || {}, ln = c.linked ? 'station ' + c.linked : 'the other station';
+  const who = SH.holder ? shWho(SH.holder) : '';
+  const st = [SH.mode === 'host' ? `<b>Sharing</b> this station's rotator with ${esc(ln)} (${esc(SH.address || '')})`
+                                 : `<b>Using</b> the rotator of ${esc(ln)} (${esc(c.address || '')})`];
+  st.push(SH.holder ? `In use by <b>${esc(who === 'this station' ? 'this station' : ln)}</b> since ${esc(hm(SH.since * 1000))}` : 'Free');
+  if (SH.err) st.push(`<span class="bad">${esc(SH.err)}</span>`);
+  if ((SH.pending || []).length) st.push('<span class="warn">settings apply after the pass</span>');
+  $('sh_status').innerHTML = st.join(' · ') + (SH_EDIT ? '' : ' <button type="button" class="mini" id="sh_edit">Change</button>');
+  if ($('sh_edit')) $('sh_edit').onclick = () => { SH_EDIT = true; shDraw(); };
+  $('sh_logbox').hidden = !(SH.log || []).length;
+  $('sh_log').innerHTML = (SH.log || []).slice(0, 10).map(([t, msg]) => `<li>${esc(fmtT(t * 1000))} · ${esc(msg)}</li>`).join('');
+}
+async function openShare() {
+  const r = await fetch('/api/rotorshare', {cache: 'no-store'}); if (!r.ok) return;
+  SH = await r.json();
+  const c = SH.conf || {};
+  $('sh_mode').value = SH.mode || 'off';
+  $('sh_baud').innerHTML = BAUDS.map(b => `<option value="${b}">${b || 'Not set (Hamlib default)'}</option>`).join('');
+  // host mode: start from this station's own USB rotator settings, if it has one
+  const fv = k => (document.querySelector(`[data-k="${k}"]`) || {}).value || '';
+  const direct = fv('satnogs_rot_port').startsWith('/dev/');
+  $('sh_model').value = c.model || (direct ? fv('satnogs_rot_model') : '');
+  $('sh_dev').value = c.device || (direct ? fv('satnogs_rot_port') : '');
+  $('sh_baud').value = c.baud != null ? c.baud : (direct ? fv('satnogs_rot_baud') : '9600');
+  $('sh_addr').value = c.address || ''; $('sh_linked').value = c.linked || '';
+  shDraw();
+}
+$('sh_mode').addEventListener('change', shDraw);
+$('sh_save').addEventListener('click', async () => {
+  const mode = $('sh_mode').value;
+  const apply = mode !== 'off' && await ask((mode === 'host'
+    ? "Save, and point this station's own SatNOGS client at the shared rotator?"
+    : "Save, and point this station's SatNOGS client at the shared rotator?")
+    + ' Applying restarts the client for a few seconds; during a pass it waits until the pass ends.', 'Save and apply');
+  $('sh_msg').className = 'small sub'; $('sh_msg').textContent = 'Saving…';
+  const r = await post('/api/rotorshare', {mode, model: $('sh_model').value.trim(), device: $('sh_dev').value.trim(), apply,
+    baud: $('sh_baud').value, address: $('sh_addr').value.trim(), linked: $('sh_linked').value.trim()});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('sh_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('sh_msg').textContent = r.j.msg || r.j.error || '';
+  if (r.ok && r.j.fill) Object.entries(r.j.fill).forEach(([k, v]) => { const el = document.querySelector(`[data-k="${k}"]`); if (!el) return;
+    if (el.type === 'checkbox') el.checked = !!v; else el.value = v; el.classList.add('changed'); });
+  if (r.ok && r.j.applying) pollApply();
+  if (r.ok) { SH_EDIT = false; setTimeout(openShare, 1500); }
+});
 // ---------- kit user count (opt out per station) ----------
 async function openCount() { const r = await fetch('/api/count', {cache: 'no-store'}); if (r.ok) $('ct_on').checked = (await r.json()).count; }
 $('ct_save').addEventListener('click', async () => {
@@ -550,6 +619,7 @@ async function openRotor() {
   $('rt_none').textContent = j.enabled ? '' : 'No rotator is set up on this station ("Rotator in use" is off above).';
   $('rt_tel').max = j.flip ? 180 : 90;
   if (j.enabled) { $('rt_msg').className = 'small sub'; $('rt_msg').textContent = j.model ? `${j.model}${j.port ? ' on ' + j.port : ''}` : ''; rtShow(j); }
+  $('rt_after').checked = !!j.park_after;
   RTP = j.park; $('rt_paz').value = RTP ? RTP.az : ''; $('rt_pel').value = RTP ? RTP.el : '';
   $('rt_pnote').textContent = RTP ? '' : "not set: Park uses the controller's own park, if it has one";
 }
@@ -584,6 +654,12 @@ $('rt_psave').addEventListener('click', async () => {
   if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
   if (r.ok) { RTP = r.j.park; $('rt_pnote').className = 'small ok'; $('rt_pnote').textContent = 'Saved.'; }
   else { $('rt_pnote').className = 'small bad'; $('rt_pnote').textContent = r.j.error || 'Failed'; }
+});
+$('rt_after').addEventListener('change', async () => {
+  const r = await post('/api/rotor', {cmd: 'parkafter', on: $('rt_after').checked});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('rt_pnote').className = 'small ' + (r.ok ? 'ok' : 'bad');
+  $('rt_pnote').textContent = r.ok ? (r.j.park_after ? 'Parks 30 s after each pass (unless the next pass starts within 10 minutes).' : 'No parking after passes.') : (r.j.error || 'Failed');
 });
 document.querySelector('.rtquick').addEventListener('click', e => { const q = e.target.dataset.q; if (!q) return; const [a, b] = q.split(','); $('rt_taz').value = a; $('rt_tel').value = b; });
 function drawFields() {
@@ -806,7 +882,7 @@ $('f_rows').addEventListener('change', e => { if (e.target.classList.contains('t
   if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.' : ''; } });
 // what's in the way on your own station, with Delete (as the station owner can on the SatNOGS site)
 function clashCell(p) {
-  return p.clash.map(c => `<span class="clashby"><span class="sub">overlaps <a href="https://network.satnogs.org/observations/${esc(c.id)}/" target="_blank" rel="noopener">#${esc(c.id)}</a> ${esc(c.sat || '')}${c.observer ? ' by ' + esc(c.observer) + (isMe(c.observer) ? ' (you)' : '') : ''}</span>
+  return p.clash.map(c => `<span class="clashby"><span class="sub">overlaps <a href="https://network.satnogs.org/observations/${esc(c.id)}/" target="_blank" rel="noopener">#${esc(c.id)}</a> ${esc(c.sat || '')}${c.station ? ' on station ' + esc(c.station) + ' (shares the rotator)' : ''}${c.observer ? ' by ' + esc(c.observer) + (isMe(c.observer) ? ' (you)' : '') : ''}</span>
     <button type="button" class="mini danger" data-del="${esc(c.id)}" title="Delete this observation from your station">Delete</button></span>`).join('') + ' ';
 }
 async function delObs(id, btn) {

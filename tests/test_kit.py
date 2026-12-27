@@ -447,6 +447,158 @@ class ClientSafetyNet(unittest.TestCase):
         self.assertNotIn("start", self.run_case("running||/dev/ttyUSB0 ", True))
 
 
+class SharedRotator(unittest.TestCase):
+    """One rotator, two stations: the first to send a move command holds it until it disconnects."""
+
+    def setUp(self):
+        import socket, socketserver
+        self.moves = []
+        test = self
+        class Fake(socketserver.StreamRequestHandler):           # stands in for rotctld
+            def handle(self):
+                for line in self.rfile:
+                    t = line.decode().strip()
+                    if t.startswith("P"):
+                        test.moves.append(t)
+                        self.wfile.write(b"RPRT 0\n")
+                    elif t == "p":
+                        self.wfile.write(b"10.000000\n20.000000\n")
+        class S(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+        self.fake = S(("127.0.0.1", 0), Fake)
+        threading_start(self.fake)
+        handler = type("H", (dash.ShareHandler,), {"back_port": self.fake.server_address[1]})
+        self.broker = dash.ShareServer(("127.0.0.1", 0), handler)
+        threading_start(self.broker)
+        dash.share.update(holder=None, since=0, log=[])
+
+    def tearDown(self):
+        for srv in (self.broker, self.fake):
+            srv.shutdown(); srv.server_close()
+
+    def station(self, ip):
+        import socket
+        s = socket.socket()
+        s.bind((ip, 0))
+        s.connect(self.broker.server_address)
+        s.settimeout(3)
+        return s
+
+    def ask(self, s, cmd, lines=1):
+        s.sendall(cmd.encode() + b"\n")
+        buf = b""
+        while buf.count(b"\n") < lines:
+            buf += s.recv(100)
+        return buf.decode()
+
+    def test_first_come_first_served(self):
+        a, b = self.station("127.0.0.1"), self.station("127.0.0.2")
+        self.assertEqual(self.ask(a, "P 180 45"), "RPRT 0\n")        # station A takes the rotator
+        self.assertEqual(self.ask(b, "P 90 10"), "RPRT 0\n")         # B is told OK but not passed on
+        self.assertEqual(self.ask(b, "p", 2), "10.000000\n20.000000\n")   # B can still read the position
+        time.sleep(0.2)
+        self.assertEqual(self.moves, ["P 180 45"])
+        self.assertEqual(dash.share["holder"], "127.0.0.1")
+        a.close(); time.sleep(0.3)                                    # A's pass ends: rotator free
+        self.assertIsNone(dash.share["holder"])
+        self.ask(b, "P 90 10"); time.sleep(0.2)
+        self.assertEqual(self.moves, ["P 180 45", "P 90 10"])
+        self.assertEqual(dash.share["holder"], "127.0.0.2")
+        b.close()
+
+    def test_move_commands(self):
+        self.assertTrue(dash.is_move("P 10 20") and dash.is_move("\\set_pos 1 2") and dash.is_move("+P 1 2"))
+        self.assertFalse(dash.is_move("p") or dash.is_move("\\dump_state") or dash.is_move(""))
+
+    def test_settings(self):
+        c, fill = dash.save_share({"mode": "host", "model": "ROT_MODEL_GS232B", "device": "/dev/ttyUSB0", "baud": "9600", "linked": "1920"})
+        self.assertEqual((c["mode"], c["linked"], fill["satnogs_rot_model"]), ("host", 1920, "ROT_MODEL_NETROTCTL"))
+        self.assertTrue(fill["satnogs_rot_port"].endswith(":4533"))
+        with self.assertRaises(ValueError):
+            dash.save_share({"mode": "host", "model": "ROT_MODEL_NETROTCTL", "device": "/dev/ttyUSB0"})
+        dash.save_share({"mode": "off"})
+
+
+class ParkAndApply(unittest.TestCase):
+    """Park after each pass, shared-rotator settings applied after a pass, header pill."""
+
+    def setUp(self):
+        self.saved = {k: getattr(dash, k) for k in ("pass_now", "rotor_cmd", "rotor_info", "share_conf", "share_status",
+                                                     "read_config", "write_config", "start_apply", "apply_state", "slog")}
+        self.calls, self.logs = [], []
+        dash.rotor_info = lambda: {"enabled": True}
+        dash.rotor_cmd = lambda *a, **k: self.calls.append((a, k)) or {"az": 1, "el": 2}
+        dash.share_conf = lambda: {"mode": "off"}
+        dash.slog = self.logs.append
+        dash.apply_state = lambda: {"running": False}
+        dash.save_park(after=True, az=10.0, el=45.0)
+        dash.park_state.update(was=False, ended=None)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(dash, k, v)
+        os.remove(dash.ROT_PARK)
+        dash.share.pop("pending", None)
+
+    def test_parks_30s_after_the_pass(self):
+        dash.pass_now = lambda sid, ahead=300: (True, "pass in progress")
+        dash.park_tick()
+        dash.pass_now = lambda sid, ahead=300: (False, "")
+        dash.park_tick()
+        self.assertEqual(self.calls, [])                    # not straight away
+        dash.park_state["ended"] -= 31
+        dash.park_tick()
+        self.assertEqual(self.calls, [(("goto", 10.0, 45.0), {"what": "Park after pass"})])
+        dash.park_tick()
+        self.assertEqual(len(self.calls), 1)                # once per pass
+
+    def test_off_or_other_station_holds_it(self):
+        dash.save_park(after=False)
+        dash.park_state.update(was=True)
+        dash.pass_now = lambda sid, ahead=300: (False, "")
+        dash.park_tick()
+        self.assertFalse(dash.park_state["was"])
+        dash.save_park(after=True)
+        dash.share_conf = lambda: {"mode": "client", "linked": 2009}
+        dash.share_status = lambda: {"holder": "192.0.2.77"}
+        dash.park_state.update(was=False, ended=time.time() - 40)
+        dash.park_tick()
+        self.assertEqual(self.calls, [])
+        self.assertIn("station 2009", self.logs[-1])
+
+    def test_apply_waits_for_the_pass(self):
+        dash.read_config = lambda: ({"satnogs_rot_enabled": "false", "satnogs_rot_model": "", "satnogs_rot_port": ""}, None)
+        target = {"satnogs_rot_enabled": True, "satnogs_rot_model": "ROT_MODEL_NETROTCTL",
+                  "satnogs_rot_port": "192.168.0.49:4533", "satnogs_rot_baud": ""}
+        ch = dash.share_changes(target)
+        self.assertEqual(set(ch), {"satnogs_rot_enabled", "satnogs_rot_model", "satnogs_rot_port"})
+        written = []
+        dash.write_config = written.append
+        dash.start_apply = lambda what: written.append(what)
+        dash.pass_now = lambda sid, ahead=300: (True, "SECOR 7 pass in progress")
+        self.assertIn("after the SECOR 7 pass", dash.share_apply(ch))
+        self.assertEqual(written, [])
+        dash.pass_now = lambda sid, ahead=300: (False, "")
+        dash.share_pending()
+        self.assertEqual(written[0]["satnogs_rot_model"], "ROT_MODEL_NETROTCTL")
+        self.assertNotIn("pending", dash.share)
+
+    def test_pill(self):
+        dash.share_conf = lambda: {"mode": "client", "linked": 3345}
+        for holder, state in ((None, "free"), (dash.lan_ip() or "127.0.0.1", "here"), ("192.0.2.5", "other")):
+            dash.share_pill_cache["at"] = 0
+            dash.share_status = lambda h=holder: {"holder": h, "err": None}
+            self.assertEqual(dash.share_pill()["state"], state)
+        dash.share_conf = lambda: {"mode": "off"}
+        self.assertIsNone(dash.share_pill())
+
+
+def threading_start(srv):
+    import threading
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
 class DeletePass(unittest.TestCase):
     """Deleting a pass that's in the way: only future observations on this station."""
 
