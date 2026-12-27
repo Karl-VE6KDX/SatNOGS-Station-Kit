@@ -37,7 +37,7 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
-KIT_VERSION = "2026.38.0"   # SatNOGS Station Kit version
+KIT_VERSION = "2026.39.0"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -292,6 +292,46 @@ def keep_frames(paths):
         os.remove(os.path.join(FRAME_DIR, f))
 
 
+def client_check(state):
+    """Start the SatNOGS client again if Docker failed to start it, e.g. after a reboot when a USB
+    rotator wasn't ready yet. Docker doesn't retry those. Only "created" (never started) or a start
+    error counts: a client someone stopped on purpose is left alone."""
+    now = time.time()
+    if now - state.get("at", 0) < 30:
+        return
+    state["at"] = now
+    r = subprocess.run([DOCKER, "inspect", "-f", "{{.State.Status}}|{{.State.Error}}|"
+                        "{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}", CONTAINER],
+                       capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        return
+    st, err, devs = (r.stdout.strip().split("|") + ["", "", ""])[:3]
+    failed = st == "created" or (st == "exited" and err.strip())
+    if not failed:
+        state.pop("since", None)
+        return
+    state.setdefault("since", now)
+    if now - state["since"] < 90 or now - state.get("tried", 0) < 120:
+        return                       # give an Apply or a slow boot time to finish first
+    missing = [d for d in devs.split() if not os.path.exists(d)]
+    if missing:
+        if state.get("waiting") != missing:
+            say("SatNOGS client can't start yet: %s missing" % ", ".join(missing))
+            state["waiting"] = missing
+        return
+    state["tried"] = now
+    s = subprocess.run([DOCKER, "start", CONTAINER], capture_output=True, text=True, timeout=60)
+    why = ("it hadn't started" + (" (%s)" % err.strip()[:160] if err.strip() else "")
+           + ("; %s is there now" % ", ".join(devs.split()) if devs.split() else ""))
+    if s.returncode == 0:
+        say("started the SatNOGS client again: " + why)
+        note(client_restart={"at": int(now), "why": why})
+        state.pop("since", None)
+        state.pop("waiting", None)
+    else:
+        say("couldn't start the SatNOGS client: %s" % (s.stderr or s.stdout).strip()[-300:])
+
+
 def main():
     os.makedirs(SENT, exist_ok=True)
     note(last_err=None, err_at=None, watcher_version=KIT_VERSION)   # settings may have changed: start clean
@@ -303,6 +343,7 @@ def main():
     pic_size, pic_done = {}, set()
     ogg_size, ogg_done, sstv_seen = {}, set(), set()
     frame_seen = {}
+    client_state = {}
     while True:
         try:
             current = list_waterfalls()
@@ -356,6 +397,7 @@ def main():
                 frame_seen = fr
                 if ready:
                     keep_frames(ready)
+            client_check(client_state)
         except subprocess.TimeoutExpired:
             say("docker exec timed out")
         except Exception as e:

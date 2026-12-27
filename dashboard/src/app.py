@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.38.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.39.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -207,8 +207,16 @@ def health():
         if len(p) == 3:
             cont.append({"name": p[0], "status": p[1], "image": p[2]})
     h["containers"] = cont
-    st = run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "satnogs_satnogs-client"]).split()
-    h["client"] = {"state": st[0], "restarts": int(st[1])} if len(st) == 2 else None
+    raw = run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.ExitCode}}|{{.State.Error}}",
+               "satnogs_satnogs-client"]).strip()
+    st, _, err = raw.partition("|")
+    st = st.split()
+    h["client"] = {"state": st[0], "restarts": int(st[1]), "exit": int(st[2]), "error": err.strip()[:300]} \
+        if len(st) == 3 and st[1].isdigit() and st[2].lstrip("-").isdigit() else None
+    try:   # the grader's safety net restarts a client that failed to start (e.g. USB rotator not ready at boot)
+        h["client_restart"] = json.load(open(GRADER_STATUS)).get("client_restart")
+    except (OSError, ValueError, NameError):
+        pass
     return h
 
 
@@ -793,6 +801,8 @@ FIELDS = [
      "Hamlib name: ROT_MODEL_GS232A, ROT_MODEL_GS232B, ROT_MODEL_EASYCOMM2, ROT_MODEL_SPID_ROT2PROG, "
      "or ROT_MODEL_NETROTCTL for a rotctld on the network"),
     ("satnogs_rot_port", "Rotator port", "port", "Rotator", "USB/serial controller: its device, e.g. /dev/ttyUSB0 (the client drives it itself). Network rotctld: host:port, e.g. 192.168.0.100:4533"),
+    ("satnogs_rot_baud", "Rotator baud", "baud", "Rotator",
+     "Serial speed: must match the controller (it shows it at start-up). Not set: the client uses 19200. Not used for a network rotctld"),
     ("satnogs_rot_flip", "Flip (for 180° elevation rotators)", "bool", "Rotator", ""),
     ("satnogs_artifacts_enabled", "Upload artifacts (raw waterfall data)", "bool", "Artifacts", "Needs the SatNOGS DB token"),
     ("satnogs_artifacts_api_token", "SatNOGS DB API token", "token", "Artifacts", "db.satnogs.org: avatar, Settings, API Token"),
@@ -913,7 +923,7 @@ KINDS = {f[0]: f[2] for f in FIELDS}
 PATTERNS = {
     "int": r"\d{1,6}", "num": r"-?\d+(\.\d+)?", "rate": r"\d+(\.\d+)?([eE]\d+)?",
     "token": r"[0-9a-fA-F]{40}", "device": r"[A-Za-z0-9_=,.:/ -]{1,120}",
-    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+",
+    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+", "baud": r"1200|2400|4800|9600|19200|38400|57600|115200",
     "port": r"[A-Za-z0-9_.:/-]{1,120}", "opts": r"[A-Za-z0-9_.:/= -]{1,200}",
     "image": r"librespace/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}",
 }
@@ -2398,19 +2408,19 @@ ROT_PY = r"""
 import json, os, sys
 import Hamlib
 Hamlib.rig_set_debug(Hamlib.RIG_DEBUG_NONE)
-m, p = os.environ.get("SATNOGS_ROT_MODEL", ""), os.environ.get("SATNOGS_ROT_PORT", "")
-baud = os.environ.get("SATNOGS_ROT_BAUD", "")
-out = {"model": m, "port": p, "enabled": os.environ.get("SATNOGS_ROT_ENABLED", "")}
+import time
+m, p = os.environ.get("SATNOGS_ROT_MODEL", "ROT_MODEL_DUMMY"), os.environ.get("SATNOGS_ROT_PORT", "/dev/ttyUSB0")
+baud = int(os.environ.get("SATNOGS_ROT_BAUD", 19200))       # the client's own default
+out = {"model": m, "port": p, "baud": baud, "enabled": os.environ.get("SATNOGS_ROT_ENABLED", "")}
+last = lambda e: ([l for l in Hamlib.rigerror(e).strip().splitlines() if l.strip()] or ["error %d" % e])[-1].strip()
 try:
-    # exactly as the SatNOGS client opens it (satnogsclient/rotator.py): the model by NAME
+    # exactly as the SatNOGS client opens it (satnogsclient/rotator.py): model by NAME, port and speed
     if not hasattr(Hamlib, m):
         raise ValueError("the SatNOGS client can't use rotator model %r: it needs a Hamlib name such as "
                          "ROT_MODEL_GS232A, so passes won't track" % m)
     r = Hamlib.Rot(getattr(Hamlib, m))
-    if p:
-        r.set_conf("rot_pathname", p)
-    if baud:
-        r.set_conf("serial_speed", baud)
+    r.state.rotport.pathname = p
+    r.state.rotport.parm.serial.rate = baud
     r.open()
     e = r.error_status
     if not e:
@@ -2422,18 +2432,69 @@ try:
         elif c == "park":
             r.park()
         e = r.error_status
-        pos = r.get_position()
         if not e:
-            e = r.error_status
-        out["az"], out["el"] = round(pos[0], 1), round(pos[1], 1)
+            if c != "read":
+                time.sleep(1.5)          # controllers can still be busy with the command just sent
+            for attempt in (1, 2):
+                pos = r.get_position()
+                e = r.error_status
+                if not e:
+                    break
+                time.sleep(1)
+            if not e:
+                out["az"], out["el"] = round(pos[0], 1), round(pos[1], 1)
     if e:
-        out["error"] = Hamlib.rigerror(e).strip()
+        out["error"] = last(e)
+        if "timed out" in out["error"].lower() or "timeout" in out["error"].lower():
+            out["error"] = ("No answer from the controller at %d baud on %s. Check the rotator baud matches what the "
+                            "controller shows at start-up. (%s)" % (baud, p, out["error"]))
     r.close()
 except Exception as ex:
     out["error"] = str(ex)[:300] if isinstance(ex, ValueError) else repr(ex)[:200]
 print(json.dumps(out))
 """
 rot_lock = threading.Lock()
+ROT_LIST_PY = r"""
+import json
+import Hamlib
+Hamlib.rig_set_debug(Hamlib.RIG_DEBUG_NONE)
+out = []
+for n in dir(Hamlib):
+    if not n.startswith("ROT_MODEL_") or not isinstance(getattr(Hamlib, n), int):
+        continue
+    mfg = mod = ""
+    try:
+        c = Hamlib.Rot(getattr(Hamlib, n)).caps
+        mfg, mod = c.mfg_name or "", c.model_name or ""
+    except Exception:
+        pass
+    out.append([n, getattr(Hamlib, n), mfg, mod])
+print(json.dumps(out))
+"""
+ROT_COMMON = ["ROT_MODEL_GS232A", "ROT_MODEL_GS232B", "ROT_MODEL_EASYCOMM2", "ROT_MODEL_EASYCOMM3",
+              "ROT_MODEL_SPID_ROT2PROG", "ROT_MODEL_SPID_MD01_ROT2PROG", "ROT_MODEL_NETROTCTL"]
+
+
+def rotor_models():
+    """Rotator models the SatNOGS client's Hamlib knows, cached per client image."""
+    img = run(["docker", "inspect", "-f", "{{.Config.Image}}", CLIENT]).strip()
+    f = STATE + "/rot-models.json"
+    try:
+        c = json.load(open(f))
+        if c.get("image") == img and c.get("models"):
+            return c["models"], True
+    except (OSError, ValueError):
+        pass
+    try:
+        r = subprocess.run(["docker", "exec", CLIENT, "python3", "-c", ROT_LIST_PY], capture_output=True, text=True, timeout=60)
+        models = json.loads(r.stdout.strip().splitlines()[-1])
+        if len(models) > 5:
+            os.makedirs(STATE, exist_ok=True)
+            json.dump({"image": img, "models": models}, open(f, "w"))
+            return models, True
+    except Exception:
+        pass
+    return [[n, k, "", ""] for k, n in sorted(ROT_NAMES.items())], False
 
 
 ROT_PARK = STATE + "/rotor-park.json"
@@ -2451,7 +2512,7 @@ def rotor_info():
     v, _ = read_config()
     return {"enabled": as_bool(v.get("satnogs_rot_enabled", "false")), "model": v.get("satnogs_rot_model", ""),
             "port": v.get("satnogs_rot_port", ""), "flip": as_bool(v.get("satnogs_rot_flip", "false")),
-            "park": rotor_park()}
+            "baud": v.get("satnogs_rot_baud", ""), "park": rotor_park()}
 
 
 def rotor_cmd(cmd, az=None, el=None):
@@ -2478,11 +2539,15 @@ def rotor_cmd(cmd, az=None, el=None):
         return {"error": "Couldn't talk to the SatNOGS client container: " + (r.stderr or "no answer").strip()[-200:]}
     # the test runs inside the client, so it sees what the client actually runs with
     want = (str(info["model"]), str(info["port"]))
+    want_baud = str(info.get("baud") or "19200")
     if str(out.get("enabled", "")).lower() != "true":
         out["warn"] = "The SatNOGS client is running without the rotator switched on, so passes won't track. Apply your settings (Review changes, Apply)."
     elif (str(out.get("model", "")), str(out.get("port", ""))) != want:
         out["warn"] = ("Saved settings (%s on %s) aren't applied yet: the client still runs with %s on %s. "
                        "Apply them (Review changes, Apply)." % (want[0], want[1], out.get("model"), out.get("port")))
+    elif str(out.get("baud", "")) != want_baud and not str(info["port"]).count(":"):
+        out["warn"] = ("Saved rotator baud (%s) isn't applied yet: the client still talks at %s. Apply it (Review changes, Apply)."
+                       % (want_baud, out.get("baud")))
     if cmd != "read" and "error" not in out:
         slog("Rotator test: %s%s" % (cmd, " az %.0f el %.0f" % (az, el) if cmd == "goto" else ""))
     return out
@@ -2841,7 +2906,9 @@ def versions():
         sat["dev_available"] = latest["hub_dev"]
     # a chosen version that won't run: offer the way back
     st = hl.get("client") or {}
-    if override and (st.get("state") not in (None, "running") or (st.get("restarts") or 0) >= 3):
+    if st.get("state") in ("created", "exited") and st.get("error"):
+        sat["start_error"] = st["error"]     # Docker couldn't start it (e.g. a device missing): not the version's fault
+    elif override and (st.get("state") not in (None, "running") or (st.get("restarts") or 0) >= 3):
         sat["trouble"] = True
     sat["checked"] = bool(pins)
     v["satnogs"] = sat
@@ -2933,6 +3000,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, {"count": counted()})
+        elif path == "/api/rotor/models":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            models, full = rotor_models()
+            self.send(200, {"models": models, "common": ROT_COMMON, "full": full})
         elif path == "/api/rotor":
             if not self.user():
                 return self.send(401, {"error": "log in first"})

@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.38.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.39.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -207,8 +207,16 @@ def health():
         if len(p) == 3:
             cont.append({"name": p[0], "status": p[1], "image": p[2]})
     h["containers"] = cont
-    st = run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "satnogs_satnogs-client"]).split()
-    h["client"] = {"state": st[0], "restarts": int(st[1])} if len(st) == 2 else None
+    raw = run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.ExitCode}}|{{.State.Error}}",
+               "satnogs_satnogs-client"]).strip()
+    st, _, err = raw.partition("|")
+    st = st.split()
+    h["client"] = {"state": st[0], "restarts": int(st[1]), "exit": int(st[2]), "error": err.strip()[:300]} \
+        if len(st) == 3 and st[1].isdigit() and st[2].lstrip("-").isdigit() else None
+    try:   # the grader's safety net restarts a client that failed to start (e.g. USB rotator not ready at boot)
+        h["client_restart"] = json.load(open(GRADER_STATUS)).get("client_restart")
+    except (OSError, ValueError, NameError):
+        pass
     return h
 
 
@@ -793,6 +801,8 @@ FIELDS = [
      "Hamlib name: ROT_MODEL_GS232A, ROT_MODEL_GS232B, ROT_MODEL_EASYCOMM2, ROT_MODEL_SPID_ROT2PROG, "
      "or ROT_MODEL_NETROTCTL for a rotctld on the network"),
     ("satnogs_rot_port", "Rotator port", "port", "Rotator", "USB/serial controller: its device, e.g. /dev/ttyUSB0 (the client drives it itself). Network rotctld: host:port, e.g. 192.168.0.100:4533"),
+    ("satnogs_rot_baud", "Rotator baud", "baud", "Rotator",
+     "Serial speed: must match the controller (it shows it at start-up). Not set: the client uses 19200. Not used for a network rotctld"),
     ("satnogs_rot_flip", "Flip (for 180° elevation rotators)", "bool", "Rotator", ""),
     ("satnogs_artifacts_enabled", "Upload artifacts (raw waterfall data)", "bool", "Artifacts", "Needs the SatNOGS DB token"),
     ("satnogs_artifacts_api_token", "SatNOGS DB API token", "token", "Artifacts", "db.satnogs.org: avatar, Settings, API Token"),
@@ -913,7 +923,7 @@ KINDS = {f[0]: f[2] for f in FIELDS}
 PATTERNS = {
     "int": r"\d{1,6}", "num": r"-?\d+(\.\d+)?", "rate": r"\d+(\.\d+)?([eE]\d+)?",
     "token": r"[0-9a-fA-F]{40}", "device": r"[A-Za-z0-9_=,.:/ -]{1,120}",
-    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+",
+    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+", "baud": r"1200|2400|4800|9600|19200|38400|57600|115200",
     "port": r"[A-Za-z0-9_.:/-]{1,120}", "opts": r"[A-Za-z0-9_.:/= -]{1,200}",
     "image": r"librespace/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}",
 }
@@ -2398,19 +2408,19 @@ ROT_PY = r"""
 import json, os, sys
 import Hamlib
 Hamlib.rig_set_debug(Hamlib.RIG_DEBUG_NONE)
-m, p = os.environ.get("SATNOGS_ROT_MODEL", ""), os.environ.get("SATNOGS_ROT_PORT", "")
-baud = os.environ.get("SATNOGS_ROT_BAUD", "")
-out = {"model": m, "port": p, "enabled": os.environ.get("SATNOGS_ROT_ENABLED", "")}
+import time
+m, p = os.environ.get("SATNOGS_ROT_MODEL", "ROT_MODEL_DUMMY"), os.environ.get("SATNOGS_ROT_PORT", "/dev/ttyUSB0")
+baud = int(os.environ.get("SATNOGS_ROT_BAUD", 19200))       # the client's own default
+out = {"model": m, "port": p, "baud": baud, "enabled": os.environ.get("SATNOGS_ROT_ENABLED", "")}
+last = lambda e: ([l for l in Hamlib.rigerror(e).strip().splitlines() if l.strip()] or ["error %d" % e])[-1].strip()
 try:
-    # exactly as the SatNOGS client opens it (satnogsclient/rotator.py): the model by NAME
+    # exactly as the SatNOGS client opens it (satnogsclient/rotator.py): model by NAME, port and speed
     if not hasattr(Hamlib, m):
         raise ValueError("the SatNOGS client can't use rotator model %r: it needs a Hamlib name such as "
                          "ROT_MODEL_GS232A, so passes won't track" % m)
     r = Hamlib.Rot(getattr(Hamlib, m))
-    if p:
-        r.set_conf("rot_pathname", p)
-    if baud:
-        r.set_conf("serial_speed", baud)
+    r.state.rotport.pathname = p
+    r.state.rotport.parm.serial.rate = baud
     r.open()
     e = r.error_status
     if not e:
@@ -2422,18 +2432,69 @@ try:
         elif c == "park":
             r.park()
         e = r.error_status
-        pos = r.get_position()
         if not e:
-            e = r.error_status
-        out["az"], out["el"] = round(pos[0], 1), round(pos[1], 1)
+            if c != "read":
+                time.sleep(1.5)          # controllers can still be busy with the command just sent
+            for attempt in (1, 2):
+                pos = r.get_position()
+                e = r.error_status
+                if not e:
+                    break
+                time.sleep(1)
+            if not e:
+                out["az"], out["el"] = round(pos[0], 1), round(pos[1], 1)
     if e:
-        out["error"] = Hamlib.rigerror(e).strip()
+        out["error"] = last(e)
+        if "timed out" in out["error"].lower() or "timeout" in out["error"].lower():
+            out["error"] = ("No answer from the controller at %d baud on %s. Check the rotator baud matches what the "
+                            "controller shows at start-up. (%s)" % (baud, p, out["error"]))
     r.close()
 except Exception as ex:
     out["error"] = str(ex)[:300] if isinstance(ex, ValueError) else repr(ex)[:200]
 print(json.dumps(out))
 """
 rot_lock = threading.Lock()
+ROT_LIST_PY = r"""
+import json
+import Hamlib
+Hamlib.rig_set_debug(Hamlib.RIG_DEBUG_NONE)
+out = []
+for n in dir(Hamlib):
+    if not n.startswith("ROT_MODEL_") or not isinstance(getattr(Hamlib, n), int):
+        continue
+    mfg = mod = ""
+    try:
+        c = Hamlib.Rot(getattr(Hamlib, n)).caps
+        mfg, mod = c.mfg_name or "", c.model_name or ""
+    except Exception:
+        pass
+    out.append([n, getattr(Hamlib, n), mfg, mod])
+print(json.dumps(out))
+"""
+ROT_COMMON = ["ROT_MODEL_GS232A", "ROT_MODEL_GS232B", "ROT_MODEL_EASYCOMM2", "ROT_MODEL_EASYCOMM3",
+              "ROT_MODEL_SPID_ROT2PROG", "ROT_MODEL_SPID_MD01_ROT2PROG", "ROT_MODEL_NETROTCTL"]
+
+
+def rotor_models():
+    """Rotator models the SatNOGS client's Hamlib knows, cached per client image."""
+    img = run(["docker", "inspect", "-f", "{{.Config.Image}}", CLIENT]).strip()
+    f = STATE + "/rot-models.json"
+    try:
+        c = json.load(open(f))
+        if c.get("image") == img and c.get("models"):
+            return c["models"], True
+    except (OSError, ValueError):
+        pass
+    try:
+        r = subprocess.run(["docker", "exec", CLIENT, "python3", "-c", ROT_LIST_PY], capture_output=True, text=True, timeout=60)
+        models = json.loads(r.stdout.strip().splitlines()[-1])
+        if len(models) > 5:
+            os.makedirs(STATE, exist_ok=True)
+            json.dump({"image": img, "models": models}, open(f, "w"))
+            return models, True
+    except Exception:
+        pass
+    return [[n, k, "", ""] for k, n in sorted(ROT_NAMES.items())], False
 
 
 ROT_PARK = STATE + "/rotor-park.json"
@@ -2451,7 +2512,7 @@ def rotor_info():
     v, _ = read_config()
     return {"enabled": as_bool(v.get("satnogs_rot_enabled", "false")), "model": v.get("satnogs_rot_model", ""),
             "port": v.get("satnogs_rot_port", ""), "flip": as_bool(v.get("satnogs_rot_flip", "false")),
-            "park": rotor_park()}
+            "baud": v.get("satnogs_rot_baud", ""), "park": rotor_park()}
 
 
 def rotor_cmd(cmd, az=None, el=None):
@@ -2478,11 +2539,15 @@ def rotor_cmd(cmd, az=None, el=None):
         return {"error": "Couldn't talk to the SatNOGS client container: " + (r.stderr or "no answer").strip()[-200:]}
     # the test runs inside the client, so it sees what the client actually runs with
     want = (str(info["model"]), str(info["port"]))
+    want_baud = str(info.get("baud") or "19200")
     if str(out.get("enabled", "")).lower() != "true":
         out["warn"] = "The SatNOGS client is running without the rotator switched on, so passes won't track. Apply your settings (Review changes, Apply)."
     elif (str(out.get("model", "")), str(out.get("port", ""))) != want:
         out["warn"] = ("Saved settings (%s on %s) aren't applied yet: the client still runs with %s on %s. "
                        "Apply them (Review changes, Apply)." % (want[0], want[1], out.get("model"), out.get("port")))
+    elif str(out.get("baud", "")) != want_baud and not str(info["port"]).count(":"):
+        out["warn"] = ("Saved rotator baud (%s) isn't applied yet: the client still talks at %s. Apply it (Review changes, Apply)."
+                       % (want_baud, out.get("baud")))
     if cmd != "read" and "error" not in out:
         slog("Rotator test: %s%s" % (cmd, " az %.0f el %.0f" % (az, el) if cmd == "goto" else ""))
     return out
@@ -2841,7 +2906,9 @@ def versions():
         sat["dev_available"] = latest["hub_dev"]
     # a chosen version that won't run: offer the way back
     st = hl.get("client") or {}
-    if override and (st.get("state") not in (None, "running") or (st.get("restarts") or 0) >= 3):
+    if st.get("state") in ("created", "exited") and st.get("error"):
+        sat["start_error"] = st["error"]     # Docker couldn't start it (e.g. a device missing): not the version's fault
+    elif override and (st.get("state") not in (None, "running") or (st.get("restarts") or 0) >= 3):
         sat["trouble"] = True
     sat["checked"] = bool(pins)
     v["satnogs"] = sat
@@ -2933,6 +3000,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, {"count": counted()})
+        elif path == "/api/rotor/models":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            models, full = rotor_models()
+            self.send(200, {"models": models, "common": ROT_COMMON, "full": full})
         elif path == "/api/rotor":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -3340,6 +3412,10 @@ table{font-size:13px}th,td{padding:5px 6px}
 .logcard{flex:1;display:flex;flex-direction:column;min-height:0}.logcard #s_log{flex:1;overflow:auto;max-height:340px}
 .kind.k-sstv{color:#b05cff}.kind.k-digi{color:var(--acc)}.kind.k-voice{color:var(--ok)}.kind.k-cw{color:var(--warn)}
 .rtparkrow input{width:72px}.rtparkrow{margin-top:6px}
+header{position:sticky;top:0;z-index:30;background:var(--bg);transition:padding .15s}
+body.scrolled header{padding-top:8px;padding-bottom:8px;border-bottom:1px solid var(--line);box-shadow:0 4px 14px rgba(0,0,0,.18)}
+body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
+@media (max-width:640px){body.scrolled header>:not(nav){display:none}body.scrolled header{padding:6px 12px}}
 </style></head><body>
 <header><h1 id="title">SatNOGS station</h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
 <button id="refresh" type="button">Refresh</button><button id="theme" type="button" title="Colours: follow this device, always dark, or always light"></button>
@@ -3586,7 +3662,10 @@ function render() {
     else if (S.behind && S.behind.length) tag = ' <span class="warn">SatNOGS update available</span>';
     else if (cl && cl.running === cl.pinned) tag = ' <span class="sub">(Stable, latest)</span>';
     cli.push(esc(img.image.replace(/^librespace\/satnogs-client:/, '')) + tag);
-    if (S.trouble) notes += `<div class="bad">The client isn't running properly on this version. Settings > SatNOGS software > choose Stable and apply to go back.</div>`;
+    if (S.start_error) notes += `<div class="bad">The SatNOGS client couldn't start: ${esc(startWhy(S.start_error))}</div>`;
+    else if (S.trouble) notes += `<div class="bad">The client isn't running properly on this version. Settings > SatNOGS software > choose Stable and apply to go back.</div>`;
+    if (h.client_restart && h.client_restart.at && Date.now() / 1000 - h.client_restart.at < 7 * 86400)
+      notes += `<div class="sub small">Started again by the grader ${esc(fmtT(h.client_restart.at * 1000))}: ${esc(h.client_restart.why || '')}</div>`;
     const more = [];
     if (S.track === 'stable' && S.published) more.push(`${esc(S.published)} on Docker Hub (not in SatNOGS setup yet)`);
     if (S.dev_available) more.push(`Dev build ${esc(S.dev_available)} available in Settings`);
@@ -3627,12 +3706,13 @@ function render() {
   $('verpill').innerHTML = (upd ? `<span class="net update" data-go="updnote" title="Station Kit version ${esc(V.latest)} is available: click for the update command">Update available</span>`
     : V.kit ? `<span class="net ver" title="SatNOGS Station Kit version${V.latest ? ' (up to date)' : ''}">v${esc(V.kit)}</span>` : '')
     + (satUpd ? ` <span class="net update" data-go="satnote" title="Newer SatNOGS software is available: click for details">${S.dev_update ? 'SatNOGS dev update' : 'SatNOGS update'}</span>` : '')
-    + (S.trouble ? ` <span class="net offline" data-go="satnote" title="The client isn't running properly on the chosen version">Client problem</span>` : '')
+    + (S.start_error || S.trouble ? ` <span class="net offline" data-go="satnote" title="${S.start_error ? 'The SatNOGS client couldn\'t start' : 'The client isn\'t running properly on the chosen version'}">Client problem</span>` : '')
     + (!satUpd && !S.trouble && S.dev_available ? ` <span class="net ver" data-go="health" title="Development build ${esc(S.dev_available)} is published. For testing only: choose it in Settings > SatNOGS software if you want to try it.">Dev build available</span>` : '');
   $('verpill').querySelectorAll('[data-go]').forEach(el => el.onclick = () => $(el.dataset.go).scrollIntoView({behavior: 'smooth', block: 'center'}));
-  $('satnote').hidden = !(satUpd || S.trouble);
+  $('satnote').hidden = !(satUpd || S.trouble || S.start_error);
   let sn = '';
-  if (S.trouble) sn += `<b>Client problem:</b> the SatNOGS client keeps stopping on the version chosen in Settings (${esc(S.chosen)}). To go back: Settings > SatNOGS software > <b>Stable</b> > Review > Apply.<br>`;
+  if (S.start_error) sn += `<b>Client problem:</b> the SatNOGS client couldn't start: ${esc(startWhy(S.start_error))}<br>`;
+  else if (S.trouble) sn += `<b>Client problem:</b> the SatNOGS client keeps stopping on the version chosen in Settings (${esc(S.chosen)}). To go back: Settings > SatNOGS software > <b>Stable</b> > Review > Apply.<br>`;
   if (S.dev_update) sn += `<b>SatNOGS dev update:</b> development build <b>${esc(S.dev_update.newest)}</b> is available (this station runs ${esc(S.dev_update.running)}). To update: Settings > SatNOGS software > <b>Development</b> > Review > Apply, between passes.`;
   else if (S.behind && S.behind.length) sn += `<b>SatNOGS update available:</b> SatNOGS's setup tool now installs `
     + S.behind.map(b => `${esc(b.image.replace(/^librespace\//, ''))} <b>${esc(b.pinned)}</b> (this station runs ${esc(b.running)})`).join(', ')
@@ -3688,6 +3768,12 @@ function renderPasses() {
     : '<span class="empty">No passes scheduled.</span>';
 }
 // ---------- who scheduled / who uses this station ----------
+// Docker's start error in plain words (a missing rotator device is the usual one after a reboot)
+function startWhy(e) {
+  const m = /(\/dev\/[\w\/.-]+)/.exec(e || '');
+  if (m && /no such file|not found|error gathering device/i.test(e)) return `the device ${m[1]} isn't there (rotator unplugged, switched off or not ready yet). The grader starts the client again once it appears. (Docker said: ${e})`;
+  return e;
+}
 const OWNER = () => ((data && data.station) || {}).owner || '';
 const isMe = u => !!u && !!OWNER() && u.toLowerCase() === OWNER().toLowerCase();
 const who = u => !u ? '<span class="sub">?</span>' : isMe(u) ? `<b class="you" title="${esc(u)}">You</b>`
@@ -3836,6 +3922,10 @@ let WFimg = null;
 function drawWF() {
   const c = $('wfc'); if (!c || !WFimg) return;
   const {img, g} = WFimg, box = $('wfbox'), dpr = window.devicePixelRatio || 1;
+  // hidden (another tab showing): its box has no size, and a picture drawn now would come out
+  // 50 x 50 and look blurry once shown. Draw it when the box is visible again (see showTab, resize).
+  if (!box || box.clientWidth < 20 || box.clientHeight < 20) { drawWF.pending = true; return; }
+  drawWF.pending = false;
   const W = Math.max(50, Math.round(box.clientWidth * dpr)), H = Math.max(50, Math.round(box.clientHeight * dpr));
   c.width = W; c.height = H;
   // plot area of a SatNOGS waterfall picture (832 x 1603: x 75-677, y 10-1590), scaled if the size differs
@@ -3897,6 +3987,9 @@ async function load() {
   catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
 }
 $('refresh').addEventListener('click', load);
+// the header stays at the top; once the page is scrolled it shrinks to save room (on a phone, to the tabs)
+{ let was = null; const onScroll = () => { const sc = window.scrollY > 30; if (sc !== was) { document.body.classList.toggle('scrolled', sc); was = sc; } };
+  window.addEventListener('scroll', onScroll, {passive: true}); onScroll(); }
 // colours: Auto follows the device's Light/Dark setting; Dark or Light is remembered per browser
 function themeShow() { const t = document.documentElement.dataset.theme || 'auto'; $('theme').textContent = {auto: '◐ Auto', dark: '● Dark', light: '○ Light'}[t];
   const m = document.querySelectorAll('meta[name=theme-color]'); if (t !== 'auto') m.forEach(x => x.content = t === 'dark' ? '#120d0b' : '#f6f4f1'); }
@@ -3920,7 +4013,7 @@ function ask(msg, ok) {
   });
 }
 const post = (u, b) => fetch(u, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Dash': '1'}, body: JSON.stringify(b || {})}).then(async r => ({ok: r.ok, status: r.status, j: await r.json().catch(() => ({}))}));
-const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/, image: /^librespace\/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/};
+const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, baud: /^(1200|2400|4800|9600|19200|38400|57600|115200)$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/, image: /^librespace\/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/};
 const PRESETS = [['', 'SDR presets…'], ['rtl', 'RTL-SDR', 'driver=rtlsdr', '2.048e6', 'RX', '42'], ['rtl3', 'RTL-SDR on a Pi 3', 'driver=rtlsdr', '1.024e6', 'RX', '42'], ['airspyr2', 'Airspy R2', 'driver=airspy', '2.5e6', '', '43'], ['airspymini', 'Airspy Mini', 'driver=airspy', '3e6', '', '43'], ['lime', 'LimeSDR Mini', 'driver=lime', '2.048e6', 'LNAW', '20'], ['pluto', 'PlutoSDR', 'driver=plutosdr', '2e6', 'A_BALANCED', '50'], ['sdrplay', 'SDRplay', 'driver=sdrplay', '2e6', 'Tuner 1 50 ohm', '34'], ['usrp', 'USRP B200/B210', 'driver=uhd', '2e6', 'RX2', '50']];
 let S = null, applyTimer = null;
 function showTab(name) {
@@ -3929,6 +4022,7 @@ function showTab(name) {
   $('refresh').hidden = name !== 'dash' && name !== 'res';
   try { if (name === 'dash' || name === 'res') localStorage.setItem('dash_tab', name); } catch (e) {}
   if (name === 'res') { renderPics(); if ($('f_digi').open) renderDigi(); }
+  if (name === 'dash' && drawWF.pending) setTimeout(drawWF, 0);
   if (name === 'set') openSettings();
   if (name === 'sched') openSched();
 }
@@ -4104,7 +4198,12 @@ function drawFields() {
       : `<label for="f_${f.key}">${esc(f.label)}<small>${esc(f.help)}</small></label>`
         + (f.kind === 'token'
           ? `<input id="f_${f.key}" data-k="${f.key}" type="password" autocomplete="off" placeholder="${f.set ? 'Set. Leave blank to keep it' : 'Not set'}">`
+          : f.kind === 'baud'
+          ? `<select id="f_${f.key}" data-k="${f.key}">${BAUDS.map(b => `<option value="${b}" ${String(f.value) === b ? 'selected' : ''}>${b || 'Not set (the client uses 19200)'}</option>`).join('')}</select>`
+          : f.kind === 'rotmodel'
+          ? `<input id="f_${f.key}" data-k="${f.key}" value="${esc(f.value)}" spellcheck="false" list="rotmodels" placeholder="Type to find: 232, spid, easycomm…"><datalist id="rotmodels"></datalist>`
           : `<input id="f_${f.key}" data-k="${f.key}" value="${esc(f.value)}" spellcheck="false">`) + `<div class="ferr" id="e_${f.key}"></div>`).join('') + '</div>').join('');
+  if ($('rotmodels')) rotModels();
   $('other').textContent = (S.other_keys.length ? S.other_keys.join(', ') + ' (kept as they are)' : 'None.')
     + ((S.old_keys || []).length ? ' Left over from older SatNOGS setups (current SatNOGS ignores them, harmless): ' + S.old_keys.join(', ') + '.' : '');
   $('preset').addEventListener('change', e => {
@@ -4114,6 +4213,17 @@ function drawFields() {
   });
   const img = document.querySelector('[data-k="docker_satnogs_client_image"]');
   if (img) { img.addEventListener('change', imageNote); imageNote(); }
+}
+const BAUDS = ['', '1200', '2400', '4800', '9600', '19200', '38400', '57600', '115200'];
+// Rotator model: the Hamlib models the SatNOGS client knows, shown by maker and name, saved as the name
+let RMOD = null;
+async function rotModels() {
+  if (!RMOD) { try { const r = await fetch('/api/rotor/models', {cache: 'no-store'}); if (r.ok) RMOD = await r.json(); } catch (e) {} }
+  if (!RMOD || !$('rotmodels')) return;
+  const lab = m => (m[2] || m[3] ? `${m[2]} – ${m[3]}` : m[0].replace('ROT_MODEL_', '')) + ` (${m[1]})`;
+  const com = RMOD.common.map(n => RMOD.models.find(m => m[0] === n)).filter(Boolean);
+  const rest = RMOD.models.filter(m => !RMOD.common.includes(m[0])).sort((a, b) => (a[2] + a[3]).localeCompare(b[2] + b[3]));
+  $('rotmodels').innerHTML = com.concat(rest).map(m => `<option value="${esc(m[0])}" label="${esc(lab(m))}">${esc(lab(m))}</option>`).join('');
 }
 const IMG = 'librespace/satnogs-client:';
 function imageField(f) {
