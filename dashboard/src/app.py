@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.39.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.40.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -713,6 +713,7 @@ def status():
         "upcoming": ups,
         "grades": [enrich(g) for g in grades] if grades is not None else None,
         "network": {"ok_at": net["ok_at"], "error": net["error"], "error_at": net["error_at"]},
+        "share": share_pill(),
     }
 
 
@@ -1452,6 +1453,16 @@ def existing_obs(sid):
     return [(iso_s(o["start"]), iso_s(o["end"]), obs_brief(o)) for o in d]
 
 
+def busy_obs(sid):
+    """This station's scheduled passes, plus those of a station sharing its rotator (shared rotator >
+    Linked station): one rotator can only point one way."""
+    out = existing_obs(sid)
+    ln = linked_station() if str(sid) == str(station_id()) else None
+    if ln and str(ln) != str(sid):
+        out += [(a, b, dict(info, station=ln)) for a, b, info in existing_obs(ln)]
+    return out
+
+
 def obs_brief(o):
     """What the Delete button needs to say about a scheduled observation."""
     return {"id": o.get("id"), "observer": o.get("observer") or "", "start": o.get("start"),
@@ -1475,7 +1486,7 @@ def compute_passes(hours, min_el, norads=None, target=None, kind=None):
     now = time.time()
     t0, t1 = now + 10 * 60, now + hours * 3600
     last_end = now + NET_AHEAD - 600          # SatNOGS refuses observations ending later than this
-    busy = existing_obs(target["id"] if target else station_id())
+    busy = busy_obs(target["id"] if target else station_id())
     min_max = max(min_el, meta["min_culmination"])
     found = []
     for n, s in sats.items():
@@ -1576,8 +1587,8 @@ def delete_obs(obs_id):
     st, o = http_json("%s/observations/%d/?format=json" % (NET, obs_id), timeout=30)
     if st != 200 or not isinstance(o, dict):
         return False, "Couldn't read observation #%d from SatNOGS (%s)." % (obs_id, st)
-    if str(o.get("ground_station")) != str(sid):
-        return False, "Observation #%d isn't on this station; only your own station's passes can be deleted here." % obs_id
+    if str(o.get("ground_station")) not in (str(sid), str(linked_station() or "")):
+        return False, "Observation #%d isn't on this station (or the one sharing its rotator); only those can be deleted here." % obs_id
     start = iso_s(o.get("start") or "")
     if o.get("status") != "future" or not start or start < time.time() + 60:
         return False, "Observation #%d has started (or starts within a minute), so SatNOGS won't delete it." % obs_id
@@ -2500,22 +2511,84 @@ def rotor_models():
 ROT_PARK = STATE + "/rotor-park.json"
 
 
-def rotor_park():
+def park_file():
     try:
-        d = json.load(open(ROT_PARK))
+        with open(ROT_PARK) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def rotor_park():
+    d = park_file()
+    try:
         return {"az": float(d["az"]), "el": float(d["el"])}
-    except (OSError, ValueError, KeyError, TypeError):
+    except (KeyError, TypeError, ValueError):
         return None
+
+
+def park_after():
+    return bool(park_file().get("after"))
+
+
+def save_park(**kw):
+    d = park_file()
+    d.update(kw)
+    os.makedirs(STATE, exist_ok=True)
+    with open(ROT_PARK + ".tmp", "w") as f:
+        json.dump(d, f)
+    os.replace(ROT_PARK + ".tmp", ROT_PARK)
+
+
+park_state = {"was": False, "ended": None}
+
+
+def park_tick(st=park_state):
+    """Park after each pass: 30 s after this station's observation ends, if no pass starts within 10 minutes."""
+    if not park_after() or not rotor_info()["enabled"]:
+        st.update(was=False, ended=None)
+        return
+    busy, _ = pass_now(station_id(), 0)
+    if busy is None:
+        return
+    if busy:
+        st.update(was=True, ended=None)
+        return
+    if st["was"]:
+        st.update(was=False, ended=time.time())
+    if not st["ended"] or time.time() - st["ended"] < 30:
+        return
+    st["ended"] = None
+    if share_conf().get("mode", "off") != "off":
+        h = share_status().get("holder")
+        if h:                                  # the other station's pass has the rotator now: leave it
+            slog("Park after pass: skipped, %s has the rotator" % share_name(h))
+            return
+    p = rotor_park()
+    out = rotor_cmd("goto", p["az"], p["el"], what="Park after pass") if p else rotor_cmd("park", what="Park after pass")
+    if out.get("error"):
+        slog("Park after pass: skipped (%s)" % out["error"][:150])
+
+
+def park_loop():
+    time.sleep(20)
+    while True:
+        try:
+            park_tick()
+        except Exception as e:
+            slog("Park after pass: %s" % str(e)[:150])
+        time.sleep(15)
 
 
 def rotor_info():
     v, _ = read_config()
     return {"enabled": as_bool(v.get("satnogs_rot_enabled", "false")), "model": v.get("satnogs_rot_model", ""),
             "port": v.get("satnogs_rot_port", ""), "flip": as_bool(v.get("satnogs_rot_flip", "false")),
-            "baud": v.get("satnogs_rot_baud", ""), "park": rotor_park()}
+            "baud": v.get("satnogs_rot_baud", ""), "park": rotor_park(), "park_after": park_after()}
 
 
-def rotor_cmd(cmd, az=None, el=None):
+def rotor_cmd(cmd, az=None, el=None, what="Rotator test"):
     """Run one rotator command inside the client container. Returns a dict with az/el or error."""
     info = rotor_info()
     if not info["enabled"]:
@@ -2549,8 +2622,415 @@ def rotor_cmd(cmd, az=None, el=None):
         out["warn"] = ("Saved rotator baud (%s) isn't applied yet: the client still talks at %s. Apply it (Review changes, Apply)."
                        % (want_baud, out.get("baud")))
     if cmd != "read" and "error" not in out:
-        slog("Rotator test: %s%s" % (cmd, " az %.0f el %.0f" % (az, el) if cmd == "goto" else ""))
+        slog("%s: %s%s" % (what, cmd, " az %.0f el %.0f" % (az, el) if cmd == "goto" else ""))
     return out
+
+
+# ---------- shared rotator: one rotator, several stations, first come first served ----------
+# The station with the controller's USB cable runs Hamlib's rotctld (on 127.0.0.1) and this broker on the
+# network port (4533). Every station's SatNOGS client, the host's own included, uses ROT_MODEL_NETROTCTL at
+# host:4533. The client opens that connection when an observation starts and closes it when it ends, so the
+# first station to send a move command holds the rotator until it disconnects; move commands from the other
+# station meanwhile get "RPRT 0" without reaching the rotator (position reads still work, so its client
+# carries on and simply records wherever the antenna points).
+import socket, socketserver
+
+SHARE_FILE = STATE + "/rotor-share.json"
+SHARE_BACK = 14533                                # rotctld, local only
+SHARE_IDLE = 30 * 60                              # a holder that sends nothing for this long lets go
+MOVE_CMDS = {"P", "M", "K", "S", "R", "\\set_pos", "\\move", "\\park", "\\stop", "\\reset"}
+share = {"holder": None, "since": 0, "last": 0, "log": [], "rotctld": "off", "err": None, "server": None, "proc": None}
+share_lock = threading.Lock()
+
+
+def share_conf():
+    try:
+        c = json.load(open(SHARE_FILE))
+        if isinstance(c, dict):
+            return c
+    except (OSError, ValueError):
+        pass
+    return {"mode": "off"}
+
+
+def is_me(ip):
+    """This station: its own address, localhost, or its SatNOGS client's Docker network (172.16-31.x)."""
+    if not ip:
+        return False
+    if ip == lan_ip() or ip.startswith("127."):
+        return True
+    m = re.match(r"172\.(\d+)\.", ip)
+    return bool(m and 16 <= int(m.group(1)) <= 31)
+
+
+def share_name(ip):
+    if is_me(ip):
+        return "this station"
+    ln = share_conf().get("linked")
+    return "station %s (%s)" % (ln, ip) if ln else ip
+
+
+share_seen = {}
+
+
+def share_log(msg):
+    with share_lock:
+        share["log"].insert(0, [int(time.time()), msg])
+        del share["log"][40:]
+
+
+def is_move(line):
+    tok = line.strip().lstrip("+;|,").split(" ", 1)[0] if line.strip() else ""
+    return tok in MOVE_CMDS
+
+
+def share_take(who):
+    """First come first served: True if `who` may move the rotator now."""
+    now = time.time()
+    with share_lock:
+        h = share["holder"]
+        if h and h != who and now - share["last"] > SHARE_IDLE:
+            share["log"].insert(0, [int(now), "%s let go (nothing sent for %d min)" % (share_name(h), SHARE_IDLE // 60)])
+            h = share["holder"] = None
+        if h is None:
+            share.update(holder=who, since=now)
+            share["log"].insert(0, [int(now), "%s took the rotator" % share_name(who)])
+        if share["holder"] == who:
+            share["last"] = now
+            return True
+        return False
+
+
+def share_drop(who):
+    with share_lock:
+        if share["holder"] == who:
+            share["log"].insert(0, [int(time.time()), "%s gave the rotator back" % share_name(who)])
+            share.update(holder=None, since=0)
+        del share["log"][40:]
+
+
+class ShareHandler(socketserver.BaseRequestHandler):
+    back_port = SHARE_BACK
+
+    def handle(self):
+        who = self.client_address[0]
+        now = time.time()
+        if now - share_seen.get(who, 0) > 600:   # once per pass, not for every Rotator test read
+            share_log("%s connected" % share_name(who))
+        share_seen[who] = now
+        try:
+            back = socket.create_connection(("127.0.0.1", self.back_port), timeout=10)
+        except OSError as e:
+            share_log("%s connected, but rotctld didn't answer (%s)" % (share_name(who), e.strerror or e))
+            return                               # the client sees a refused rotator
+        back.settimeout(None)
+        self.request.settimeout(None)
+        wlock = threading.Lock()                 # replies from rotctld and our own "RPRT 0" never interleave
+
+        def pump_back():
+            try:
+                while True:
+                    d = back.recv(4096)
+                    if not d:
+                        break
+                    with wlock:
+                        self.request.sendall(d)
+            except OSError:
+                pass
+            finally:
+                try:
+                    self.request.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        t = threading.Thread(target=pump_back, daemon=True)
+        t.start()
+        buf = b""
+        told = False
+        try:
+            while True:
+                d = self.request.recv(4096)
+                if not d:
+                    break
+                buf += d
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    text = line.decode("latin-1")
+                    if is_move(text) and not share_take(who):
+                        if not told:
+                            told = True
+                            share_log("%s wanted to move it, but %s has it: not passed on" % (share_name(who), share_name(share["holder"])))
+                        with wlock:
+                            self.request.sendall(b"RPRT 0\n")       # busy with the other station: not passed on
+                        continue
+                    back.sendall(line + b"\n")
+        except OSError:
+            pass
+        finally:
+            share_drop(who)
+            try:
+                back.close()
+            except OSError:
+                pass
+
+
+class ShareServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def rot_number(name):
+    for n, num, _, _ in rotor_models()[0]:
+        if n == name:
+            return int(num)
+    inv = {v: k for k, v in ROT_NAMES.items()}
+    return inv.get(name)
+
+
+def need_rotctld():
+    if shutil.which("rotctld"):
+        return None
+    r = subprocess.run(["apt-get", "install", "-y", "-q", "libhamlib-utils"], capture_output=True, text=True,
+                       timeout=900, env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+    if r.returncode != 0 or not shutil.which("rotctld"):
+        return "Couldn't install Hamlib's rotctld (libhamlib-utils): " + (r.stderr or r.stdout).strip()[-300:]
+    return None
+
+
+def share_loop():
+    """Keep rotctld and the broker running while this station hosts the shared rotator."""
+    time.sleep(5)
+    while True:
+        try:
+            share_tick()
+        except Exception as e:
+            share["err"] = str(e)[:200]
+        try:
+            share_pending()
+        except Exception as e:
+            share_log("couldn't apply the rotator settings: %s" % str(e)[:150])
+        time.sleep(10)
+
+
+def share_changes(target):
+    """The rotator settings that differ from what this station's client uses now."""
+    if not target:
+        return {}
+    v, _ = read_config()
+    ch = {}
+    for k, want in target.items():
+        cur = v.get(k, "")
+        if KINDS.get(k) == "bool":
+            if as_bool(cur or "false") != bool(want):
+                ch[k] = want
+        elif str(cur or "") != str(want or ""):
+            ch[k] = want or None
+    return ch
+
+
+def share_apply(ch):
+    """Apply now if no pass is near, else keep it for after the pass. Returns a message."""
+    if not ch:
+        return "This station's rotator settings were already right."
+    busy, why = pass_now(station_id(), 300)
+    if busy or busy is None or apply_state()["running"]:
+        share["pending"] = ch
+        return ("Saved. The rotator settings apply by themselves after the %s (applying restarts the SatNOGS client)."
+                % (why.replace(" in progress", "") if busy else "next safe moment"))
+    clean, errors = validate(ch)
+    if errors:
+        raise ValueError("Rotator settings: " + "; ".join("%s %s" % kv for kv in errors.items()))
+    write_config(clean)
+    share.pop("pending", None)
+    start_apply("Shared rotator: changed " + ", ".join(sorted(clean)))
+    with lock:
+        cache.pop("station", None)
+    return "Saved, and applying the rotator settings now (the SatNOGS client restarts)."
+
+
+def share_pending():
+    ch = share.get("pending")
+    if not ch or apply_state()["running"]:
+        return
+    busy, _ = pass_now(station_id(), 300)
+    if busy is False:
+        share_log("applying the rotator settings saved earlier")
+        share_apply(ch)
+
+
+share_pill_cache = {"at": 0, "v": None}
+
+
+def share_pill():
+    """Header pill: who shares the rotator and who holds it now. Reused for 15 s."""
+    c = share_conf()
+    if c.get("mode", "off") == "off":
+        return None
+    if time.time() - share_pill_cache["at"] < 15:
+        return share_pill_cache["v"]
+    st = share_status()
+    h = st.get("holder")
+    state = ("down" if c["mode"] == "client" and st.get("err") else
+             "trouble" if c["mode"] == "host" and st.get("rotctld") not in ("running", "off", None) else
+             "free" if not h else "here" if is_me(h) else "other")
+    v = {"mode": c["mode"], "linked": c.get("linked"), "state": state, "err": st.get("err")}
+    share_pill_cache.update(at=time.time(), v=v)
+    return v
+
+
+def share_stop():
+    p = share.get("proc")
+    if p and p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    share["proc"] = None
+    srv = share.get("server")
+    if srv:
+        srv.shutdown()
+        srv.server_close()
+        share["server"] = None
+    share["rotctld"] = "off"
+
+
+def share_tick():
+    c = share_conf()
+    if c.get("mode") != "host":
+        if share.get("proc") or share.get("server"):
+            share_stop()
+        return
+    dev, num = c.get("device", ""), rot_number(c.get("model", ""))
+    if not num:
+        share.update(rotctld="error", err="unknown rotator model %r" % c.get("model"))
+        return
+    p = share.get("proc")
+    key = (dev, num, str(c.get("baud") or ""))
+    if p and p.poll() is None and share.get("key") != key:
+        share_stop()                            # settings changed: start again with the new ones
+        p = None
+    if not (p and p.poll() is None):
+        if not os.path.exists(dev):
+            share.update(rotctld="waiting", err="the controller %s isn't there (unplugged or switched off?)" % dev)
+            return
+        err = need_rotctld()
+        if err:
+            share.update(rotctld="error", err=err)
+            return
+        cmd = ["rotctld", "-m", str(num), "-r", dev, "-T", "127.0.0.1", "-t", str(SHARE_BACK)]
+        if c.get("baud"):
+            cmd += ["-s", str(c["baud"])]
+        os.makedirs(STATE, exist_ok=True)
+        share["proc"] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(ROTCTLD_LOG, "w"))
+        share["key"] = key
+        share_log("rotctld started for %s on %s" % (c.get("model"), dev))
+        time.sleep(1)
+    if share["proc"].poll() is None:
+        share.update(rotctld="running", err=None)
+    else:
+        why = rotctld_why()
+        if share.get("err") != why:
+            share_log("rotctld stopped: " + why)
+        share.update(rotctld="stopped", err=why)
+    if not share.get("server"):
+        port = int(c.get("port") or 4533)
+        srv = ShareServer(("0.0.0.0", port), ShareHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        share["server"] = srv
+        share_log("sharing the rotator on port %d" % port)
+
+
+ROTCTLD_LOG = STATE + "/rotctld.log"
+
+
+def rotctld_why():
+    try:
+        lines = [l.strip() for l in open(ROTCTLD_LOG, errors="replace") if l.strip()]
+    except OSError:
+        lines = []
+    return (lines[-1][:200] if lines else "no message (exit code %s)" % share["proc"].returncode)
+
+
+def lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 9))            # no packet is sent: this only picks the outgoing address
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return ""
+
+
+def share_status(remote=False):
+    """remote: another station is asking, so answer from here only (never ask onwards: no loops)."""
+    c = share_conf()
+    with share_lock:
+        st = {"mode": c.get("mode", "off"), "holder": share["holder"], "since": int(share["since"]) or None,
+              "log": share["log"][:15], "rotctld": share["rotctld"], "err": share["err"],
+              "pending": sorted(share.get("pending") or [])}
+    if c.get("mode") == "host":
+        st["address"] = "%s:%s" % (lan_ip(), c.get("port") or 4533)
+    elif c.get("mode") == "client" and c.get("address") and not remote:
+        host = c["address"].split(":")[0]       # ask the host station's dashboard who holds it
+        try:
+            with urllib.request.urlopen("http://%s:%d/api/rotorshare?local=1" % (host, PORT), timeout=4) as r:
+                h = json.load(r)
+            st.update(holder=h.get("holder"), since=h.get("since"), log=h.get("log", [])[:15],
+                      rotctld=h.get("rotctld"), err=h.get("err"))
+        except Exception as e:
+            st["err"] = "couldn't reach the host station's dashboard at %s: %s" % (host, str(e)[:80])
+    st["me"] = lan_ip()
+    st["conf"] = {k: c.get(k) for k in ("model", "device", "baud", "address", "linked") if c.get(k) is not None}
+    return st
+
+
+def save_share(body):
+    mode = body.get("mode")
+    if mode not in ("off", "host", "client"):
+        raise ValueError("bad mode")
+    c = {"mode": mode}
+    if mode == "host":
+        model, dev, baud = str(body.get("model", "")).strip(), str(body.get("device", "")).strip(), str(body.get("baud", "")).strip()
+        if not re.fullmatch(r"ROT_MODEL_[A-Z0-9_]+", model) or model == "ROT_MODEL_NETROTCTL":
+            raise ValueError("Controller model: pick the controller itself, such as ROT_MODEL_GS232B")
+        if not re.fullmatch(r"/dev/[\w/.:-]{1,120}", dev):
+            raise ValueError("Controller device: such as /dev/ttyUSB0 or a /dev/serial/by-id/ name")
+        if baud and baud not in ("1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200"):
+            raise ValueError("Baud: pick one from the list")
+        c.update(model=model, device=dev, baud=baud, port=4533)
+    if mode == "client":
+        addr = str(body.get("address", "")).strip()
+        if not re.fullmatch(r"[\w.-]{1,100}:\d{2,5}", addr):
+            raise ValueError("Rotator address: host:port, such as 192.168.0.224:4533")
+        if is_me(addr.split(":")[0]) or addr.split(":")[0] == "localhost":
+            raise ValueError("Rotator address: that's this station. Use the address of the station with the controller's USB cable")
+        c["address"] = addr
+    linked = str(body.get("linked", "")).strip()
+    if linked and not re.fullmatch(r"\d{1,6}", linked):
+        raise ValueError("Linked station: its SatNOGS station number")
+    if linked:
+        c["linked"] = int(linked)
+    os.makedirs(STATE, exist_ok=True)
+    with open(SHARE_FILE + ".tmp", "w") as f:
+        json.dump(c, f)
+    os.replace(SHARE_FILE + ".tmp", SHARE_FILE)
+    # what this station's own SatNOGS client should use (filled into Settings > Rotator for Review/Apply)
+    target = None
+    if mode == "host":
+        target = {"satnogs_rot_enabled": True, "satnogs_rot_model": "ROT_MODEL_NETROTCTL",
+                  "satnogs_rot_port": "%s:4533" % lan_ip(), "satnogs_rot_baud": ""}
+    elif mode == "client":
+        target = {"satnogs_rot_enabled": True, "satnogs_rot_model": "ROT_MODEL_NETROTCTL",
+                  "satnogs_rot_port": c["address"], "satnogs_rot_baud": ""}
+    return c, target
+
+
+def linked_station():
+    try:
+        return int(share_conf().get("linked") or 0) or None
+    except (TypeError, ValueError):
+        return None
 
 
 # ---------- grade publishing (station-side grader + MQTT) ----------
@@ -3000,6 +3480,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, {"count": counted()})
+        elif path == "/api/rotorshare":           # who holds the shared rotator (read by the other station too)
+            self.send(200, share_status(remote="local=1" in (urllib.parse.urlparse(self.path).query or "")))
         elif path == "/api/rotor/models":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -3191,6 +3673,27 @@ class Handler(BaseHTTPRequestHandler):
                 sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
             return self.send(200, {"ok": True, "cfg": c})
 
+        if path == "/api/rotorshare":
+            try:
+                c, target = save_share(body)
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+            share_pill_cache["at"] = 0
+            if c["mode"] == "off":
+                share.pop("pending", None)
+                return self.send(200, {"ok": True, "msg": "Rotator sharing is off. If this station should drive a rotator itself, "
+                                       "set its Rotator settings above back to the controller (or untick Rotator in use), then Review changes and Apply."})
+            what = ("This station shares its rotator on port 4533, and its own SatNOGS client uses it from there too. "
+                    if c["mode"] == "host" else "This station uses the shared rotator. ")
+            if not body.get("apply"):
+                return self.send(200, {"ok": True, "fill": target,
+                                       "msg": what + "Its Rotator settings above are filled in: Review changes and Apply."})
+            try:
+                msg = share_apply(share_changes(target))
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+            return self.send(200, {"ok": True, "msg": what + msg, "applying": apply_state()["running"]})
+
         if path == "/api/count":
             os.makedirs(STATE, exist_ok=True)
             with open(count_file(), "w") as f:
@@ -3217,6 +3720,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/rotor":
             cmd = str(body.get("cmd", ""))
+            if cmd == "parkafter":
+                save_park(after=bool(body.get("on")))
+                return self.send(200, {"ok": True, "park_after": park_after()})
             if cmd not in ("read", "goto", "stop", "park", "setpark"):
                 return self.send(400, {"error": "bad command"})
             az = el = None
@@ -3231,9 +3737,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not (0 <= az <= 360 and 0 <= el <= top):
                     return self.send(400, {"error": "Azimuth 0-360 and elevation 0-%d, please." % top})
             if cmd == "setpark":
-                os.makedirs(STATE, exist_ok=True)
-                with open(ROT_PARK, "w") as f:
-                    json.dump({"az": az, "el": el}, f)
+                save_park(az=az, el=el)
                 return self.send(200, {"ok": True, "park": rotor_park()})
             out = rotor_cmd(cmd, az, el)
             return self.send(409 if "error" in out else 200, out)
@@ -3378,4 +3882,6 @@ if __name__ == "__main__":
         threading.Thread(target=to_grade_loop, daemon=True).start()
         threading.Thread(target=digi_loop, daemon=True).start()
         threading.Thread(target=latest_loop, daemon=True).start()
+        threading.Thread(target=share_loop, daemon=True).start()
+        threading.Thread(target=park_loop, daemon=True).start()
         ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
