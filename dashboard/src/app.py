@@ -27,8 +27,21 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.37.2"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.38.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
+# The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
+# downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
+# the station is sent: it's an ordinary download, the same file for everyone.
+KIT_RELEASE_FILE = "https://github.com/Karl-VE6KDX/SatNOGS-Station-Kit/releases/latest/download/KIT_VERSION"
+def count_file():
+    return STATE + "/count.json"                   # Settings > Kit user count
+
+
+def counted():
+    try:
+        return bool(json.load(open(count_file())).get("count", True))
+    except (OSError, ValueError, AttributeError):
+        return True
 # The image versions SatNOGS's own setup tool installs (what satnogs-setup > Update gives you)
 SATNOGS_PINS = ("https://gitlab.com/api/v4/projects/3885102/repository/files/"
                 "roles%2Fsatnogs%2Fdefaults%2Fmain.yml/raw?ref=stable")
@@ -776,11 +789,11 @@ FIELDS = [
     ("satnogs_antenna", "Antenna port", "word", "Radio", "e.g. RX for RTL-SDR"),
     ("satnogs_rf_gain", "Gain", "num", "Radio", "e.g. 32.8"),
     ("satnogs_rot_enabled", "Rotator in use", "bool", "Rotator", "Off for a fixed antenna"),
-    ("hamlib_utils_rot_enabled", "Start the rotator helper (rotctld)", "bool", "Rotator", "Normally the same as above"),
-    ("satnogs_rot_model", "Rotator model", "rotmodel", "Rotator", "e.g. ROT_MODEL_NETROTCTL"),
-    ("satnogs_rot_port", "Rotator port", "port", "Rotator", "e.g. 192.168.0.100:4533 or /dev/ttyUSB0"),
+    ("satnogs_rot_model", "Rotator model", "rotmodel", "Rotator",
+     "Hamlib name: ROT_MODEL_GS232A, ROT_MODEL_GS232B, ROT_MODEL_EASYCOMM2, ROT_MODEL_SPID_ROT2PROG, "
+     "or ROT_MODEL_NETROTCTL for a rotctld on the network"),
+    ("satnogs_rot_port", "Rotator port", "port", "Rotator", "USB/serial controller: its device, e.g. /dev/ttyUSB0 (the client drives it itself). Network rotctld: host:port, e.g. 192.168.0.100:4533"),
     ("satnogs_rot_flip", "Flip (for 180° elevation rotators)", "bool", "Rotator", ""),
-    ("hamlib_utils_rot_opts", "rotctld options", "opts", "Rotator", "e.g. -m 2 -r 192.168.0.100:4533"),
     ("satnogs_artifacts_enabled", "Upload artifacts (raw waterfall data)", "bool", "Artifacts", "Needs the SatNOGS DB token"),
     ("satnogs_artifacts_api_token", "SatNOGS DB API token", "token", "Artifacts", "db.satnogs.org: avatar, Settings, API Token"),
     ("satnogs_keep_artifacts", "Keep artifact files on the station", "bool", "Artifacts", ""),
@@ -790,6 +803,12 @@ FIELDS = [
      "Decodes extra satellites during each pass and uploads the frames to SatNOGS "
      "(satnogs-setup > Advanced > Addons, plus the signal feed it needs)."),
 ]
+# Hamlib model numbers people type, and the names the SatNOGS client needs
+ROT_NAMES = {1: "ROT_MODEL_DUMMY", 2: "ROT_MODEL_NETROTCTL", 202: "ROT_MODEL_EASYCOMM2", 204: "ROT_MODEL_EASYCOMM3",
+             601: "ROT_MODEL_GS232A", 602: "ROT_MODEL_GS232_GENERIC", 603: "ROT_MODEL_GS232B",
+             901: "ROT_MODEL_SPID_ROT2PROG", 902: "ROT_MODEL_SPID_ROT1PROG", 903: "ROT_MODEL_SPID_MD01_ROT2PROG"}
+# Settings older SatNOGS setups used; the current one ignores them (shown as harmless leftovers)
+OLD_KEYS = {"hamlib_utils_rot_enabled", "hamlib_utils_rot_opts", "hamlib_utils_rig_disabled"}
 GRSAT_KEY, GRSAT_FEED = "gr_satellites_enabled", "127.0.0.1"   # radio -> gr-satellites, inside the client container
 
 # Satellites gr-satellites can decode, with the downlink frequencies (kHz) it decodes them on
@@ -894,7 +913,7 @@ KINDS = {f[0]: f[2] for f in FIELDS}
 PATTERNS = {
     "int": r"\d{1,6}", "num": r"-?\d+(\.\d+)?", "rate": r"\d+(\.\d+)?([eE]\d+)?",
     "token": r"[0-9a-fA-F]{40}", "device": r"[A-Za-z0-9_=,.:/ -]{1,120}",
-    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+|\d{1,6}",
+    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+",
     "port": r"[A-Za-z0-9_.:/-]{1,120}", "opts": r"[A-Za-z0-9_.:/= -]{1,200}",
     "image": r"librespace/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}",
 }
@@ -947,6 +966,14 @@ def validate(changes):
                 clean[k] = None
             continue
         v = str(v).strip()
+        if kind == "rotmodel" and re.fullmatch(r"\d{1,6}", v):
+            # the SatNOGS client looks the model up by name; a number makes tracking crash at the
+            # start of every pass, so turn the common ones into their names
+            if int(v) in ROT_NAMES:
+                v = ROT_NAMES[int(v)]
+            else:
+                errors[k] = "use the Hamlib name (ROT_MODEL_...), not the number: the SatNOGS client only accepts names"
+                continue
         if not re.fullmatch(PATTERNS[kind], v):
             errors[k] = "invalid value"
             continue
@@ -1029,9 +1056,10 @@ def settings_view():
             f["dev"] = latest.get("hub_dev")
             f["choices"] = latest.get("hub_tags") or []
         fields.append(f)
-    other = sorted(k for k in vals if k not in KINDS and not re.search(r"token|pass|secret|api_key|private", k)
+    other = sorted(k for k in vals if k not in KINDS and k not in OLD_KEYS and not re.search(r"token|pass|secret|api_key|private", k)
                    and not (k == "udp_dump_host" and vals.get(k) == GRSAT_FEED))
-    return {"fields": fields, "other_keys": other, "backups": backups()[:10], "apply": apply_state()}
+    return {"fields": fields, "other_keys": other, "old_keys": sorted(k for k in vals if k in OLD_KEYS),
+            "backups": backups()[:10], "apply": apply_state()}
 
 
 # ---------- settings: apply (same step as Exit in satnogs-setup) ----------
@@ -2371,11 +2399,18 @@ import json, os, sys
 import Hamlib
 Hamlib.rig_set_debug(Hamlib.RIG_DEBUG_NONE)
 m, p = os.environ.get("SATNOGS_ROT_MODEL", ""), os.environ.get("SATNOGS_ROT_PORT", "")
-out = {"model": m, "port": p}
+baud = os.environ.get("SATNOGS_ROT_BAUD", "")
+out = {"model": m, "port": p, "enabled": os.environ.get("SATNOGS_ROT_ENABLED", "")}
 try:
-    r = Hamlib.Rot(int(m) if m.isdigit() else getattr(Hamlib, m))
+    # exactly as the SatNOGS client opens it (satnogsclient/rotator.py): the model by NAME
+    if not hasattr(Hamlib, m):
+        raise ValueError("the SatNOGS client can't use rotator model %r: it needs a Hamlib name such as "
+                         "ROT_MODEL_GS232A, so passes won't track" % m)
+    r = Hamlib.Rot(getattr(Hamlib, m))
     if p:
         r.set_conf("rot_pathname", p)
+    if baud:
+        r.set_conf("serial_speed", baud)
     r.open()
     e = r.error_status
     if not e:
@@ -2395,16 +2430,28 @@ try:
         out["error"] = Hamlib.rigerror(e).strip()
     r.close()
 except Exception as ex:
-    out["error"] = repr(ex)[:200]
+    out["error"] = str(ex)[:300] if isinstance(ex, ValueError) else repr(ex)[:200]
 print(json.dumps(out))
 """
 rot_lock = threading.Lock()
 
 
+ROT_PARK = STATE + "/rotor-park.json"
+
+
+def rotor_park():
+    try:
+        d = json.load(open(ROT_PARK))
+        return {"az": float(d["az"]), "el": float(d["el"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def rotor_info():
     v, _ = read_config()
     return {"enabled": as_bool(v.get("satnogs_rot_enabled", "false")), "model": v.get("satnogs_rot_model", ""),
-            "port": v.get("satnogs_rot_port", ""), "flip": as_bool(v.get("satnogs_rot_flip", "false"))}
+            "port": v.get("satnogs_rot_port", ""), "flip": as_bool(v.get("satnogs_rot_flip", "false")),
+            "park": rotor_park()}
 
 
 def rotor_cmd(cmd, az=None, el=None):
@@ -2429,6 +2476,13 @@ def rotor_cmd(cmd, az=None, el=None):
         out = json.loads((r.stdout or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"error": "Couldn't talk to the SatNOGS client container: " + (r.stderr or "no answer").strip()[-200:]}
+    # the test runs inside the client, so it sees what the client actually runs with
+    want = (str(info["model"]), str(info["port"]))
+    if str(out.get("enabled", "")).lower() != "true":
+        out["warn"] = "The SatNOGS client is running without the rotator switched on, so passes won't track. Apply your settings (Review changes, Apply)."
+    elif (str(out.get("model", "")), str(out.get("port", ""))) != want:
+        out["warn"] = ("Saved settings (%s on %s) aren't applied yet: the client still runs with %s on %s. "
+                       "Apply them (Review changes, Apply)." % (want[0], want[1], out.get("model"), out.get("port")))
     if cmd != "read" and "error" not in out:
         slog("Rotator test: %s%s" % (cmd, " az %.0f el %.0f" % (az, el) if cmd == "goto" else ""))
     return out
@@ -2705,16 +2759,39 @@ def check_latest():
     try:
         # KIT_VERSION holds the current number (YEAR.N.FIX). The old VERSION file stays frozen at a
         # date-style number above every old release, so stations on those keep seeing an update.
-        req = urllib.request.Request(KIT_REPO + "/KIT_VERSION", headers=UA)
-        with urllib.request.urlopen(req, timeout=10) as r:
-            v = r.read(64).decode().strip()
-        if re.fullmatch(r"\d{4}\.\d{1,4}(\.\d{1,4})?", v):
-            latest.update(version=v, error=None)
+        v = None
+        urls = ([KIT_RELEASE_FILE] if counted() else []) + [KIT_REPO + "/KIT_VERSION"]
+        for url in urls:     # release file (counted by GitHub), else the repository copy (not counted)
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
+                    t = r.read(64).decode().strip()
+                if re.fullmatch(r"\d{4}\.\d{1,4}(\.\d{1,4})?", t):
+                    v = t
+                    break
+            except Exception:
+                continue
+        if not v:
+            raise RuntimeError("couldn't read KIT_VERSION from GitHub")
+        latest.update(version=v, error=None)
     except Exception as e:
         latest["error"] = str(e)[:120]
         latest["checked"] = time.time() - 23 * 3600     # try again in an hour
     if not sat_ok:
         latest["checked"] = time.time() - 23 * 3600     # SatNOGS lookup failed: try again in an hour
+
+
+def latest_loop():
+    """Once a day whether or not anyone has the page open (check_latest keeps its own 24 h pace)."""
+    time.sleep(120 + secrets.randbelow(1800))       # spread stations out after a power cut
+    while True:
+        if latest_lock.acquire(blocking=False):
+            try:
+                check_latest()
+            except Exception:
+                pass
+            finally:
+                latest_lock.release()
+        time.sleep(3600)
 
 
 def versions():
@@ -2852,6 +2929,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, sstv_view())
+        elif path == "/api/count":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, {"count": counted()})
         elif path == "/api/rotor":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -3038,6 +3119,13 @@ class Handler(BaseHTTPRequestHandler):
                 sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
             return self.send(200, {"ok": True, "cfg": c})
 
+        if path == "/api/count":
+            os.makedirs(STATE, exist_ok=True)
+            with open(count_file(), "w") as f:
+                json.dump({"count": bool(body.get("count"))}, f)
+            return self.send(200, {"ok": True, "msg": "This station is counted from tomorrow's update check." if body.get("count")
+                                   else "This station is no longer counted. Update checks still happen, from the repository copy."})
+
         if path == "/api/digi/config":
             try:
                 c = save_digi_conf(body)
@@ -3057,10 +3145,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/rotor":
             cmd = str(body.get("cmd", ""))
-            if cmd not in ("read", "goto", "stop", "park"):
+            if cmd not in ("read", "goto", "stop", "park", "setpark"):
                 return self.send(400, {"error": "bad command"})
             az = el = None
-            if cmd == "goto":
+            if cmd == "park" and rotor_park():          # a saved park position: go there (works on any rotator)
+                cmd, body = "goto", dict(body, **rotor_park())
+            if cmd in ("goto", "setpark"):
                 try:
                     az, el = float(body.get("az")), float(body.get("el"))
                 except (TypeError, ValueError):
@@ -3068,6 +3158,11 @@ class Handler(BaseHTTPRequestHandler):
                 top = 180 if rotor_info()["flip"] else 90
                 if not (0 <= az <= 360 and 0 <= el <= top):
                     return self.send(400, {"error": "Azimuth 0-360 and elevation 0-%d, please." % top})
+            if cmd == "setpark":
+                os.makedirs(STATE, exist_ok=True)
+                with open(ROT_PARK, "w") as f:
+                    json.dump({"az": az, "el": el}, f)
+                return self.send(200, {"ok": True, "park": rotor_park()})
             out = rotor_cmd(cmd, az, el)
             return self.send(409 if "error" in out else 200, out)
 
@@ -3210,4 +3305,5 @@ if __name__ == "__main__":
         threading.Thread(target=catalog_loop, daemon=True).start()
         threading.Thread(target=to_grade_loop, daemon=True).start()
         threading.Thread(target=digi_loop, daemon=True).start()
+        threading.Thread(target=latest_loop, daemon=True).start()
         ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

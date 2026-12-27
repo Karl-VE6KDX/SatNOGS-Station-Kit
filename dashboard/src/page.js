@@ -417,7 +417,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor(); openDigi();
+  openMqtt(); openSstv(); openRotor(); openDigi(); openCount();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -509,11 +509,20 @@ $('dg_save').addEventListener('click', async () => {
   $('dg_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('dg_msg').textContent = r.j.msg || r.j.error || '';
   if (r.ok) loadDigi();
 });
+// ---------- kit user count (opt out per station) ----------
+async function openCount() { const r = await fetch('/api/count', {cache: 'no-store'}); if (r.ok) $('ct_on').checked = (await r.json()).count; }
+$('ct_save').addEventListener('click', async () => {
+  const r = await post('/api/count', {count: $('ct_on').checked});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('ct_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('ct_msg').textContent = r.j.msg || r.j.error || '';
+});
 // ---------- rotator test ----------
 let RT_POLL = null;
+let RTP = null;
 function rtShow(j) {
   if (j.az !== undefined) { $('rt_az').textContent = Math.round(j.az) + '°'; $('rt_el').textContent = Math.round(j.el) + '°'; }
   if (j.error) { $('rt_msg').className = 'small bad'; $('rt_msg').textContent = j.error; }
+  else if (j.warn) { $('rt_msg').className = 'small warn'; $('rt_msg').textContent = j.warn; }
 }
 async function openRotor() {
   const r = await fetch('/api/rotor', {cache: 'no-store'}); if (!r.ok) return;
@@ -523,6 +532,8 @@ async function openRotor() {
   $('rt_none').textContent = j.enabled ? '' : 'No rotator is set up on this station ("Rotator in use" is off above).';
   $('rt_tel').max = j.flip ? 180 : 90;
   if (j.enabled) { $('rt_msg').className = 'small sub'; $('rt_msg').textContent = j.model ? `${j.model}${j.port ? ' on ' + j.port : ''}` : ''; rtShow(j); }
+  RTP = j.park; $('rt_paz').value = RTP ? RTP.az : ''; $('rt_pel').value = RTP ? RTP.el : '';
+  $('rt_pnote').textContent = RTP ? '' : "not set: Park uses the controller's own park, if it has one";
 }
 async function rtCmd(cmd, extra, busy) {
   clearInterval(RT_POLL); RT_POLL = null;
@@ -533,6 +544,7 @@ async function rtCmd(cmd, extra, busy) {
   if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
   rtShow(r.j);
   if (!r.ok) return;
+  if (r.j.warn) return;                       // moved, but passes won't track until settings are applied
   $('rt_msg').className = 'small ok';
   if (cmd === 'goto' || cmd === 'park') {
     $('rt_msg').textContent = 'Moving… (position updates every 3 s; Stop halts it)';
@@ -548,7 +560,13 @@ async function rtCmd(cmd, extra, busy) {
 $('rt_read').addEventListener('click', () => rtCmd('read', null, 'Reading…'));
 $('rt_go').addEventListener('click', () => rtCmd('goto', {az: $('rt_taz').value, el: $('rt_tel').value}, 'Sending…'));
 $('rt_stop').addEventListener('click', () => rtCmd('stop', null, 'Stopping…'));
-$('rt_park').addEventListener('click', async () => { if (await ask('Send the rotator to its park position?', 'Park')) rtCmd('park', null, 'Parking…'); });
+$('rt_park').addEventListener('click', async () => { if (await ask(RTP ? `Send the rotator to its park position (az ${RTP.az}°, el ${RTP.el}°)?` : "Send the rotator to the controller's own park position? (No park position is saved here.)", 'Park')) rtCmd('park', null, 'Parking…'); });
+$('rt_psave').addEventListener('click', async () => {
+  const r = await post('/api/rotor', {cmd: 'setpark', az: $('rt_paz').value, el: $('rt_pel').value});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  if (r.ok) { RTP = r.j.park; $('rt_pnote').className = 'small ok'; $('rt_pnote').textContent = 'Saved.'; }
+  else { $('rt_pnote').className = 'small bad'; $('rt_pnote').textContent = r.j.error || 'Failed'; }
+});
 document.querySelector('.rtquick').addEventListener('click', e => { const q = e.target.dataset.q; if (!q) return; const [a, b] = q.split(','); $('rt_taz').value = a; $('rt_tel').value = b; });
 function drawFields() {
   const groups = {};
@@ -561,7 +579,8 @@ function drawFields() {
         + (f.kind === 'token'
           ? `<input id="f_${f.key}" data-k="${f.key}" type="password" autocomplete="off" placeholder="${f.set ? 'Set. Leave blank to keep it' : 'Not set'}">`
           : `<input id="f_${f.key}" data-k="${f.key}" value="${esc(f.value)}" spellcheck="false">`) + `<div class="ferr" id="e_${f.key}"></div>`).join('') + '</div>').join('');
-  $('other').textContent = S.other_keys.length ? S.other_keys.join(', ') + ' (kept as they are)' : 'None.';
+  $('other').textContent = (S.other_keys.length ? S.other_keys.join(', ') + ' (kept as they are)' : 'None.')
+    + ((S.old_keys || []).length ? ' Left over from older SatNOGS setups (current SatNOGS ignores them, harmless): ' + S.old_keys.join(', ') + '.' : '');
   $('preset').addEventListener('change', e => {
     const p = PRESETS.find(x => x[0] === e.target.value); if (!p || !p[0]) return;
     [['satnogs_soapy_rx_device', p[2]], ['satnogs_rx_samp_rate', p[3]], ['satnogs_antenna', p[4]], ['satnogs_rf_gain', p[5]]].forEach(([k, v]) => { const i = document.querySelector(`[data-k="${k}"]`); if (i) i.value = v; });
@@ -569,8 +588,6 @@ function drawFields() {
   });
   const img = document.querySelector('[data-k="docker_satnogs_client_image"]');
   if (img) { img.addEventListener('change', imageNote); imageNote(); }
-  const rot = document.querySelector('[data-k="satnogs_rot_enabled"]'), hl = document.querySelector('[data-k="hamlib_utils_rot_enabled"]');
-  if (rot && hl) rot.addEventListener('change', () => { hl.checked = rot.checked; });
 }
 const IMG = 'librespace/satnogs-client:';
 function imageField(f) {

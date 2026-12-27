@@ -1,0 +1,28 @@
+name: attach KIT_VERSION to the release
+
+# Stations' daily update check reads KIT_VERSION from the latest release, so GitHub's download count
+# shows roughly how many stations use the kit. This attaches the file when a release is published;
+# making a release works exactly as before.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - name: Check the version matches the tag
+        run: |
+          v="$(tr -d '[:space:]' < KIT_VERSION)"; t="${{ github.event.release.tag_name }}"
+          echo "KIT_VERSION $v, tag $t"
+          [ "v$v" = "$t" ] || [ "$v" = "$t" ] || echo "::warning::KIT_VERSION ($v) doesn't match the tag ($t)"
+      - name: Attach KIT_VERSION
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" KIT_VERSION --clobber

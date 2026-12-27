@@ -355,6 +355,54 @@ class ScheduleRefusals(unittest.TestCase):
         self.run_case(lambda m, n: [m] * n, False)
 
 
+class RotatorSettings(unittest.TestCase):
+    """The SatNOGS client looks the rotator model up by name: a number crashes tracking."""
+
+    def test_number_becomes_name(self):
+        clean, err = dash.validate({"satnogs_rot_model": "601"})
+        self.assertEqual((clean.get("satnogs_rot_model"), err), ("ROT_MODEL_GS232A", {}))
+
+    def test_unknown_number_refused(self):
+        clean, err = dash.validate({"satnogs_rot_model": "1234"})
+        self.assertIn("satnogs_rot_model", err)
+
+    def test_test_script_uses_names_only(self):
+        compile(dash.ROT_PY, "rot", "exec")
+        self.assertIn("hasattr(Hamlib, m)", dash.ROT_PY)
+        self.assertNotIn("isdigit", dash.ROT_PY)
+
+    def test_old_boxes_gone(self):
+        keys = [f[0] for f in dash.FIELDS]
+        self.assertNotIn("hamlib_utils_rot_enabled", keys)
+        self.assertNotIn("hamlib_utils_rot_opts", keys)
+
+
+class UpdateCount(unittest.TestCase):
+    def test_opt_out_skips_the_counted_file(self):
+        seen = []
+        class R:
+            def __init__(self, body): self.body = body
+            def read(self, n): return self.body
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+        def urlopen(req, timeout=None):
+            seen.append(req.full_url)
+            return R(b"2026.38.0")
+        orig = (dash.urllib.request.urlopen, dash.check_satnogs)
+        dash.urllib.request.urlopen, dash.check_satnogs = urlopen, lambda: True
+        try:
+            for count in (True, False):
+                os.makedirs(dash.STATE, exist_ok=True)
+                with open(dash.count_file(), "w") as f:
+                    json.dump({"count": count}, f)
+                seen.clear(); dash.latest["checked"] = 0
+                dash.check_latest()
+                self.assertEqual(seen[0].startswith(dash.KIT_RELEASE_FILE), count, seen)
+                self.assertEqual(dash.latest["version"], "2026.38.0")
+        finally:
+            dash.urllib.request.urlopen, dash.check_satnogs = orig
+
+
 class DeletePass(unittest.TestCase):
     """Deleting a pass that's in the way: only future observations on this station."""
 
