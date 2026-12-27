@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.40.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.40.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -1238,7 +1238,11 @@ def meta_of(d):
 
 def station_meta(sid):
     def get():
-        st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid), net_token() or None)
+        # Read it without the token first: SatNOGS has been seen answering signed-in requests
+        # with an old copy of the station (a changed antenna still showed the old range).
+        st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid))
+        if (st != 200 or not d) and net_token():
+            st, d = http_json("%s/stations/?id=%s&format=json" % (NET, sid), net_token())
         if st != 200 or not d:
             raise RuntimeError("couldn't read station %s from SatNOGS Network" % sid)
         return meta_of(d[0])
@@ -4071,7 +4075,7 @@ body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
       </div>
     </div>
     <div class="card" id="dg_card"><h2>Digipeater traffic</h2>
-      <p class="sub small">Shows the APRS and AX.25 packets this station hears through satellite digipeaters (ISS on 145.825, ERMINAZ-2U on 435.900 and about 25 more, read from SatNOGS DB): who was heard, their path, position on a map, messages. The grader keeps each pass's frames; the last week's passes come from SatNOGS.</p>
+      <p class="sub small">Shows the APRS and AX.25 packets this station hears through satellite digipeaters (ISS, now on 437.825; ERMINAZ-2U on 435.900 and about 25 more, read from SatNOGS DB): who was heard, their path, position on a map, messages. The grader keeps each pass's frames; the last week's passes come from SatNOGS.</p>
       <p class="bad small" id="dg_none" hidden></p>
       <label class="chk"><input type="checkbox" id="dg_on"> Show digipeater traffic on the dashboard</label>
       <label class="chk"><input type="checkbox" id="dg_mqtt"> Also send each new packet to MQTT <small class="sub" id="dg_mqhint"></small></label>
