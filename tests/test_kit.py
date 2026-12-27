@@ -403,6 +403,50 @@ class UpdateCount(unittest.TestCase):
             dash.urllib.request.urlopen, dash.check_satnogs = orig
 
 
+class RotatorBaud(unittest.TestCase):
+    def test_baud_setting(self):
+        self.assertEqual(dash.validate({"satnogs_rot_baud": "9600"}), ({"satnogs_rot_baud": "9600"}, {}))
+        self.assertIn("satnogs_rot_baud", dash.validate({"satnogs_rot_baud": "9601"})[1])
+        self.assertEqual(dash.validate({"satnogs_rot_baud": ""})[0], {"satnogs_rot_baud": None})   # not set: client default
+
+    def test_test_uses_the_clients_speed_rule(self):
+        self.assertIn('int(os.environ.get("SATNOGS_ROT_BAUD", 19200))', dash.ROT_PY)
+        self.assertIn("r.state.rotport.parm.serial.rate = baud", dash.ROT_PY)
+        compile(dash.ROT_LIST_PY, "list", "exec")
+
+
+class ClientSafetyNet(unittest.TestCase):
+    """The grader starts the SatNOGS client again only when Docker failed to start it."""
+
+    def run_case(self, inspect_out, devices_exist):
+        w = load("watcher2", "grader/grade_watcher.py")
+        calls = []
+        class R:
+            def __init__(self, out, rc=0): self.stdout, self.returncode, self.stderr = out, rc, ""
+        def fake_run(cmd, **kw):
+            calls.append(cmd[1])
+            return R(inspect_out) if cmd[1] == "inspect" else R("satnogs_satnogs-client")
+        from types import SimpleNamespace as NS       # only this copy of the grader sees the fakes
+        w.subprocess = NS(run=fake_run)
+        w.os = NS(path=NS(exists=lambda p: devices_exist))
+        w.note = lambda **kw: calls.append(("note", kw))
+        st = {"since": time.time() - 200}
+        w.client_check(st)
+        return calls
+
+    def test_starts_after_failed_start_once_device_is_there(self):
+        calls = self.run_case("created||/dev/ttyUSB0 ", True)
+        self.assertIn("start", calls)
+        self.assertTrue(any(isinstance(c, tuple) and c[0] == "note" for c in calls))
+
+    def test_waits_while_device_missing(self):
+        self.assertNotIn("start", self.run_case("exited|error gathering device information: /dev/ttyUSB0|/dev/ttyUSB0 ", False))
+
+    def test_leaves_a_deliberately_stopped_client_alone(self):
+        self.assertNotIn("start", self.run_case("exited||/dev/ttyUSB0 ", True))
+        self.assertNotIn("start", self.run_case("running||/dev/ttyUSB0 ", True))
+
+
 class DeletePass(unittest.TestCase):
     """Deleting a pass that's in the way: only future observations on this station."""
 

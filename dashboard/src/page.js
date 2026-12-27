@@ -60,7 +60,10 @@ function render() {
     else if (S.behind && S.behind.length) tag = ' <span class="warn">SatNOGS update available</span>';
     else if (cl && cl.running === cl.pinned) tag = ' <span class="sub">(Stable, latest)</span>';
     cli.push(esc(img.image.replace(/^librespace\/satnogs-client:/, '')) + tag);
-    if (S.trouble) notes += `<div class="bad">The client isn't running properly on this version. Settings > SatNOGS software > choose Stable and apply to go back.</div>`;
+    if (S.start_error) notes += `<div class="bad">The SatNOGS client couldn't start: ${esc(startWhy(S.start_error))}</div>`;
+    else if (S.trouble) notes += `<div class="bad">The client isn't running properly on this version. Settings > SatNOGS software > choose Stable and apply to go back.</div>`;
+    if (h.client_restart && h.client_restart.at && Date.now() / 1000 - h.client_restart.at < 7 * 86400)
+      notes += `<div class="sub small">Started again by the grader ${esc(fmtT(h.client_restart.at * 1000))}: ${esc(h.client_restart.why || '')}</div>`;
     const more = [];
     if (S.track === 'stable' && S.published) more.push(`${esc(S.published)} on Docker Hub (not in SatNOGS setup yet)`);
     if (S.dev_available) more.push(`Dev build ${esc(S.dev_available)} available in Settings`);
@@ -101,12 +104,13 @@ function render() {
   $('verpill').innerHTML = (upd ? `<span class="net update" data-go="updnote" title="Station Kit version ${esc(V.latest)} is available: click for the update command">Update available</span>`
     : V.kit ? `<span class="net ver" title="SatNOGS Station Kit version${V.latest ? ' (up to date)' : ''}">v${esc(V.kit)}</span>` : '')
     + (satUpd ? ` <span class="net update" data-go="satnote" title="Newer SatNOGS software is available: click for details">${S.dev_update ? 'SatNOGS dev update' : 'SatNOGS update'}</span>` : '')
-    + (S.trouble ? ` <span class="net offline" data-go="satnote" title="The client isn't running properly on the chosen version">Client problem</span>` : '')
+    + (S.start_error || S.trouble ? ` <span class="net offline" data-go="satnote" title="${S.start_error ? 'The SatNOGS client couldn\'t start' : 'The client isn\'t running properly on the chosen version'}">Client problem</span>` : '')
     + (!satUpd && !S.trouble && S.dev_available ? ` <span class="net ver" data-go="health" title="Development build ${esc(S.dev_available)} is published. For testing only: choose it in Settings > SatNOGS software if you want to try it.">Dev build available</span>` : '');
   $('verpill').querySelectorAll('[data-go]').forEach(el => el.onclick = () => $(el.dataset.go).scrollIntoView({behavior: 'smooth', block: 'center'}));
-  $('satnote').hidden = !(satUpd || S.trouble);
+  $('satnote').hidden = !(satUpd || S.trouble || S.start_error);
   let sn = '';
-  if (S.trouble) sn += `<b>Client problem:</b> the SatNOGS client keeps stopping on the version chosen in Settings (${esc(S.chosen)}). To go back: Settings > SatNOGS software > <b>Stable</b> > Review > Apply.<br>`;
+  if (S.start_error) sn += `<b>Client problem:</b> the SatNOGS client couldn't start: ${esc(startWhy(S.start_error))}<br>`;
+  else if (S.trouble) sn += `<b>Client problem:</b> the SatNOGS client keeps stopping on the version chosen in Settings (${esc(S.chosen)}). To go back: Settings > SatNOGS software > <b>Stable</b> > Review > Apply.<br>`;
   if (S.dev_update) sn += `<b>SatNOGS dev update:</b> development build <b>${esc(S.dev_update.newest)}</b> is available (this station runs ${esc(S.dev_update.running)}). To update: Settings > SatNOGS software > <b>Development</b> > Review > Apply, between passes.`;
   else if (S.behind && S.behind.length) sn += `<b>SatNOGS update available:</b> SatNOGS's setup tool now installs `
     + S.behind.map(b => `${esc(b.image.replace(/^librespace\//, ''))} <b>${esc(b.pinned)}</b> (this station runs ${esc(b.running)})`).join(', ')
@@ -162,6 +166,12 @@ function renderPasses() {
     : '<span class="empty">No passes scheduled.</span>';
 }
 // ---------- who scheduled / who uses this station ----------
+// Docker's start error in plain words (a missing rotator device is the usual one after a reboot)
+function startWhy(e) {
+  const m = /(\/dev\/[\w\/.-]+)/.exec(e || '');
+  if (m && /no such file|not found|error gathering device/i.test(e)) return `the device ${m[1]} isn't there (rotator unplugged, switched off or not ready yet). The grader starts the client again once it appears. (Docker said: ${e})`;
+  return e;
+}
 const OWNER = () => ((data && data.station) || {}).owner || '';
 const isMe = u => !!u && !!OWNER() && u.toLowerCase() === OWNER().toLowerCase();
 const who = u => !u ? '<span class="sub">?</span>' : isMe(u) ? `<b class="you" title="${esc(u)}">You</b>`
@@ -310,6 +320,10 @@ let WFimg = null;
 function drawWF() {
   const c = $('wfc'); if (!c || !WFimg) return;
   const {img, g} = WFimg, box = $('wfbox'), dpr = window.devicePixelRatio || 1;
+  // hidden (another tab showing): its box has no size, and a picture drawn now would come out
+  // 50 x 50 and look blurry once shown. Draw it when the box is visible again (see showTab, resize).
+  if (!box || box.clientWidth < 20 || box.clientHeight < 20) { drawWF.pending = true; return; }
+  drawWF.pending = false;
   const W = Math.max(50, Math.round(box.clientWidth * dpr)), H = Math.max(50, Math.round(box.clientHeight * dpr));
   c.width = W; c.height = H;
   // plot area of a SatNOGS waterfall picture (832 x 1603: x 75-677, y 10-1590), scaled if the size differs
@@ -371,6 +385,9 @@ async function load() {
   catch (e) { $('upd').textContent = 'Can\'t reach the station page server'; }
 }
 $('refresh').addEventListener('click', load);
+// the header stays at the top; once the page is scrolled it shrinks to save room (on a phone, to the tabs)
+{ let was = null; const onScroll = () => { const sc = window.scrollY > 30; if (sc !== was) { document.body.classList.toggle('scrolled', sc); was = sc; } };
+  window.addEventListener('scroll', onScroll, {passive: true}); onScroll(); }
 // colours: Auto follows the device's Light/Dark setting; Dark or Light is remembered per browser
 function themeShow() { const t = document.documentElement.dataset.theme || 'auto'; $('theme').textContent = {auto: '◐ Auto', dark: '● Dark', light: '○ Light'}[t];
   const m = document.querySelectorAll('meta[name=theme-color]'); if (t !== 'auto') m.forEach(x => x.content = t === 'dark' ? '#120d0b' : '#f6f4f1'); }
@@ -394,7 +411,7 @@ function ask(msg, ok) {
   });
 }
 const post = (u, b) => fetch(u, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Dash': '1'}, body: JSON.stringify(b || {})}).then(async r => ({ok: r.ok, status: r.status, j: await r.json().catch(() => ({}))}));
-const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/, image: /^librespace\/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/};
+const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, baud: /^(1200|2400|4800|9600|19200|38400|57600|115200)$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/, image: /^librespace\/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/};
 const PRESETS = [['', 'SDR presets…'], ['rtl', 'RTL-SDR', 'driver=rtlsdr', '2.048e6', 'RX', '42'], ['rtl3', 'RTL-SDR on a Pi 3', 'driver=rtlsdr', '1.024e6', 'RX', '42'], ['airspyr2', 'Airspy R2', 'driver=airspy', '2.5e6', '', '43'], ['airspymini', 'Airspy Mini', 'driver=airspy', '3e6', '', '43'], ['lime', 'LimeSDR Mini', 'driver=lime', '2.048e6', 'LNAW', '20'], ['pluto', 'PlutoSDR', 'driver=plutosdr', '2e6', 'A_BALANCED', '50'], ['sdrplay', 'SDRplay', 'driver=sdrplay', '2e6', 'Tuner 1 50 ohm', '34'], ['usrp', 'USRP B200/B210', 'driver=uhd', '2e6', 'RX2', '50']];
 let S = null, applyTimer = null;
 function showTab(name) {
@@ -403,6 +420,7 @@ function showTab(name) {
   $('refresh').hidden = name !== 'dash' && name !== 'res';
   try { if (name === 'dash' || name === 'res') localStorage.setItem('dash_tab', name); } catch (e) {}
   if (name === 'res') { renderPics(); if ($('f_digi').open) renderDigi(); }
+  if (name === 'dash' && drawWF.pending) setTimeout(drawWF, 0);
   if (name === 'set') openSettings();
   if (name === 'sched') openSched();
 }
@@ -578,7 +596,12 @@ function drawFields() {
       : `<label for="f_${f.key}">${esc(f.label)}<small>${esc(f.help)}</small></label>`
         + (f.kind === 'token'
           ? `<input id="f_${f.key}" data-k="${f.key}" type="password" autocomplete="off" placeholder="${f.set ? 'Set. Leave blank to keep it' : 'Not set'}">`
+          : f.kind === 'baud'
+          ? `<select id="f_${f.key}" data-k="${f.key}">${BAUDS.map(b => `<option value="${b}" ${String(f.value) === b ? 'selected' : ''}>${b || 'Not set (the client uses 19200)'}</option>`).join('')}</select>`
+          : f.kind === 'rotmodel'
+          ? `<input id="f_${f.key}" data-k="${f.key}" value="${esc(f.value)}" spellcheck="false" list="rotmodels" placeholder="Type to find: 232, spid, easycomm…"><datalist id="rotmodels"></datalist>`
           : `<input id="f_${f.key}" data-k="${f.key}" value="${esc(f.value)}" spellcheck="false">`) + `<div class="ferr" id="e_${f.key}"></div>`).join('') + '</div>').join('');
+  if ($('rotmodels')) rotModels();
   $('other').textContent = (S.other_keys.length ? S.other_keys.join(', ') + ' (kept as they are)' : 'None.')
     + ((S.old_keys || []).length ? ' Left over from older SatNOGS setups (current SatNOGS ignores them, harmless): ' + S.old_keys.join(', ') + '.' : '');
   $('preset').addEventListener('change', e => {
@@ -588,6 +611,17 @@ function drawFields() {
   });
   const img = document.querySelector('[data-k="docker_satnogs_client_image"]');
   if (img) { img.addEventListener('change', imageNote); imageNote(); }
+}
+const BAUDS = ['', '1200', '2400', '4800', '9600', '19200', '38400', '57600', '115200'];
+// Rotator model: the Hamlib models the SatNOGS client knows, shown by maker and name, saved as the name
+let RMOD = null;
+async function rotModels() {
+  if (!RMOD) { try { const r = await fetch('/api/rotor/models', {cache: 'no-store'}); if (r.ok) RMOD = await r.json(); } catch (e) {} }
+  if (!RMOD || !$('rotmodels')) return;
+  const lab = m => (m[2] || m[3] ? `${m[2]} – ${m[3]}` : m[0].replace('ROT_MODEL_', '')) + ` (${m[1]})`;
+  const com = RMOD.common.map(n => RMOD.models.find(m => m[0] === n)).filter(Boolean);
+  const rest = RMOD.models.filter(m => !RMOD.common.includes(m[0])).sort((a, b) => (a[2] + a[3]).localeCompare(b[2] + b[3]));
+  $('rotmodels').innerHTML = com.concat(rest).map(m => `<option value="${esc(m[0])}" label="${esc(lab(m))}">${esc(lab(m))}</option>`).join('');
 }
 const IMG = 'librespace/satnogs-client:';
 function imageField(f) {

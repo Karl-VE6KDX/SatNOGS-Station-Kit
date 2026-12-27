@@ -89,3 +89,7 @@ table{font-size:13px}th,td{padding:5px 6px}
 .logcard{flex:1;display:flex;flex-direction:column;min-height:0}.logcard #s_log{flex:1;overflow:auto;max-height:340px}
 .kind.k-sstv{color:#b05cff}.kind.k-digi{color:var(--acc)}.kind.k-voice{color:var(--ok)}.kind.k-cw{color:var(--warn)}
 .rtparkrow input{width:72px}.rtparkrow{margin-top:6px}
+header{position:sticky;top:0;z-index:30;background:var(--bg);transition:padding .15s}
+body.scrolled header{padding-top:8px;padding-bottom:8px;border-bottom:1px solid var(--line);box-shadow:0 4px 14px rgba(0,0,0,.18)}
+body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
+@media (max-width:640px){body.scrolled header>:not(nav){display:none}body.scrolled header{padding:6px 12px}}
