@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.40.2"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.40.3"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
     # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -5340,7 +5340,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.40.2"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.40.3"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -5701,7 +5701,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.40.2"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.40.3"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -6110,7 +6110,7 @@ bootcmd:
     import time
     import urllib.request
 
-    KIT_VERSION = "2026.40.2"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.40.3"   # SatNOGS Station Kit version
     HOME = os.getenv("KIT_SSTV_HOME", "/opt/satnogs-non-free/sstv")
     DATA = os.getenv("SATNOGS_OUTPUT_PATH", "/tmp/.satnogs/data")
     API = os.getenv("SATNOGS_NETWORK_API_URL", "https://network.satnogs.org/api/").rstrip("/") + "/"
@@ -6162,9 +6162,11 @@ bootcmd:
 
 
     # ---------- signal ----------
-    def load(path):
-        """Audio file -> instantaneous frequency (Hz) at RATE samples per second."""
-        import numpy as np
+    SMOOTH = 6               # samples (0.5 ms) the phase steps are averaged over before taking the frequency
+
+
+    def load_audio(path):
+        """Audio file -> mono samples at RATE."""
         import soundfile
         from scipy import signal
         x, sr = soundfile.read(path, dtype="float32", always_2d=True)
@@ -6173,17 +6175,116 @@ bootcmd:
             from math import gcd
             g = gcd(int(sr), RATE)
             x = signal.resample_poly(x, RATE // g, int(sr) // g).astype("float32")
+        return x
+
+
+    def track(x):
+        """Samples -> instantaneous frequency (Hz). The phase steps are averaged as complex numbers over SMOOTH
+        samples first: on noisy FM audio (a weak pass) that keeps the noise from dragging every reading towards the
+        middle of the band, where plain per-sample readings left the picture unreadable."""
+        import numpy as np
+        from scipy import signal
         sos = signal.butter(4, [900, 2500], btype="bandpass", fs=RATE, output="sos")
         x = signal.sosfiltfilt(sos, x).astype("float32")
         f = np.empty(len(x), dtype="float32")
+        ker = np.ones(SMOOTH, dtype="float32") / SMOOTH
         n, pad = 1 << 19, 2048                       # analytic signal in pieces: little memory on a Pi
         for a in range(0, len(x), n):
             lo, hi = max(0, a - pad), min(len(x), a + n + pad)
             z = signal.hilbert(x[lo:hi])
-            d = np.angle(z[1:] * np.conj(z[:-1])) * (RATE / (2 * np.pi))
-            d = np.concatenate([d, d[-1:]])
+            p = z[1:] * np.conj(z[:-1])
+            p = np.convolve(np.concatenate([p, p[-1:]]), ker, "same")
+            d = np.angle(p) * (RATE / (2 * np.pi))
             f[a:min(len(x), a + n)] = d[a - lo:a - lo + min(n, len(x) - a)]
         return np.clip(f, 700, 2700)
+
+
+    def load(path):
+        """Audio file -> instantaneous frequency (Hz) at RATE samples per second."""
+        return track(load_audio(path))
+
+
+    class Tones:
+        """Narrow-band energy of the header tones. A weak pass can bury the header in noise across the whole audio
+        band (the frequency track then wanders), yet in an 80 Hz band around 1900 Hz the leader still stands well
+        clear (VA6RPI's QMR-KWT 2 pass 15765996: +15 dB)."""
+        def __init__(self, x):
+            import numpy as np
+            self.x, self.n = x, len(x)
+            self.cache = {}
+            self.np = np
+
+        def env(self, fr, bw=80, avg=0.0):
+            key = (fr, bw, avg)
+            if key not in self.cache:
+                from scipy import signal
+                np = self.np
+                sos = signal.butter(3, [fr - bw / 2, fr + bw / 2], btype="bandpass", fs=RATE, output="sos")
+                y = signal.sosfiltfilt(sos, self.x).astype("float32") ** 2
+                k = int(avg * RATE)
+                if k > 1:
+                    y = np.convolve(y, np.ones(k, dtype="float32") / k, "same")
+                self.cache[key] = np.concatenate([[0.0], np.cumsum(y, dtype="float64")])
+            return self.cache[key]
+
+        def mean(self, fr, a, b, bw=80):
+            cs = self.env(fr, bw)
+            a, b = max(0, min(a, self.n)), max(0, min(b, self.n))
+            return (cs[b] - cs[a]) / max(b - a, 1)
+
+
+    def find_headers_tones(tn):
+        """Header ends found from the 1900 Hz leader's energy: two 300 ms leaders (with a 10 ms break) well above
+        the noise beside them. Returns sample positions just after the start bit, like find_headers."""
+        import numpy as np
+        ms = RATE // 1000
+        e = tn.env(1900)
+        ref = [tn.env(f) for f in (1650, 2150, 2600)]
+        L = 600 * ms
+        pos = np.arange(0, tn.n - L - 300 * ms, 5 * ms)
+        if not len(pos):
+            return []
+        lead = (e[pos + L] - e[pos]) / L
+        noise = sum((r[pos + L] - r[pos]) for r in ref) / (3 * L)
+        ratio = lead / np.maximum(noise, 1e-12)
+        out, i = [], 0
+        idx = np.flatnonzero(ratio > 6)               # the leader is 8 dB above the noise beside it
+        while i < len(idx):
+            j = i
+            while j + 1 < len(idx) and idx[j + 1] - idx[j] <= 20:
+                j += 1
+            run = idx[i:j + 1]
+            best = run[np.argmax(ratio[run])]
+            out.append(int(pos[best] + L + 30 * ms))     # leader, break, leader (600 ms), then the 30 ms start bit
+            i = j + 1
+        return out
+
+
+    def read_vis_tones(tn, start):
+        """VIS bits from the energy at 1100 Hz (1) and 1300 Hz (0). The start is known to within ~20 ms, so try
+        nearby starts and keep the reading whose bits are clearest."""
+        import numpy as np
+        bit = int(0.030 * RATE)
+        best, why = (None, None, 0.0), None
+        for sh in range(-24, 25, 3):
+            st = start + sh * RATE // 1000
+            bits, conf = [], 0.0
+            for k in range(8):
+                a = st + k * bit + bit // 6
+                b = st + k * bit + bit * 5 // 6
+                e1, e0 = tn.mean(1100, a, b, 100), tn.mean(1300, a, b, 100)
+                bits.append(1 if e1 > e0 else 0)
+                conf += abs(np.log((e1 + 1e-12) / (e0 + 1e-12)))
+            if sum(bits) % 2:
+                why = why or "parity error"
+                continue
+            v = sum(b << k for k, b in enumerate(bits[:7]))
+            if v not in MODES:
+                why = "unsupported mode (VIS %d)" % v
+                continue
+            if conf > best[2]:
+                best = (v, st, conf)
+        return (best[0], best[1], None) if best[0] is not None else (None, None, why)
 
 
     class Track:
@@ -6329,14 +6430,38 @@ bootcmd:
         return u8(rgb), info
 
 
+    def denoise(rgb):
+        """Median smoothing for a noisy picture: light on brightness, stronger on colour (Robot modes send colour
+        on alternate lines, so it carries the most noise)."""
+        from PIL import Image, ImageFilter
+        import numpy as np
+        y, cb, cr = Image.fromarray(rgb).convert("YCbCr").split()
+        out = Image.merge("YCbCr", [y.filter(ImageFilter.MedianFilter(3)), cb.filter(ImageFilter.MedianFilter(7)),
+                                    cr.filter(ImageFilter.MedianFilter(7))]).convert("RGB")
+        return np.asarray(out)
+
+
     def decode_file(path):
         """All pictures in a recording: [(RGB array, info)], plus notes on headers that didn't decode."""
-        t = Track(load(path))
+        x = load_audio(path)
+        t, tn = Track(track(x)), Tones(x)
         pics, notes, after = [], [], 0
-        for h in find_headers(t):
+        heads = sorted([(h, "f") for h in find_headers(t)] + [(h, "e") for h in find_headers_tones(tn)])
+        merged = []
+        for h, how in heads:                          # the same header found both ways: keep the first
+            if merged and h - merged[-1][0] < int(0.1 * RATE):
+                continue
+            merged.append((h, how))
+        for h, how in merged:
             if h < after:
                 continue
             v, why = read_vis(t, h)
+            if v is None:
+                v, st, why2 = read_vis_tones(tn, h)
+                if v is not None:
+                    h = st
+                else:
+                    why = why or why2
             if v is None:
                 if why and len(notes) < 10:
                     notes.append("%.0f s: %s" % (h / RATE, why))
@@ -6348,6 +6473,9 @@ bootcmd:
                 after = h + int(0.3 * RATE)
                 continue
             info["at_s"] = round(h / RATE, 1)
+            if info["corr"] < 0.6:                     # a noisy picture: smooth it
+                img = denoise(img)
+                info["smoothed"] = True
             pics.append((img, info))
             after = info["end"]
         return pics, notes
