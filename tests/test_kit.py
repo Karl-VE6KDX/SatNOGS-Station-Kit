@@ -243,6 +243,16 @@ class Sstv(unittest.TestCase):
         g = img.mean(-1)
         self.assertGreater(g[100, 60] - g[100, 20], 80)                     # checkerboard squares where they belong
 
+    def test_weak_pass(self):
+        """Noisy audio like a weak pass (VA6RPI's QMR-KWT 2 pass 15765996): the header is found by its tones'
+        energy and the picture still comes out, where the frequency track alone found nothing."""
+        f = os.path.join(TMP, "r36weak.wav")
+        sstv_audio(f, "r36", noise=1.2)
+        pics, notes = self.k.decode_file(f)
+        self.assertEqual([p[1]["mode"] for p in pics], ["Robot 36"], notes)
+        g = pics[0][0].mean(-1)
+        self.assertGreater(g[100, 60] - g[100, 20], 40)                     # the checkerboard, through the noise
+
     def test_martin2(self):
         f = os.path.join(TMP, "m2.wav")
         sstv_audio(f, "m2")
