@@ -38,6 +38,8 @@ That adds the **dashboard** and the **station-side grader**, and prints the dash
 
 Run it again any time to update.
 
+**Updating from the dashboard** (from v2026.41.0): when a new release is out, the yellow **Update available** banner has an **Update now** button (log in first, with the Pi's SSH password). The Pi downloads the installer from that release's own tag and runs it in the background, the page shows its output, and the dashboard reloads on the new version a minute or two later. Updates wait for a gap between passes; the SatNOGS client keeps running. Settings › **Kit updates** has **Check for updates** and **Update automatically**, which installs each new release by itself when no pass is due in the next 30 minutes (off unless you tick it). Stations on versions before 2026.41.0 need one last update with the command above.
+
 ## Quick start: a new station
 
 1. **Open the wizard**: [https://karl-ve6kdx.github.io/SatNOGS-Station-Kit/](https://karl-ve6kdx.github.io/SatNOGS-Station-Kit/) (or open `docs/index.html` from a download of this repository).

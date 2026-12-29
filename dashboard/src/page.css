@@ -95,3 +95,4 @@ body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
 @media (max-width:640px){body.scrolled header>:not(nav){display:none}body.scrolled header{padding:6px 12px}}
 #sh_log{margin:6px 0 0;padding-left:18px}#sh_status{margin-bottom:8px}#sh_status .mini{margin-left:6px}input.changed,select.changed{outline:2px solid var(--acc)}
 .sharepill{cursor:pointer}
+#updrun pre{max-height:240px;overflow:auto;white-space:pre-wrap;margin:6px 0 0}#updnote details{margin-top:6px}

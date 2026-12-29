@@ -119,7 +119,11 @@ function render() {
     + `. To update, log in to this Pi with PuTTY, run <code>sudo satnogs-setup</code>, choose <b>Update</b>, then <b>Apply</b>. Do it between passes, and read the release notes on community.libre.space first.`;
   if (sn) $('satnote').innerHTML = sn;
   $('updnote').hidden = !upd;
-  if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
+  if (upd && !UPD.busy) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). `
+    + `<button type="button" class="primary mini" id="upd_go">Update now</button>`
+    + `<details class="small"><summary class="sub">Or update with PuTTY</summary>Log in to this Pi and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code></details>`;
+  if ($('upd_go')) $('upd_go').onclick = updateNow;
+  $('updnote').hidden = !upd || UPD.busy;
 
   const G = data.grades, TG = data.to_grade;
   // only say "everything graded" when SatNOGS actually answered with none waiting
@@ -437,7 +441,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare();
+  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare(); openKit();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -597,6 +601,82 @@ $('sh_save').addEventListener('click', async () => {
   if (r.ok) { SH_EDIT = false; setTimeout(openShare, 1500); }
 });
 // ---------- kit user count (opt out per station) ----------
+// ---------- updating the kit from the page (2026.41.0) ----------
+const UPD = {busy: false, timer: null, from: null};
+function updShow(d) {
+  const st = d.state;
+  UPD.busy = st === 'running' || st === 'restarting';
+  $('updrun').hidden = !(UPD.busy || ((st === 'done' || st === 'failed') && d.finished && Date.now() / 1000 - d.finished < 600));
+  if (!$('updrun').hidden) $('updnote').hidden = true;
+  $('updmsg').innerHTML = st === 'running' ? `<b>Updating to ${esc(d.to)}…</b> <span class="sub">Installing; the dashboard restarts on its own when it's done. The SatNOGS client keeps running.</span>`
+    : st === 'restarting' ? `<b>Updated to ${esc(d.to)}.</b> <span class="sub">The dashboard is restarting…</span>`
+    : st === 'done' ? `<b class="ok">Updated to ${esc(d.to)}.</b>` + (d.auto ? ' <span class="sub">(automatic)</span>' : '')
+    : st === 'failed' ? `<b class="bad">The update to ${esc(d.to)} didn't finish${d.why ? ': ' + esc(d.why) : ''}.</b> <span class="sub">This station still runs ${esc(d.kit)}. The installer output below says why.</span>` : '';
+  if (d.log) $('updlog').textContent = d.log.join('\n');
+  $('updlogbox').open = st === 'failed';
+}
+async function updPoll() {
+  clearTimeout(UPD.timer);
+  let d = null;
+  try { const r = await fetch('/api/update', {cache: 'no-store'}); if (r.ok) d = await r.json(); } catch (e) {}
+  if (!d) {                                          // the dashboard is restarting: keep asking
+    $('updmsg').innerHTML = '<b>The dashboard is restarting…</b>';
+    UPD.timer = setTimeout(updPoll, 2000);
+    return;
+  }
+  if (UPD.from && d.kit !== UPD.from) {              // the new dashboard is answering: load its page
+    $('updmsg').innerHTML = `<b class="ok">Updated to ${esc(d.kit)}.</b> Reloading…`;
+    setTimeout(() => location.reload(), 1500);
+    return;
+  }
+  updShow(d);
+  kuShow(d);
+  if (UPD.busy) UPD.timer = setTimeout(updPoll, 2000);
+}
+async function updateNow() {
+  const r0 = await fetch('/api/update', {cache: 'no-store'}).then(r => r.json()).catch(() => ({}));
+  if (!(await ask(`Update this station to ${r0.latest || 'the latest version'}? It takes a minute or two. The dashboard and the grader restart; the SatNOGS client keeps running.`, 'Update now'))) return;
+  const r = await post('/api/update', {action: 'start'});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  if (!r.ok) {
+    $('updrun').hidden = false; $('updnote').hidden = true;
+    $('updmsg').innerHTML = `<b class="bad">${esc(r.j.error || 'The update didn\'t start.')}</b>`;
+    return;
+  }
+  UPD.from = r0.kit;
+  UPD.busy = true;
+  updPoll();
+}
+function kuShow(d) {
+  const newer = d.newer && !UPD.busy;
+  $('ku_ver').innerHTML = `This station runs <b>${esc(d.kit)}</b>. ` + (d.latest ? (newer ? `Version <b>${esc(d.latest)}</b> is available.` : 'That\'s the latest.') : (d.check_error ? 'Couldn\'t check GitHub: ' + esc(d.check_error) : ''));
+  $('ku_go').hidden = !newer;
+  $('ku_auto').checked = !!d.auto;
+}
+async function openKit() {
+  const d = await fetch('/api/update', {cache: 'no-store'}).then(r => r.json()).catch(() => null);
+  if (d) kuShow(d);
+}
+$('ku_go').addEventListener('click', updateNow);
+$('ku_check').addEventListener('click', async () => {
+  $('ku_msg').className = 'small sub'; $('ku_msg').textContent = 'Checking GitHub…';
+  const r = await post('/api/update', {action: 'check'});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('ku_msg').textContent = r.j.error ? 'Couldn\'t check: ' + r.j.error : '';
+  openKit();
+  load();
+});
+$('ku_auto').addEventListener('change', async () => {
+  const r = await post('/api/update', {action: 'auto', on: $('ku_auto').checked});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('ku_msg').className = 'small ' + (r.ok ? 'ok' : 'bad');
+  $('ku_msg').textContent = r.ok ? (r.j.auto ? 'This station installs new releases by itself.' : 'Updates only when you click Update now.') : (r.j.error || 'Failed');
+});
+fetch('/api/update', {cache: 'no-store'}).then(r => r.json()).then(d => {           // an update under way when the page opened
+  if (d.state === 'running' || d.state === 'restarting') { UPD.from = d.from; UPD.busy = true; updPoll(); }
+  else updShow(d);
+}).catch(() => {});
+
 async function openCount() { const r = await fetch('/api/count', {cache: 'no-store'}); if (r.ok) $('ct_on').checked = (await r.json()).count; }
 $('ct_save').addEventListener('click', async () => {
   const r = await post('/api/count', {count: $('ct_on').checked});
