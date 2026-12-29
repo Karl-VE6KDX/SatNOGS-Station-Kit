@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.40.3"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.41.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -3298,6 +3298,144 @@ def check_satnogs():
     return ok
 
 
+# ---------- updating the kit from the dashboard (2026.41.0) ----------
+# The same install.sh you'd run in PuTTY, from the release's own tag (so exactly what was released), run as a
+# transient systemd unit: the installer restarts this dashboard, which would kill it if it ran in here.
+UPD_STATE = STATE + "/update.json"
+UPD_LOG = STATE + "/update.log"
+UPD_AUTO = STATE + "/autoupdate.json"
+KIT_TAG_BASE = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/%s"
+
+
+def upd_read():
+    try:
+        with open(UPD_STATE) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def upd_write(d):
+    os.makedirs(STATE, exist_ok=True)
+    with open(UPD_STATE + ".tmp", "w") as f:
+        json.dump(d, f)
+    os.replace(UPD_STATE + ".tmp", UPD_STATE)
+
+
+def auto_update_on():
+    try:
+        with open(UPD_AUTO) as f:
+            return bool(json.load(f).get("on"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def update_status():
+    """The last update: running, restarting (installed, the old dashboard still answering), done or failed."""
+    d = upd_read()
+    lines = []
+    try:
+        with open(UPD_LOG, errors="replace") as f:
+            lines = [re.sub(r"\x1b\[[0-9;]*m", "", l.rstrip("\n")) for l in f.readlines()[-80:]]   # no colour codes
+    except OSError:
+        pass
+    ex = next((l for l in reversed(lines) if l.startswith("EXIT=")), None)
+    if d.get("state") == "running":
+        if ex is not None:
+            t = ex[5:].strip()
+            rc = int(t) if t.lstrip("-").isdigit() else 1
+            if rc:
+                d.update(state="failed", finished=time.time(), rc=rc)
+                upd_write(d)
+            elif KIT_VERSION == d.get("to"):
+                d.update(state="done", finished=time.time(), rc=0)
+                upd_write(d)
+            else:
+                d["state"] = "restarting"
+        elif time.time() - d.get("started", 0) > 900:
+            d.update(state="failed", finished=time.time(), rc=None, why="the installer didn't finish within 15 minutes")
+            upd_write(d)
+    d["log"] = [l for l in lines if not l.startswith("EXIT=")]
+    d["auto"] = auto_update_on()
+    d["kit"] = KIT_VERSION
+    d["latest"] = latest["version"]
+    d["newer"] = bool(latest["version"]) and kit_key(latest["version"]) > kit_key(KIT_VERSION)
+    d["checked"] = latest["checked"]
+    d["check_error"] = latest["error"]
+    return d
+
+
+def fetch_installer(ver):
+    """install.sh from the release tag (v2026.41.0, or without the v). Returns (text, base url)."""
+    last = None
+    for tag in ("v" + ver, ver):
+        base = KIT_TAG_BASE % tag
+        try:
+            with urllib.request.urlopen(urllib.request.Request(base + "/install.sh", headers=UA), timeout=30) as r:
+                t = r.read(200000).decode("utf-8", "replace")
+            if t.startswith("#!/bin/sh") and "SatNOGS Station Kit installer" in t:
+                return t, base
+            last = "the downloaded installer doesn't look right"
+        except urllib.error.HTTPError as e:
+            last = "no release tagged %s on GitHub (HTTP %s)" % (tag, e.code)
+        except Exception as e:
+            last = str(e)[:120]
+    raise RuntimeError(last or "couldn't download the installer")
+
+
+def start_update(auto=False):
+    """Returns (ok, message)."""
+    ver = latest["version"]
+    if not ver or kit_key(ver) <= kit_key(KIT_VERSION):
+        return False, "This station already runs the latest version (%s)." % KIT_VERSION
+    d = upd_read()
+    if d.get("state") == "running" and time.time() - d.get("started", 0) < 900:
+        return False, "An update is already running."
+    if apply_state()["running"]:
+        return False, "Settings are being applied; try again when that's finished."
+    busy, why = pass_now(station_id(), 1800 if auto else 600)
+    if busy:
+        return False, "Not now: %s. Updating restarts the station-side grader, so it waits for a gap between passes." % why
+    if busy is None:
+        return False, "Couldn't check for a pass in progress: %s." % why
+    if not shutil.which("systemd-run"):
+        return False, "systemd-run isn't available on this Pi; update with PuTTY instead."
+    try:
+        text, base = fetch_installer(ver)
+    except RuntimeError as e:
+        return False, "Couldn't get version %s: %s." % (ver, e)
+    os.makedirs(STATE, exist_ok=True)
+    script = STATE + "/install-update.sh"
+    with open(script, "w") as f:
+        f.write(text)
+    flags = "" if grader_installed() else " --dashboard"          # update what this station has, nothing more
+    with open(UPD_LOG, "w") as f:
+        f.write("Updating SatNOGS Station Kit %s -> %s%s\n" % (KIT_VERSION, ver, " (automatic)" if auto else ""))
+    unit = "kit-update-%d" % int(time.time())
+    cmd = ["systemd-run", "--unit=" + unit, "--collect", "--setenv=KIT_BASE=" + base,
+           "/bin/sh", "-c", "sh %s%s >> %s 2>&1; echo EXIT=$? >> %s" % (script, flags, UPD_LOG, UPD_LOG)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        return False, "Couldn't start the installer: " + (r.stderr or r.stdout).strip()[-200:]
+    upd_write({"state": "running", "from": KIT_VERSION, "to": ver, "started": time.time(), "auto": auto, "unit": unit})
+    slog("Kit update to %s started%s" % (ver, " (automatic)" if auto else ""))
+    return True, "Updating to %s. The dashboard restarts in a minute or two; the SatNOGS client keeps running." % ver
+
+
+def auto_update_tick():
+    """Hourly: install a new release by itself if the station owner ticked Update automatically.
+    Each version is tried at most every 6 hours, so a failing install doesn't repeat all day."""
+    if not auto_update_on() or not latest["version"] or kit_key(latest["version"]) <= kit_key(KIT_VERSION):
+        return
+    d = upd_read()
+    if d.get("to") == latest["version"] and time.time() - d.get("started", 0) < 6 * 3600:
+        return
+    ok, msg = start_update(auto=True)
+    if not ok:
+        slog("Automatic kit update: " + msg)
+
+
 def check_latest():
     """Once a day, read VERSION from the kit's GitHub repo and SatNOGS's current versions.
     Failures stay quiet."""
@@ -3340,6 +3478,10 @@ def latest_loop():
                 pass
             finally:
                 latest_lock.release()
+        try:
+            auto_update_tick()
+        except Exception as e:
+            slog("Automatic kit update: %s" % str(e)[:150])
         time.sleep(3600)
 
 
@@ -3484,6 +3626,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, {"count": counted()})
+        elif path == "/api/update":
+            self.send(200, update_status() if self.user() else {k: v for k, v in update_status().items() if k != "log"})
         elif path == "/api/rotorshare":           # who holds the shared rotator (read by the other station too)
             self.send(200, share_status(remote="local=1" in (urllib.parse.urlparse(self.path).query or "")))
         elif path == "/api/rotor/models":
@@ -3676,6 +3820,26 @@ class Handler(BaseHTTPRequestHandler):
             if c["auto"] and not sched.get("last_auto"):
                 sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
             return self.send(200, {"ok": True, "cfg": c})
+
+        if path == "/api/update":
+            act = body.get("action")
+            if act == "start":
+                ok, msg = start_update()
+                return self.send(200 if ok else 409, {"ok": ok, "msg" if ok else "error": msg})
+            if act == "auto":
+                os.makedirs(STATE, exist_ok=True)
+                with open(UPD_AUTO, "w") as f:
+                    json.dump({"on": bool(body.get("on"))}, f)
+                return self.send(200, {"ok": True, "auto": auto_update_on()})
+            if act == "check":
+                if latest_lock.acquire(timeout=20):
+                    try:
+                        latest["checked"] = 0
+                        check_latest()
+                    finally:
+                        latest_lock.release()
+                return self.send(200, {"ok": True, "latest": latest["version"], "error": latest["error"]})
+            return self.send(400, {"error": "unknown action"})
 
         if path == "/api/rotorshare":
             try:

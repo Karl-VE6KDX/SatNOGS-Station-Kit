@@ -5,7 +5,7 @@
 Needs Python 3 with PyYAML; sgp4 and Node.js are used when present (their tests are skipped
 otherwise). Nothing here talks to SatNOGS: network calls are replaced with test data.
 """
-import gzip, importlib.util, io, json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
+import types, gzip, importlib.util, io, json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="kit-tests-")
@@ -607,6 +607,80 @@ class ParkAndApply(unittest.TestCase):
 def threading_start(srv):
     import threading
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+class Updater(unittest.TestCase):
+    """Updating the kit from the dashboard: the installer runs as its own systemd unit, from the release tag."""
+
+    def setUp(self):
+        self.saved = {k: getattr(dash, k) for k in ("pass_now", "fetch_installer", "grader_installed", "apply_state", "slog")}
+        self.saved_run, self.saved_which = dash.subprocess.run, dash.shutil.which
+        self.runs = []
+        dash.pass_now = lambda sid, ahead=300: (False, "")
+        dash.fetch_installer = lambda v: ("#!/bin/sh\n# SatNOGS Station Kit installer\n", dash.KIT_TAG_BASE % ("v" + v))
+        dash.grader_installed = lambda: False
+        dash.apply_state = lambda: {"running": False}
+        dash.slog = lambda m: None
+        dash.subprocess.run = lambda cmd, **k: self.runs.append(cmd) or types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        dash.shutil.which = lambda n: "/usr/bin/" + n
+        self.latest = dict(dash.latest)
+        os.makedirs(dash.STATE, exist_ok=True)
+        for f in (dash.UPD_STATE, dash.UPD_LOG, dash.UPD_AUTO):
+            if os.path.exists(f):
+                os.remove(f)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(dash, k, v)
+        dash.subprocess.run, dash.shutil.which = self.saved_run, self.saved_which
+        dash.latest.clear(); dash.latest.update(self.latest)
+
+    def test_start_runs_installer_from_tag(self):
+        dash.latest["version"] = "2099.99.0"
+        ok, msg = dash.start_update()
+        self.assertTrue(ok, msg)
+        cmd = self.runs[0]
+        self.assertEqual(cmd[0], "systemd-run")
+        self.assertIn("--setenv=KIT_BASE=https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/v2099.99.0", cmd)
+        self.assertIn("--dashboard", cmd[-1])                      # no grader here: don't add one
+        self.assertEqual(dash.update_status()["state"], "running")
+
+    def test_refused(self):
+        dash.latest["version"] = dash.KIT_VERSION
+        self.assertFalse(dash.start_update()[0])                   # already up to date
+        dash.latest["version"] = "2099.99.0"
+        dash.pass_now = lambda sid, ahead=300: (True, "ISS pass in progress")
+        ok, msg = dash.start_update()
+        self.assertFalse(ok)
+        self.assertIn("ISS pass", msg)
+        self.assertEqual(self.runs, [])
+
+    def test_status_after_install(self):
+        dash.upd_write({"state": "running", "from": "2026.1.0", "to": dash.KIT_VERSION, "started": time.time()})
+        with open(dash.UPD_LOG, "w") as f:
+            f.write("Updating\nDone.\nEXIT=0\n")
+        self.assertEqual(dash.update_status()["state"], "done")    # the new dashboard sees its own version
+        dash.upd_write({"state": "running", "from": "2026.1.0", "to": "2099.99.0", "started": time.time()})
+        self.assertEqual(dash.update_status()["state"], "restarting")   # the old one, still answering
+        with open(dash.UPD_LOG, "w") as f:
+            f.write("\x1b[31mERROR:\x1b[0m couldn't download\nEXIT=1\n")
+        d = dash.update_status()
+        self.assertEqual((d["state"], d["log"]), ("failed", ["ERROR: couldn't download"]))   # colour codes gone
+        self.assertFalse(d["newer"] and dash.latest["version"] == dash.KIT_VERSION)
+
+    def test_automatic(self):
+        dash.latest["version"] = "2099.99.0"
+        dash.auto_update_tick()
+        self.assertEqual(self.runs, [])                            # off by default
+        with open(dash.UPD_AUTO, "w") as f:
+            json.dump({"on": True}, f)
+        dash.auto_update_tick()
+        self.assertEqual(len(self.runs), 1)
+        with open(dash.UPD_LOG, "a") as f:
+            f.write("EXIT=1\n")
+        dash.update_status()
+        dash.auto_update_tick()
+        self.assertEqual(len(self.runs), 1)                        # a failed version waits 6 hours
 
 
 class DeletePass(unittest.TestCase):

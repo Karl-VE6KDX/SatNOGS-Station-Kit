@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.40.3"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.41.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -3298,6 +3298,144 @@ def check_satnogs():
     return ok
 
 
+# ---------- updating the kit from the dashboard (2026.41.0) ----------
+# The same install.sh you'd run in PuTTY, from the release's own tag (so exactly what was released), run as a
+# transient systemd unit: the installer restarts this dashboard, which would kill it if it ran in here.
+UPD_STATE = STATE + "/update.json"
+UPD_LOG = STATE + "/update.log"
+UPD_AUTO = STATE + "/autoupdate.json"
+KIT_TAG_BASE = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/%s"
+
+
+def upd_read():
+    try:
+        with open(UPD_STATE) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def upd_write(d):
+    os.makedirs(STATE, exist_ok=True)
+    with open(UPD_STATE + ".tmp", "w") as f:
+        json.dump(d, f)
+    os.replace(UPD_STATE + ".tmp", UPD_STATE)
+
+
+def auto_update_on():
+    try:
+        with open(UPD_AUTO) as f:
+            return bool(json.load(f).get("on"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def update_status():
+    """The last update: running, restarting (installed, the old dashboard still answering), done or failed."""
+    d = upd_read()
+    lines = []
+    try:
+        with open(UPD_LOG, errors="replace") as f:
+            lines = [re.sub(r"\x1b\[[0-9;]*m", "", l.rstrip("\n")) for l in f.readlines()[-80:]]   # no colour codes
+    except OSError:
+        pass
+    ex = next((l for l in reversed(lines) if l.startswith("EXIT=")), None)
+    if d.get("state") == "running":
+        if ex is not None:
+            t = ex[5:].strip()
+            rc = int(t) if t.lstrip("-").isdigit() else 1
+            if rc:
+                d.update(state="failed", finished=time.time(), rc=rc)
+                upd_write(d)
+            elif KIT_VERSION == d.get("to"):
+                d.update(state="done", finished=time.time(), rc=0)
+                upd_write(d)
+            else:
+                d["state"] = "restarting"
+        elif time.time() - d.get("started", 0) > 900:
+            d.update(state="failed", finished=time.time(), rc=None, why="the installer didn't finish within 15 minutes")
+            upd_write(d)
+    d["log"] = [l for l in lines if not l.startswith("EXIT=")]
+    d["auto"] = auto_update_on()
+    d["kit"] = KIT_VERSION
+    d["latest"] = latest["version"]
+    d["newer"] = bool(latest["version"]) and kit_key(latest["version"]) > kit_key(KIT_VERSION)
+    d["checked"] = latest["checked"]
+    d["check_error"] = latest["error"]
+    return d
+
+
+def fetch_installer(ver):
+    """install.sh from the release tag (v2026.41.0, or without the v). Returns (text, base url)."""
+    last = None
+    for tag in ("v" + ver, ver):
+        base = KIT_TAG_BASE % tag
+        try:
+            with urllib.request.urlopen(urllib.request.Request(base + "/install.sh", headers=UA), timeout=30) as r:
+                t = r.read(200000).decode("utf-8", "replace")
+            if t.startswith("#!/bin/sh") and "SatNOGS Station Kit installer" in t:
+                return t, base
+            last = "the downloaded installer doesn't look right"
+        except urllib.error.HTTPError as e:
+            last = "no release tagged %s on GitHub (HTTP %s)" % (tag, e.code)
+        except Exception as e:
+            last = str(e)[:120]
+    raise RuntimeError(last or "couldn't download the installer")
+
+
+def start_update(auto=False):
+    """Returns (ok, message)."""
+    ver = latest["version"]
+    if not ver or kit_key(ver) <= kit_key(KIT_VERSION):
+        return False, "This station already runs the latest version (%s)." % KIT_VERSION
+    d = upd_read()
+    if d.get("state") == "running" and time.time() - d.get("started", 0) < 900:
+        return False, "An update is already running."
+    if apply_state()["running"]:
+        return False, "Settings are being applied; try again when that's finished."
+    busy, why = pass_now(station_id(), 1800 if auto else 600)
+    if busy:
+        return False, "Not now: %s. Updating restarts the station-side grader, so it waits for a gap between passes." % why
+    if busy is None:
+        return False, "Couldn't check for a pass in progress: %s." % why
+    if not shutil.which("systemd-run"):
+        return False, "systemd-run isn't available on this Pi; update with PuTTY instead."
+    try:
+        text, base = fetch_installer(ver)
+    except RuntimeError as e:
+        return False, "Couldn't get version %s: %s." % (ver, e)
+    os.makedirs(STATE, exist_ok=True)
+    script = STATE + "/install-update.sh"
+    with open(script, "w") as f:
+        f.write(text)
+    flags = "" if grader_installed() else " --dashboard"          # update what this station has, nothing more
+    with open(UPD_LOG, "w") as f:
+        f.write("Updating SatNOGS Station Kit %s -> %s%s\n" % (KIT_VERSION, ver, " (automatic)" if auto else ""))
+    unit = "kit-update-%d" % int(time.time())
+    cmd = ["systemd-run", "--unit=" + unit, "--collect", "--setenv=KIT_BASE=" + base,
+           "/bin/sh", "-c", "sh %s%s >> %s 2>&1; echo EXIT=$? >> %s" % (script, flags, UPD_LOG, UPD_LOG)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        return False, "Couldn't start the installer: " + (r.stderr or r.stdout).strip()[-200:]
+    upd_write({"state": "running", "from": KIT_VERSION, "to": ver, "started": time.time(), "auto": auto, "unit": unit})
+    slog("Kit update to %s started%s" % (ver, " (automatic)" if auto else ""))
+    return True, "Updating to %s. The dashboard restarts in a minute or two; the SatNOGS client keeps running." % ver
+
+
+def auto_update_tick():
+    """Hourly: install a new release by itself if the station owner ticked Update automatically.
+    Each version is tried at most every 6 hours, so a failing install doesn't repeat all day."""
+    if not auto_update_on() or not latest["version"] or kit_key(latest["version"]) <= kit_key(KIT_VERSION):
+        return
+    d = upd_read()
+    if d.get("to") == latest["version"] and time.time() - d.get("started", 0) < 6 * 3600:
+        return
+    ok, msg = start_update(auto=True)
+    if not ok:
+        slog("Automatic kit update: " + msg)
+
+
 def check_latest():
     """Once a day, read VERSION from the kit's GitHub repo and SatNOGS's current versions.
     Failures stay quiet."""
@@ -3340,6 +3478,10 @@ def latest_loop():
                 pass
             finally:
                 latest_lock.release()
+        try:
+            auto_update_tick()
+        except Exception as e:
+            slog("Automatic kit update: %s" % str(e)[:150])
         time.sleep(3600)
 
 
@@ -3484,6 +3626,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, {"count": counted()})
+        elif path == "/api/update":
+            self.send(200, update_status() if self.user() else {k: v for k, v in update_status().items() if k != "log"})
         elif path == "/api/rotorshare":           # who holds the shared rotator (read by the other station too)
             self.send(200, share_status(remote="local=1" in (urllib.parse.urlparse(self.path).query or "")))
         elif path == "/api/rotor/models":
@@ -3676,6 +3820,26 @@ class Handler(BaseHTTPRequestHandler):
             if c["auto"] and not sched.get("last_auto"):
                 sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
             return self.send(200, {"ok": True, "cfg": c})
+
+        if path == "/api/update":
+            act = body.get("action")
+            if act == "start":
+                ok, msg = start_update()
+                return self.send(200 if ok else 409, {"ok": ok, "msg" if ok else "error": msg})
+            if act == "auto":
+                os.makedirs(STATE, exist_ok=True)
+                with open(UPD_AUTO, "w") as f:
+                    json.dump({"on": bool(body.get("on"))}, f)
+                return self.send(200, {"ok": True, "auto": auto_update_on()})
+            if act == "check":
+                if latest_lock.acquire(timeout=20):
+                    try:
+                        latest["checked"] = 0
+                        check_latest()
+                    finally:
+                        latest_lock.release()
+                return self.send(200, {"ok": True, "latest": latest["version"], "error": latest["error"]})
+            return self.send(400, {"error": "unknown action"})
 
         if path == "/api/rotorshare":
             try:
@@ -3927,12 +4091,14 @@ body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
 @media (max-width:640px){body.scrolled header>:not(nav){display:none}body.scrolled header{padding:6px 12px}}
 #sh_log{margin:6px 0 0;padding-left:18px}#sh_status{margin-bottom:8px}#sh_status .mini{margin-left:6px}input.changed,select.changed{outline:2px solid var(--acc)}
 .sharepill{cursor:pointer}
+#updrun pre{max-height:240px;overflow:auto;white-space:pre-wrap;margin:6px 0 0}#updnote details{margin-top:6px}
 </style></head><body>
 <header><h1><svg class="kitlogo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" ><g transform="translate(100 100) scale(1.1) translate(-90 -111.75)"><g stroke="#ffb35c" stroke-width="6"><line x1="65" y1="78.5" x2="4.5" y2="43.5"/><line x1="115" y1="78.5" x2="175.5" y2="43.5"/></g><g transform="matrix(50,29,0,58,40,93)"><rect width="1" height="1" fill="#ff4a1c"/><g fill="#000" fill-opacity=".55"><rect x=".07" y=".06" width=".4" height=".26"/><rect x=".53" y=".06" width=".4" height=".26"/><rect x=".07" y=".37" width=".4" height=".26"/><rect x=".53" y=".37" width=".4" height=".26"/><rect x=".07" y=".68" width=".4" height=".26"/><rect x=".53" y=".68" width=".4" height=".26"/></g></g><g transform="matrix(50,-29,0,58,90,122)"><rect width="1" height="1" fill="#c7330f"/><g fill="#000" fill-opacity=".55"><rect x=".07" y=".06" width=".4" height=".26"/><rect x=".53" y=".06" width=".4" height=".26"/><rect x=".07" y=".37" width=".4" height=".26"/><rect x=".53" y=".37" width=".4" height=".26"/><rect x=".07" y=".68" width=".4" height=".26"/><rect x=".53" y=".68" width=".4" height=".26"/></g></g><g transform="matrix(50,-29,50,29,40,93)"><rect width="1" height="1" fill="#ff7a45"/><g fill="#000" fill-opacity=".55"><rect x=".12" y=".12" width=".35" height=".35"/><rect x=".53" y=".12" width=".35" height=".35"/><rect x=".12" y=".53" width=".35" height=".35"/><rect x=".53" y=".53" width=".35" height=".35"/></g><g fill="#d9d2cc"><rect width=".1" height=".1"/><rect x=".9" width=".1" height=".1"/><rect y=".9" width=".1" height=".1"/><rect x=".9" y=".9" width=".1" height=".1"/></g></g><g stroke="#ffb35c" stroke-width="6"><line x1="115" y1="107.5" x2="175.5" y2="142.5"/><line x1="65" y1="107.5" x2="4.5" y2="142.5"/></g></g></svg><span id="title">SatNOGS station</span></h1><span class="sub" id="net"></span><span id="verpill"></span><span class="sub" id="upd"></span>
 <button id="refresh" type="button">Refresh</button><button id="theme" type="button" title="Colours: follow this device, always dark, or always light"></button>
 <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_res" class="tab">Results</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
 <div id="stale" class="stale" hidden></div>
 <div id="updnote" class="stale" hidden></div>
+<div id="updrun" class="stale" hidden><div id="updmsg"></div><details id="updlogbox"><summary class="small sub">Installer output</summary><pre id="updlog" class="small"></pre></details></div>
 <div id="satnote" class="stale" hidden></div>
 <main id="dash">
 <div class="wide grid2"><div class="col"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
@@ -4100,6 +4266,13 @@ body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
       <p id="sh_msg" class="small"></p>
       <details id="sh_logbox" hidden><summary class="small sub">Log</summary><ul id="sh_log" class="small sub"></ul></details>
     </div>
+    <div class="card" id="ku_card"><h2>Kit updates</h2>
+      <p class="sub small" id="ku_ver"></p>
+      <div class="bar2"><button type="button" id="ku_check">Check for updates</button><button type="button" class="primary" id="ku_go" hidden>Update now</button></div>
+      <label class="chk"><input type="checkbox" id="ku_auto"> Update automatically</label>
+      <p class="sub small">Installs each new release by itself, when no pass is due in the next 30 minutes. The SatNOGS client keeps running; only the dashboard and the grader restart.</p>
+      <p id="ku_msg" class="small"></p>
+    </div>
     <div class="card" id="ct_card"><h2>Kit user count</h2>
       <p class="sub small">Once a day the station checks GitHub for a new kit version. Counted stations read the version file attached to the latest release, and GitHub counts those downloads, so the kit's author can see roughly how many stations use it. Nothing about the station is sent: it's the same file for everyone.</p>
       <label class="chk"><input type="checkbox" id="ct_on"> Count this station</label>
@@ -4250,7 +4423,11 @@ function render() {
     + `. To update, log in to this Pi with PuTTY, run <code>sudo satnogs-setup</code>, choose <b>Update</b>, then <b>Apply</b>. Do it between passes, and read the release notes on community.libre.space first.`;
   if (sn) $('satnote').innerHTML = sn;
   $('updnote').hidden = !upd;
-  if (upd) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). To update, log in to this Pi with PuTTY and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code>`;
+  if (upd && !UPD.busy) $('updnote').innerHTML = `<b>Update available:</b> version ${esc(V.latest)} is on GitHub (this station's ${esc(V.update.join(' and '))} ${V.update.length > 1 ? 'are' : 'is'} older). `
+    + `<button type="button" class="primary mini" id="upd_go">Update now</button>`
+    + `<details class="small"><summary class="sub">Or update with PuTTY</summary>Log in to this Pi and run:<br><code style="user-select:all;word-break:break-all">${esc(V.command)}</code></details>`;
+  if ($('upd_go')) $('upd_go').onclick = updateNow;
+  $('updnote').hidden = !upd || UPD.busy;
 
   const G = data.grades, TG = data.to_grade;
   // only say "everything graded" when SatNOGS actually answered with none waiting
@@ -4568,7 +4745,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare();
+  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare(); openKit();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -4728,6 +4905,82 @@ $('sh_save').addEventListener('click', async () => {
   if (r.ok) { SH_EDIT = false; setTimeout(openShare, 1500); }
 });
 // ---------- kit user count (opt out per station) ----------
+// ---------- updating the kit from the page (2026.41.0) ----------
+const UPD = {busy: false, timer: null, from: null};
+function updShow(d) {
+  const st = d.state;
+  UPD.busy = st === 'running' || st === 'restarting';
+  $('updrun').hidden = !(UPD.busy || ((st === 'done' || st === 'failed') && d.finished && Date.now() / 1000 - d.finished < 600));
+  if (!$('updrun').hidden) $('updnote').hidden = true;
+  $('updmsg').innerHTML = st === 'running' ? `<b>Updating to ${esc(d.to)}…</b> <span class="sub">Installing; the dashboard restarts on its own when it's done. The SatNOGS client keeps running.</span>`
+    : st === 'restarting' ? `<b>Updated to ${esc(d.to)}.</b> <span class="sub">The dashboard is restarting…</span>`
+    : st === 'done' ? `<b class="ok">Updated to ${esc(d.to)}.</b>` + (d.auto ? ' <span class="sub">(automatic)</span>' : '')
+    : st === 'failed' ? `<b class="bad">The update to ${esc(d.to)} didn't finish${d.why ? ': ' + esc(d.why) : ''}.</b> <span class="sub">This station still runs ${esc(d.kit)}. The installer output below says why.</span>` : '';
+  if (d.log) $('updlog').textContent = d.log.join('\n');
+  $('updlogbox').open = st === 'failed';
+}
+async function updPoll() {
+  clearTimeout(UPD.timer);
+  let d = null;
+  try { const r = await fetch('/api/update', {cache: 'no-store'}); if (r.ok) d = await r.json(); } catch (e) {}
+  if (!d) {                                          // the dashboard is restarting: keep asking
+    $('updmsg').innerHTML = '<b>The dashboard is restarting…</b>';
+    UPD.timer = setTimeout(updPoll, 2000);
+    return;
+  }
+  if (UPD.from && d.kit !== UPD.from) {              // the new dashboard is answering: load its page
+    $('updmsg').innerHTML = `<b class="ok">Updated to ${esc(d.kit)}.</b> Reloading…`;
+    setTimeout(() => location.reload(), 1500);
+    return;
+  }
+  updShow(d);
+  kuShow(d);
+  if (UPD.busy) UPD.timer = setTimeout(updPoll, 2000);
+}
+async function updateNow() {
+  const r0 = await fetch('/api/update', {cache: 'no-store'}).then(r => r.json()).catch(() => ({}));
+  if (!(await ask(`Update this station to ${r0.latest || 'the latest version'}? It takes a minute or two. The dashboard and the grader restart; the SatNOGS client keeps running.`, 'Update now'))) return;
+  const r = await post('/api/update', {action: 'start'});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  if (!r.ok) {
+    $('updrun').hidden = false; $('updnote').hidden = true;
+    $('updmsg').innerHTML = `<b class="bad">${esc(r.j.error || 'The update didn\'t start.')}</b>`;
+    return;
+  }
+  UPD.from = r0.kit;
+  UPD.busy = true;
+  updPoll();
+}
+function kuShow(d) {
+  const newer = d.newer && !UPD.busy;
+  $('ku_ver').innerHTML = `This station runs <b>${esc(d.kit)}</b>. ` + (d.latest ? (newer ? `Version <b>${esc(d.latest)}</b> is available.` : 'That\'s the latest.') : (d.check_error ? 'Couldn\'t check GitHub: ' + esc(d.check_error) : ''));
+  $('ku_go').hidden = !newer;
+  $('ku_auto').checked = !!d.auto;
+}
+async function openKit() {
+  const d = await fetch('/api/update', {cache: 'no-store'}).then(r => r.json()).catch(() => null);
+  if (d) kuShow(d);
+}
+$('ku_go').addEventListener('click', updateNow);
+$('ku_check').addEventListener('click', async () => {
+  $('ku_msg').className = 'small sub'; $('ku_msg').textContent = 'Checking GitHub…';
+  const r = await post('/api/update', {action: 'check'});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('ku_msg').textContent = r.j.error ? 'Couldn\'t check: ' + r.j.error : '';
+  openKit();
+  load();
+});
+$('ku_auto').addEventListener('change', async () => {
+  const r = await post('/api/update', {action: 'auto', on: $('ku_auto').checked});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('ku_msg').className = 'small ' + (r.ok ? 'ok' : 'bad');
+  $('ku_msg').textContent = r.ok ? (r.j.auto ? 'This station installs new releases by itself.' : 'Updates only when you click Update now.') : (r.j.error || 'Failed');
+});
+fetch('/api/update', {cache: 'no-store'}).then(r => r.json()).then(d => {           // an update under way when the page opened
+  if (d.state === 'running' || d.state === 'restarting') { UPD.from = d.from; UPD.busy = true; updPoll(); }
+  else updShow(d);
+}).catch(() => {});
+
 async function openCount() { const r = await fetch('/api/count', {cache: 'no-store'}); if (r.ok) $('ct_on').checked = (await r.json()).count; }
 $('ct_save').addEventListener('click', async () => {
   const r = await post('/api/count', {count: $('ct_on').checked});

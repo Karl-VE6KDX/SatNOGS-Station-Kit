@@ -9,6 +9,7 @@
 <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_res" class="tab">Results</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
 <div id="stale" class="stale" hidden></div>
 <div id="updnote" class="stale" hidden></div>
+<div id="updrun" class="stale" hidden><div id="updmsg"></div><details id="updlogbox"><summary class="small sub">Installer output</summary><pre id="updlog" class="small"></pre></details></div>
 <div id="satnote" class="stale" hidden></div>
 <main id="dash">
 <div class="wide grid2"><div class="col"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
@@ -175,6 +176,13 @@
       </div>
       <p id="sh_msg" class="small"></p>
       <details id="sh_logbox" hidden><summary class="small sub">Log</summary><ul id="sh_log" class="small sub"></ul></details>
+    </div>
+    <div class="card" id="ku_card"><h2>Kit updates</h2>
+      <p class="sub small" id="ku_ver"></p>
+      <div class="bar2"><button type="button" id="ku_check">Check for updates</button><button type="button" class="primary" id="ku_go" hidden>Update now</button></div>
+      <label class="chk"><input type="checkbox" id="ku_auto"> Update automatically</label>
+      <p class="sub small">Installs each new release by itself, when no pass is due in the next 30 minutes. The SatNOGS client keeps running; only the dashboard and the grader restart.</p>
+      <p id="ku_msg" class="small"></p>
     </div>
     <div class="card" id="ct_card"><h2>Kit user count</h2>
       <p class="sub small">Once a day the station checks GitHub for a new kit version. Counted stations read the version file attached to the latest release, and GitHub counts those downloads, so the kit's author can see roughly how many stations use it. Nothing about the station is sent: it's the same file for everyone.</p>
