@@ -1,4 +1,9 @@
-# SatNOGS Station Kit
+<h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.png">
+  <img src="docs/images/logo-light.png" alt="SatNOGS Station Kit" width="480">
+</picture>
+</h1>
 
 Set up a [SatNOGS](https://satnogs.org) ground station on a Raspberry Pi without menus or typing commands, then watch and manage it from a web page on the Pi.
 
