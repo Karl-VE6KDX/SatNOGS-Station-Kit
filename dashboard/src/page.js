@@ -547,7 +547,6 @@ function sharePill(sh) {
   }[sh.state] || ['ver', 'Rotator: shared', ''];
   return ` <span class="net ${cls} sharepill" data-share="1" title="${esc(tip)}">${esc(txt)}</span>`;
 }
-function shWho(ip) { return !ip ? '' : (SH && (ip === SH.me || /^172\.(1[6-9]|2\d|3[01])\./.test(ip))) ? 'this station' : ip; }
 let SH_EDIT = false;
 function shDraw() {
   const m = $('sh_mode').value;
@@ -557,7 +556,7 @@ function shDraw() {
   $('sh_form').hidden = on && !SH_EDIT;
   if (!on) { $('sh_status').innerHTML = ''; $('sh_logbox').hidden = true; return; }
   const c = SH.conf || {}, ln = c.linked ? 'station ' + c.linked : 'the other station';
-  const who = SH.holder ? shWho(SH.holder) : '';
+  const who = SH.holder ? (SH.holder_here ? 'this station' : SH.holder) : '';
   const st = [SH.mode === 'host' ? `<b>Sharing</b> this station's rotator with ${esc(ln)} (${esc(SH.address || '')})`
                                  : `<b>Using</b> the rotator of ${esc(ln)} (${esc(c.address || '')})`];
   st.push(SH.holder ? `In use by <b>${esc(who === 'this station' ? 'this station' : ln)}</b> since ${esc(hm(SH.since * 1000))}` : 'Free');
