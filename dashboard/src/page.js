@@ -99,6 +99,13 @@ function render() {
   if ('grader' in V) { const gv = V.grader === '' || V.watcher === '' ? '' : V.grader; ver.push('Grader ' + verTxt(gv)); }
   if (ver.length) rows.push(['Versions', ver.join(dot)]);
   $('health').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+  if (V.kit) {                                       // the station was updated (by hand or automatically): load the new page
+    if (!PAGE_KIT) PAGE_KIT = V.kit;
+    else if (V.kit !== PAGE_KIT && !UPD.busy) {
+      const sec = $('settings'), busy = !sec.hidden && (sec.querySelector('.changed') || PLdirty || SH_EDIT || (sec.contains(document.activeElement) && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)));
+      if (!busy) { location.reload(); return; }
+    }
+  }
   const upd = V.update && V.update.length;
   const satUpd = (S.behind && S.behind.length) || S.dev_update;
   $('verpill').innerHTML = (upd ? `<span class="net update" data-go="updnote" title="Station Kit version ${esc(V.latest)} is available: click for the update command">Update available</span>`
@@ -614,10 +621,14 @@ $('sh_save').addEventListener('click', async () => {
 // ---------- kit user count (opt out per station) ----------
 // ---------- updating the kit from the page (2026.41.0) ----------
 const UPD = {busy: false, timer: null, from: null};
+let PAGE_KIT = null;                                 // the version this page came from
 function updShow(d) {
   const st = d.state;
   UPD.busy = st === 'running' || st === 'restarting';
-  $('updrun').hidden = !(UPD.busy || ((st === 'done' || st === 'failed') && d.finished && Date.now() / 1000 - d.finished < 600));
+  let gone = null; try { gone = localStorage.getItem('upd_hide'); } catch (e) {}
+  $('updrun').hidden = !(UPD.busy || ((st === 'done' || st === 'failed') && d.finished && Date.now() / 1000 - d.finished < 600 && gone !== String(d.finished)));
+  $('updx').hidden = UPD.busy;
+  $('updx').onclick = () => { try { localStorage.setItem('upd_hide', String(d.finished)); } catch (e) {} $('updrun').hidden = true; };
   if (!$('updrun').hidden) $('updnote').hidden = true;
   $('updmsg').innerHTML = st === 'running' ? `<b>Updating to ${esc(d.to)}…</b> <span class="sub">Installing; the dashboard restarts on its own when it's done. The SatNOGS client keeps running.</span>`
     : st === 'restarting' ? `<b>Updated to ${esc(d.to)}.</b> <span class="sub">The dashboard is restarting…</span>`
@@ -1230,8 +1241,9 @@ function lvProj(lat, lon, lat0, lon0, R, cx, cy) {
   if (cosc < 0) { const n = Math.hypot(x, y) || 1; x /= n; y /= n; }   // behind: pin to the edge
   return [cx + R * x, cy - R * y, cosc >= 0];
 }
-function lvFootprint(lat, lon, altkm) {
-  const ang = Math.acos(6378.137 / (6378.137 + altkm)), p1 = lat * rad, l1 = lon * rad, pts = [];
+function lvFootprint(lat, lon, altkm, minEl) {
+  // ground radius (as an angle at the Earth's centre) of where the satellite is at least minEl above the horizon
+  const e = (minEl || 0) * rad, ang = Math.acos(6378.137 * Math.cos(e) / (6378.137 + altkm)) - e, p1 = lat * rad, l1 = lon * rad, pts = [];
   for (let b = 0; b <= 360; b += 5) {
     const br = b * rad;
     const p2 = Math.asin(Math.sin(p1) * Math.cos(ang) + Math.cos(p1) * Math.sin(ang) * Math.cos(br));
@@ -1264,18 +1276,86 @@ function lvSize(c, W) {
   if (c.width !== px) c.width = c.height = px;
   return S / W;
 }
+// the station is a little house, the satellite is the kit's own cubesat logo
+function lvHouse(g, x, y, C) {
+  g.save(); g.translate(x, y); g.scale(.6, .6);
+  g.beginPath(); g.moveTo(0, -8); g.lineTo(7.5, -1); g.lineTo(5.5, -1); g.lineTo(5.5, 6); g.lineTo(-5.5, 6); g.lineTo(-5.5, -1); g.lineTo(-7.5, -1); g.closePath();
+  g.fillStyle = C.ok; g.strokeStyle = C.card; g.lineWidth = 2; g.lineJoin = 'round'; g.stroke(); g.fill();
+  g.fillStyle = C.card; g.fillRect(-1.6, 1.5, 3.2, 4.5);              // the door
+  g.restore();
+}
+let LV_LOGO = null;
+function lvLogo() {
+  if (LV_LOGO) return LV_LOGO.complete && LV_LOGO.naturalWidth ? LV_LOGO : null;
+  const svg = document.querySelector('svg.kitlogo');
+  LV_LOGO = new Image();
+  if (svg) {                       // give the copy a real size: without one some browsers make it 300 × 150 and squash it
+    const cp = svg.cloneNode(true); cp.setAttribute('width', '200'); cp.setAttribute('height', '200'); cp.removeAttribute('class');
+    LV_LOGO.onload = () => lvTick(); LV_LOGO.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(cp));
+  }
+  return null;
+}
+function lvSat(g, x, y, C, size, dim) {
+  const img = lvLogo();
+  g.save(); g.globalAlpha = dim ? .5 : 1;
+  g.shadowColor = C.card; g.shadowBlur = 4;                            // a soft edge so it stands out from the orange path
+  if (img) g.drawImage(img, x - size / 2, y - size / 2, size, size);
+  else { g.beginPath(); g.arc(x, y, 6, 0, 2 * Math.PI); g.fillStyle = dim ? C.mute : C.acc; g.fill(); }
+  g.restore();
+}
+// zoom: during a pass the globe closes in on the station and the satellite; a click swaps views.
+// f runs 0 (whole globe on the station) .. 1 (zoomed in), easing over about a second.
+function lvWantZoom(d, t) {
+  if (LV.manual && LV.manual.start === d.start) return LV.manual.z;
+  return t >= d.start && t <= d.end;
+}
+function lvZoomF(d, t) {
+  const want = lvWantZoom(d, t) ? 1 : 0, now = performance.now();
+  if (LV.fTo === undefined) { LV.fTo = LV.fFrom = want; LV.fAt = 0; }
+  if (want !== LV.fTo) { LV.fFrom = lvZoomNow(now); LV.fTo = want; LV.fAt = now; lvZoomKick(); }
+  return lvZoomNow(now);
+}
+function lvZoomNow(now) {
+  if (LV_STILL.matches) return LV.fTo;
+  const e = Math.min(1, (now - LV.fAt) / 900), ease = e < .5 ? 2 * e * e : 1 - 2 * (1 - e) * (1 - e);
+  return LV.fFrom + (LV.fTo - LV.fFrom) * ease;
+}
+function lvZoomKick() {                                                // redraw smoothly while the zoom changes
+  if (LV.zanim || LV_STILL.matches) return;
+  LV.zanim = true;
+  const step = () => { lvTick(); if (performance.now() - LV.fAt < 950) requestAnimationFrame(step); else LV.zanim = false; };
+  requestAnimationFrame(step);
+}
 function lvGlobe(d, pos, live) {
   const c = $('lv_globe'), g = c.getContext('2d'), C = lvColors();
   const dpr = window.devicePixelRatio || 1, W = 300, k = lvSize(c, W);
   g.setTransform(dpr * k, 0, 0, dpr * k, 0, 0); g.clearRect(0, 0, W, W);
   const R = 138, cx = W / 2, cy = W / 2, lat0 = d.station.lat, lon0 = d.station.lon;
-  const P = (la, lo) => lvProj(la, lo, lat0, lon0, R, cx, cy);
+  // view centre and zoom: halfway between house and satellite, close enough to tell them apart
+  let latc = lat0, lonc = lon0, Z = 1;
+  const f = pos ? lvZoomF(d, Date.now() / 1000) : 0;
+  if (f > 0.001) {
+    const dl = ((pos[2] - lon0 + 540) % 360) - 180;
+    const sep = Math.acos(Math.max(-1, Math.min(1, Math.sin(lat0 * rad) * Math.sin(pos[1] * rad) + Math.cos(lat0 * rad) * Math.cos(pos[1] * rad) * Math.cos(dl * rad)))) / rad;
+    const ang = Math.acos(6378.137 / (6378.137 + pos[3])) / rad;          // footprint radius, degrees
+    const view = Math.max(8, Math.min(40, sep * .62 + ang * .35));         // how far from the centre the frame reaches
+    latc = lat0 + (pos[1] - lat0) * .5 * f; lonc = lon0 + dl * .5 * f;
+    Z = 1 + f * (1 / Math.sin(view * rad) - 1);
+  }
+  const P = (la, lo) => lvProj(la, lo, latc, lonc, R * Z, cx, cy);
+  c.style.cursor = 'pointer';
+  if (!c.dataset.zoomclick) {
+    c.dataset.zoomclick = '1';
+    c.title = 'Click to zoom in or out';
+    c.addEventListener('click', () => { const d2 = LV.d; if (!d2) return; LV.manual = {start: d2.start, z: !lvWantZoom(d2, Date.now() / 1000)}; lvTick(); });
+  }
   g.beginPath(); g.arc(cx, cy, R, 0, 2 * Math.PI); g.fillStyle = C.bg; g.fill();
   g.strokeStyle = C.line; g.lineWidth = 1; g.stroke();
   g.save(); g.beginPath(); g.arc(cx, cy, R, 0, 2 * Math.PI); g.clip();
-  g.strokeStyle = C.line; g.globalAlpha = .7;                         // graticule every 30°
-  for (let lo = -180; lo < 180; lo += 30) { g.beginPath(); let on = false; for (let la = -90; la <= 90; la += 3) { const [x, y, v] = P(la, lo); if (v) { on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; } else on = false; } g.stroke(); }
-  for (let la = -60; la <= 60; la += 30) { g.beginPath(); let on = false; for (let lo = -180; lo <= 180; lo += 3) { const [x, y, v] = P(la, lo); if (v) { on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; } else on = false; } g.stroke(); }
+  const gs = Z > 2 ? 10 : 30;
+  g.strokeStyle = C.line; g.globalAlpha = .7;                         // graticule every 30° (10° when zoomed in)
+  for (let lo = -180; lo < 180; lo += gs) { g.beginPath(); let on = false; for (let la = -90; la <= 90; la += 1) { const [x, y, v] = P(la, lo); if (v) { on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; } else on = false; } g.stroke(); }
+  for (let la = -90 + gs; la < 90; la += gs) { g.beginPath(); let on = false; for (let lo = -180; lo <= 180; lo += 1) { const [x, y, v] = P(la, lo); if (v) { on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; } else on = false; } g.stroke(); }
   g.globalAlpha = 1;
   if (!LANDR) LANDR = LAND.split('|').map(r => r.split(' ').map(p => p.split(',').map(Number)));
   g.fillStyle = C.mute; g.globalAlpha = .28;                            // land
@@ -1289,27 +1369,29 @@ function lvGlobe(d, pos, live) {
     const fp = lvFootprint(pos[1], pos[2], pos[3]);
     g.beginPath(); fp.forEach(([la, lo], i) => { const [x, y] = P(la, lo); i ? g.lineTo(x, y) : g.moveTo(x, y); });
     g.fillStyle = C.acc; g.globalAlpha = .13; g.fill(); g.globalAlpha = .8; g.setLineDash([4, 4]); g.strokeStyle = C.acc; g.lineWidth = 1.2; g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    const me = +d.station.min_el;
+    if (me > 0) {                                                       // where it's at least the station's minimum elevation
+      const fi = lvFootprint(pos[1], pos[2], pos[3], me);
+      g.beginPath(); fi.forEach(([la, lo], i) => { const [x, y] = P(la, lo); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+      g.strokeStyle = C.acc; g.globalAlpha = .45; g.lineWidth = 1; g.setLineDash([1.5, 3]); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    }
   }
   // the orbit, on the side of the Earth we're looking at
   const tr = d.track;
   for (const near of [true]) {
-    g.beginPath(); let on = false, last = null;
+    g.beginPath(); let on = false;
     for (const [, la, lo] of tr) {
       const [x, y, v] = P(la, lo);
-      if (v === near && !(last && Math.abs(lo - last) > 180)) { on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; }
-      else { on = false; if (v === near) { g.moveTo(x, y); on = true; } }
-      last = lo;
+      // the globe's maths handles the jump from 180°W to 180°E by itself, so only break where the path goes behind the Earth
+      if (v === near) { on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; } else on = false;
     }
     g.strokeStyle = C.acc; g.lineWidth = near ? 2.2 : 1.2; g.globalAlpha = near ? 1 : .45; g.setLineDash(near ? [] : [3, 4]); g.stroke();
     g.setLineDash([]); g.globalAlpha = 1;
   }
   const [sx, sy] = P(lat0, lon0);                                       // the station
   if (pos && live) { const [x, y] = P(pos[1], pos[2]); lvLink(g, x, y, sx, sy, C); }
-  g.beginPath(); g.arc(sx, sy, 4.5, 0, 2 * Math.PI); g.fillStyle = C.ok; g.fill(); g.strokeStyle = C.card; g.lineWidth = 1.5; g.stroke();
-  if (pos) {
-    const [x, y, v] = P(pos[1], pos[2]);
-    g.beginPath(); g.arc(x, y, 6, 0, 2 * Math.PI); g.fillStyle = v ? C.acc : C.mute; g.fill(); g.strokeStyle = C.ink; g.lineWidth = 1.5; g.stroke();
-  }
+  lvHouse(g, sx, sy, C);
+  if (pos) { const [x, y, v] = P(pos[1], pos[2]); lvSat(g, x, y, C, 30, !v); }
   g.restore();
 }
 function lvSky(d, cur, t) {
@@ -1336,13 +1418,15 @@ function lvSky(d, cur, t) {
   }
   const a = sky[0], b = sky[sky.length - 1];
   g.fillStyle = C.mute; g.font = '10px system-ui, sans-serif';
-  [[a, 'AOS'], [b, 'LOS']].forEach(([p, s]) => { const [x, y] = P(p[1], p[2]); g.fillText(s, x + (x < cx ? 14 : -14), y); });
-  if (cur && t >= a[0] && t <= b[0]) {
-    const [x, y] = P(cur[1], cur[2]);
-    lvLink(g, x, y, cx, cy, C);
-    g.beginPath(); g.arc(cx, cy, 4.5, 0, 2 * Math.PI); g.fillStyle = C.ok; g.fill();
-    g.beginPath(); g.arc(x, y, 6, 0, 2 * Math.PI); g.fillStyle = C.acc; g.fill(); g.strokeStyle = C.ink; g.lineWidth = 1.5; g.stroke();
-  }
+  const sat = cur && t >= a[0] && t <= b[0] ? P(cur[1], cur[2]) : null;
+  [[a, 'AOS'], [b, 'LOS']].forEach(([p, s]) => {
+    const [x, y] = P(p[1], p[2]), lx = x + (x < cx ? 14 : -14);
+    if (sat && Math.hypot(sat[0] - lx, sat[1] - y) < 22) return;      // the satellite is sitting on it: leave it out for now
+    g.fillText(s, lx, y); });
+  const live = cur && t >= a[0] && t <= b[0];
+  if (live) { const [x, y] = P(cur[1], cur[2]); lvLink(g, x, y, cx, cy, C); }
+  lvHouse(g, cx, cy, C);                                                 // you, looking up
+  if (live) { const [x, y] = P(cur[1], cur[2]); lvSat(g, x, y, C, 26, false); }
 }
 function lvClock(s) { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); }
 function lvTick() {

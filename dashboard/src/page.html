@@ -9,7 +9,7 @@
 <nav><button type="button" id="tab_dash" class="tab on">Dashboard</button><button type="button" id="tab_res" class="tab">Results</button><button type="button" id="tab_sched" class="tab">Scheduler</button><button type="button" id="tab_set" class="tab">Settings</button></nav></header>
 <div id="stale" class="stale" hidden></div>
 <div id="updnote" class="stale" hidden></div>
-<div id="updrun" class="stale" hidden><div id="updmsg"></div><details id="updlogbox"><summary class="small sub">Installer output</summary><pre id="updlog" class="small"></pre></details></div>
+<div id="updrun" class="stale" hidden><button type="button" class="x" id="updx" title="Close" aria-label="Close">&times;</button><div id="updmsg"></div><details id="updlogbox"><summary class="small sub">Installer output</summary><pre id="updlog" class="small"></pre></details></div>
 <div id="satnote" class="stale" hidden></div>
 <main id="dash">
 <details class="card wide fold" id="f_live" data-open="1" hidden><summary><h2 id="lv_title">Live pass</h2><span class="sub small" id="lv_sub"></span><span class="chev">&#9662;</span></summary>
@@ -24,7 +24,7 @@
   </div>
 </div>
 <details class="more small sub" id="lv_help"><summary>What am I looking at?</summary>
-<p><b>The globe</b> is the Earth seen from above this station (the green dot). The orange line is the satellite's path, and the orange dot is where it is right now. The shaded circle around it is its <b>footprint</b>: everyone inside it can see the satellite above their horizon, so this station can hear it whenever the green dot is inside the circle.</p>
+<p><b>The globe</b> is the Earth seen from above this station (the green house). The orange line is the satellite's path, and the little cubesat is where it is right now. The shaded circle around it is its <b>footprint</b>: everyone inside it can see the satellite above their horizon, so this station can hear it whenever the house is inside the circle. The fainter dotted ring inside it is where the satellite is high enough for this station to use (above its minimum elevation, set in SatNOGS); the outer circle is where it's above the horizon at all. During a pass the globe zooms in on the house and the satellite; click it to switch between the close-up and the whole globe.</p>
 <p><b>The sky plot</b> is the sky above the station, as if you lay on your back with your head to the north: the outer ring is the horizon, the centre is straight overhead. The line is the satellite's path across the sky from where it rises (AOS) to where it sets (LOS); the antenna follows it.</p>
 <p><b>Doppler</b>: as the satellite races towards us at several kilometres a second its signal arrives slightly higher in frequency, and lower as it moves away, like a passing siren. The station corrects for it while recording.</p>
 <p><b>The orbit</b>: height above the Earth at its lowest and highest points, the tilt of its path to the equator (inclination), and the time for one trip round the Earth (period).</p>
