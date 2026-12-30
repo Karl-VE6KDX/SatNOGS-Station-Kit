@@ -683,6 +683,80 @@ class Updater(unittest.TestCase):
         self.assertEqual(len(self.runs), 1)                        # a failed version waits 6 hours
 
 
+class Watchdogs(unittest.TestCase):
+    """The network watchdog script (with stand-in commands) and the Settings switches."""
+
+    def nw(self, t, up=False, rec=False):
+        d = self.d
+        for name, body in (("ping", "[ -f %s/up ]" % d), ("pgrep", "[ -f %s/rec ]" % d),
+                           ("ip", "echo default via 192.168.0.1 dev wlan0")):
+            with open(os.path.join(d, "bin", name), "w") as f:
+                f.write("#!/bin/sh\n%s\n" % body)
+        for name in ("logger", "lsmod", "modprobe", "systemctl"):
+            with open(os.path.join(d, "bin", name), "w") as f:
+                f.write("#!/bin/sh\necho %s \"$*\" >> %s/calls\n" % (name, d))
+        for n in os.listdir(os.path.join(d, "bin")):
+            os.chmod(os.path.join(d, "bin", n), 0o755)
+        for flag, on in (("up", up), ("rec", rec)):
+            if on:
+                open(os.path.join(d, flag), "w").close()
+            elif os.path.exists(os.path.join(d, flag)):
+                os.remove(os.path.join(d, flag))
+        env = dict(os.environ, KIT_STATE=d + "/st", KIT_RUN=d + "/run", KIT_NOW=str(1800000000 + t),
+                   PATH=d + "/bin:" + os.environ["PATH"])
+        subprocess.run(["sh", "-c", dash.NETWATCH_SH], env=env, check=True)
+        try:
+            calls = open(d + "/calls").read()
+        except OSError:
+            calls = ""
+        return calls.count("restart NetworkManager"), calls.count("systemctl reboot")
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="nw-")
+        os.makedirs(self.d + "/bin"); os.makedirs(self.d + "/st")
+        open(self.d + "/st/netwatch.on", "w").close()
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_network_lost(self):
+        self.assertEqual(self.nw(0), (0, 0))                    # first miss: just noted
+        self.assertEqual(self.nw(300), (1, 0))                  # 5 min: restart the network
+        self.assertEqual(self.nw(700, rec=True), (1, 0))        # 10 min, but recording: wait
+        self.assertEqual(self.nw(800), (1, 1))                  # then reboot
+        shutil.rmtree(self.d + "/run")                          # (a reboot empties /run)
+        self.nw(1000); self.nw(1300)
+        self.assertEqual(self.nw(1700), (2, 1))                 # within the hour: no second reboot
+        self.nw(2400, up=True)
+        log = open(self.d + "/st/netwatch.log").read()
+        self.assertIn("rebooting", log)
+        self.assertIn("network back", log)
+
+    def test_off(self):
+        os.remove(self.d + "/st/netwatch.on")
+        self.nw(0); self.nw(900)
+        self.assertFalse(os.path.exists(self.d + "/calls"))
+
+    def test_switches(self):
+        saved = (dash.FREEZE_CONF, dash.NET_ON, dash.netwatch_install, dash.subprocess.run, dash.slog)
+        try:
+            dash.FREEZE_CONF = self.d + "/conf.d/kit-watchdog.conf"
+            dash.NET_ON = self.d + "/st/netwatch2.on"
+            dash.netwatch_install = lambda: None
+            dash.subprocess.run = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            dash.slog = lambda m: None
+            dash.set_freeze(True)
+            self.assertIn("RuntimeWatchdogSec=15", open(dash.FREEZE_CONF).read())
+            dash.set_freeze(False)
+            self.assertFalse(os.path.exists(dash.FREEZE_CONF))
+            dash.set_netwatch(True)
+            self.assertTrue(os.path.exists(dash.NET_ON))
+            dash.set_netwatch(False)
+            self.assertFalse(os.path.exists(dash.NET_ON))
+        finally:
+            dash.FREEZE_CONF, dash.NET_ON, dash.netwatch_install, dash.subprocess.run, dash.slog = saved
+
+
 class DeletePass(unittest.TestCase):
     """Deleting a pass that's in the way: only future observations on this station."""
 

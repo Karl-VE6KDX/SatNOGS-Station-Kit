@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.41.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.42.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -3626,6 +3626,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, {"count": counted()})
+        elif path == "/api/watchdog":
+            self.send(200, watchdog_status())
         elif path == "/api/update":
             self.send(200, update_status() if self.user() else {k: v for k, v in update_status().items() if k != "log"})
         elif path == "/api/rotorshare":           # who holds the shared rotator (read by the other station too)
@@ -3821,6 +3823,12 @@ class Handler(BaseHTTPRequestHandler):
                 sched["last_auto"] = time.time() - 3600 + 90     # first automatic run in about 2 minutes
             return self.send(200, {"ok": True, "cfg": c})
 
+        if path == "/api/watchdog":
+            if "freeze" in body:
+                set_freeze(bool(body["freeze"]))
+            if "net" in body:
+                set_netwatch(bool(body["net"]))
+            return self.send(200, watchdog_status())
         if path == "/api/update":
             act = body.get("action")
             if act == "start":
@@ -4265,6 +4273,15 @@ body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
       </div>
       <p id="sh_msg" class="small"></p>
       <details id="sh_logbox" hidden><summary class="small sub">Log</summary><ul id="sh_log" class="small sub"></ul></details>
+    </div>
+    <div class="card" id="wd_card"><h2>Watchdogs</h2>
+      <p class="sub small">For stations nobody can get to quickly.</p>
+      <label class="chk"><input type="checkbox" id="wd_freeze"> Reboot if the Pi freezes</label>
+      <p class="sub small">The Pi's built-in hardware watchdog: if the system stops responding for 15 seconds, it reboots by itself.</p>
+      <label class="chk"><input type="checkbox" id="wd_net"> Recover if the network is lost</label>
+      <p class="sub small">Checked every minute. After 5 minutes with no reply from the router or the internet it restarts the network (and the Wi-Fi driver, which can get stuck on a Pi 4); after 10 minutes it reboots, but not during a recording, at most once an hour and three times a day.</p>
+      <p id="wd_msg" class="small"></p>
+      <details id="wd_logbox" hidden><summary class="small sub">Network watchdog log</summary><ul id="wd_log" class="small sub"></ul></details>
     </div>
     <div class="card" id="ku_card"><h2>Kit updates</h2>
       <p class="sub small" id="ku_ver"></p>
@@ -4745,7 +4762,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare(); openKit();
+  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare(); openKit(); openWatchdog();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -4956,6 +4973,27 @@ function kuShow(d) {
   $('ku_ver').innerHTML = `This station runs <b>${esc(d.kit)}</b>. ` + (d.latest ? (newer ? `Version <b>${esc(d.latest)}</b> is available.` : 'That\'s the latest.') : (d.check_error ? 'Couldn\'t check GitHub: ' + esc(d.check_error) : ''));
   $('ku_go').hidden = !newer;
   $('ku_auto').checked = !!d.auto;
+}
+function wdShow(d) {
+  $('wd_freeze').checked = !!d.freeze;
+  $('wd_net').checked = !!d.net;
+  const m = [];
+  if (d.freeze) m.push(`Freeze watchdog on (${esc(d.freeze_sec)})` + (d.freeze_by === 'by hand' ? ', set up by hand' : ''));
+  if (d.net) m.push(d.net_timer === 'active' ? 'Network watchdog running' : `<span class="bad">Network watchdog timer ${esc(d.net_timer || 'not installed')}</span>`);
+  $('wd_msg').className = 'small sub'; $('wd_msg').innerHTML = m.join(' · ');
+  $('wd_logbox').hidden = !(d.net_log || []).length;
+  $('wd_log').innerHTML = (d.net_log || []).map(l => `<li>${esc(l)}</li>`).join('');
+}
+async function openWatchdog() {
+  const d = await fetch('/api/watchdog', {cache: 'no-store'}).then(r => r.json()).catch(() => null);
+  if (d) wdShow(d);
+}
+for (const [id, key] of [['wd_freeze', 'freeze'], ['wd_net', 'net']]) {
+  $(id).addEventListener('change', async () => {
+    const r = await post('/api/watchdog', {[key]: $(id).checked});
+    if (r.status === 401) { afterLogin = 'set'; $(id).checked = !$(id).checked; return openSettings(); }
+    if (r.ok) wdShow(r.j); else { $('wd_msg').className = 'small bad'; $('wd_msg').textContent = r.j.error || 'Failed'; }
+  });
 }
 async function openKit() {
   const d = await fetch('/api/update', {cache: 'no-store'}).then(r => r.json()).catch(() => null);
@@ -5485,6 +5523,165 @@ WantedBy=multi-user.target
 """
 
 
+# ---------- watchdogs (2026.42.0) ----------
+# Remote stations: reboot if the Pi freezes (the Pi's hardware watchdog, through systemd), and recover if
+# the network is lost (kit-netwatch, a small script a systemd timer runs every minute, apart from this dashboard).
+NETWATCH_SH = r"""#!/bin/sh
+# SatNOGS Station Kit network watchdog (kit-netwatch), run every minute by kit-netwatch.timer.
+# A remote station that loses its network (the Pi 4's Wi-Fi driver can get stuck) is otherwise
+# unreachable until someone power-cycles it. On only while /var/lib/satnogs-dash/netwatch.on exists.
+#   5 min without the router or the internet: restart the network (and the Wi-Fi driver).
+#   10 min: reboot, but not while the SatNOGS client is recording (up to 30 min), at most once an
+#   hour and three times a day (a router that's off mustn't reboot the Pi all day); otherwise it
+#   restarts the network again every 30 min.
+STATE=${KIT_STATE:-/var/lib/satnogs-dash}
+RUN=${KIT_RUN:-/run/kit-netwatch}
+[ -f "$STATE/netwatch.on" ] || exit 0
+mkdir -p "$RUN"
+LOG="$STATE/netwatch.log"
+now=${KIT_NOW:-$(date +%s)}
+
+log() {
+    echo "$(date -d "@$now" '+%Y-%m-%d %H:%M' 2>/dev/null || date '+%Y-%m-%d %H:%M') $*" >> "$LOG"
+    logger -t kit-netwatch "$*" 2>/dev/null
+    tail -n 200 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+}
+
+online() {
+    gw=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')
+    [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1 && return 0
+    for h in 1.1.1.1 9.9.9.9 8.8.8.8; do
+        ping -c1 -W3 "$h" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+kick() {
+    echo "$now" > "$RUN/kicked"
+    log "$1: restarting the network"
+    if [ -d /sys/class/net/wlan0 ] && lsmod 2>/dev/null | grep -q '^brcmfmac'; then
+        modprobe -r brcmfmac; sleep 2; modprobe brcmfmac
+    fi
+    systemctl restart NetworkManager 2>/dev/null || systemctl restart dhcpcd 2>/dev/null || systemctl restart networking 2>/dev/null
+}
+
+if online; then
+    if [ -f "$RUN/down" ]; then
+        log "network back after $(( (now - $(cat "$RUN/down")) / 60 )) min"
+        rm -f "$RUN/down" "$RUN/kicked"
+    fi
+    exit 0
+fi
+if [ ! -f "$RUN/down" ]; then
+    echo "$now" > "$RUN/down"
+    log "network lost (no reply from the router or the internet)"
+    exit 0
+fi
+down=$(( now - $(cat "$RUN/down") ))
+kicked=$(cat "$RUN/kicked" 2>/dev/null || echo 0)
+if [ "$kicked" = 0 ]; then
+    [ "$down" -ge 300 ] && kick "no network for $((down / 60)) min"
+    exit 0
+fi
+[ "$down" -ge 600 ] || exit 0
+if [ "$down" -lt 1800 ] && pgrep -f 'satnogs_[a-z0-9_]*\.py' >/dev/null 2>&1; then
+    exit 0                                   # recording a pass: let it finish
+fi
+R="$STATE/netwatch-reboots"
+touch "$R"
+recent=$(awk -v n="$now" '$1 > n - 86400' "$R" | wc -l)
+last=$(tail -n 1 "$R" | awk '{print $1}')
+if [ $(( now - ${last:-0} )) -lt 3600 ] || [ "$recent" -ge 3 ]; then
+    [ $(( now - kicked )) -ge 1800 ] && kick "no network for $((down / 60)) min (reboot limit reached)"
+    exit 0
+fi
+echo "$now" >> "$R"
+log "no network for $((down / 60)) min: rebooting"
+sync
+systemctl reboot
+"""
+NETWATCH_BIN = "/usr/local/sbin/kit-netwatch"
+NETWATCH_UNITS = {
+    "kit-netwatch.service": "[Unit]\nDescription=SatNOGS Station Kit network watchdog\n\n[Service]\nType=oneshot\n"
+                            "ExecStart=/bin/sh " + NETWATCH_BIN + "\n",
+    "kit-netwatch.timer": "[Unit]\nDescription=SatNOGS Station Kit network watchdog, every minute\n\n[Timer]\n"
+                          "OnBootSec=5min\nOnUnitActiveSec=1min\nAccuracySec=10s\n\n[Install]\nWantedBy=timers.target\n",
+}
+NET_ON = STATE + "/netwatch.on"
+NET_LOG = STATE + "/netwatch.log"
+FREEZE_CONF = "/etc/systemd/system.conf.d/kit-watchdog.conf"
+FREEZE_TEXT = "[Manager]\nRuntimeWatchdogSec=15\nRebootWatchdogSec=2min\n"
+
+
+def netwatch_install():
+    """Write the script and its timer (idempotent; the installer and the Settings switch both call it)."""
+    changed = False
+    try:
+        old = open(NETWATCH_BIN).read()
+    except OSError:
+        old = None
+    if old != NETWATCH_SH:
+        with open(NETWATCH_BIN, "w") as f:
+            f.write(NETWATCH_SH)
+        os.chmod(NETWATCH_BIN, 0o755)
+    for name, text in NETWATCH_UNITS.items():
+        path = "/etc/systemd/system/" + name
+        try:
+            same = open(path).read() == text
+        except OSError:
+            same = False
+        if not same:
+            with open(path, "w") as f:
+                f.write(text)
+            changed = True
+    if changed:
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    subprocess.run(["systemctl", "enable", "--now", "kit-netwatch.timer"], capture_output=True)
+
+
+def watchdog_status():
+    wd = run(["systemctl", "show", "-p", "RuntimeWatchdogUSec", "--value"]).strip()
+    on = bool(wd) and wd not in ("0", "infinity", "0s")
+    by = "kit" if os.path.exists(FREEZE_CONF) else ("by hand" if on else None)
+    try:
+        with open(NET_LOG, errors="replace") as f:
+            log = [l.rstrip("\n") for l in f.readlines()[-12:]]
+    except OSError:
+        log = []
+    timer = run(["systemctl", "is-active", "kit-netwatch.timer"]).strip()
+    return {"freeze": on, "freeze_by": by, "freeze_sec": wd, "net": os.path.exists(NET_ON),
+            "net_timer": timer, "net_log": log[::-1]}
+
+
+def set_freeze(on):
+    if on:
+        os.makedirs(os.path.dirname(FREEZE_CONF), exist_ok=True)
+        with open(FREEZE_CONF, "w") as f:
+            f.write(FREEZE_TEXT)
+    else:
+        for p in (FREEZE_CONF, "/etc/systemd/system.conf.d/watchdog.conf"):
+            try:                                   # also the one set up by hand, if it's the same setting
+                if p == FREEZE_CONF or open(p).read().replace(" ", "") == FREEZE_TEXT:
+                    os.remove(p)
+            except OSError:
+                pass
+    subprocess.run(["systemctl", "daemon-reexec"], capture_output=True)
+    slog("Freeze watchdog " + ("on" if on else "off"))
+
+
+def set_netwatch(on):
+    os.makedirs(STATE, exist_ok=True)
+    if on:
+        netwatch_install()
+        open(NET_ON, "w").close()
+    else:
+        try:
+            os.remove(NET_ON)
+        except OSError:
+            pass
+    slog("Network watchdog " + ("on" if on else "off"))
+
+
 def install():
     if os.geteuid() != 0:
         sys.exit("Run with sudo: sudo python3 satnogs-dash.py --install")
@@ -5492,6 +5689,10 @@ def install():
         shutil.copy(os.path.abspath(__file__), "/usr/local/sbin/satnogs-dash")
     os.chmod("/usr/local/sbin/satnogs-dash", 0o755)
     open("/etc/systemd/system/satnogs-dash.service", "w").write(UNIT)
+    try:
+        netwatch_install()                         # off until ticked in Settings; the timer exits at once
+    except OSError as e:
+        print("note: network watchdog not installed: %s" % e)
     for c in (["daemon-reload"], ["enable", "satnogs-dash"], ["restart", "satnogs-dash"]):
         subprocess.run(["systemctl"] + c, check=True)
     ip = run(["hostname", "-I"]).split()
@@ -5500,7 +5701,9 @@ def install():
 
 def uninstall():
     subprocess.run(["systemctl", "disable", "--now", "satnogs-dash"])
-    for f in ("/etc/systemd/system/satnogs-dash.service", "/usr/local/sbin/satnogs-dash"):
+    subprocess.run(["systemctl", "disable", "--now", "kit-netwatch.timer"])
+    for f in ("/etc/systemd/system/satnogs-dash.service", "/usr/local/sbin/satnogs-dash", NETWATCH_BIN,
+              "/etc/systemd/system/kit-netwatch.service", "/etc/systemd/system/kit-netwatch.timer"):
         try:
             os.remove(f)
         except OSError:

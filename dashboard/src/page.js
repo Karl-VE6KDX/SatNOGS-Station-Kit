@@ -441,7 +441,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare(); openKit();
+  openMqtt(); openSstv(); openRotor(); openDigi(); openCount(); openShare(); openKit(); openWatchdog();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -652,6 +652,27 @@ function kuShow(d) {
   $('ku_ver').innerHTML = `This station runs <b>${esc(d.kit)}</b>. ` + (d.latest ? (newer ? `Version <b>${esc(d.latest)}</b> is available.` : 'That\'s the latest.') : (d.check_error ? 'Couldn\'t check GitHub: ' + esc(d.check_error) : ''));
   $('ku_go').hidden = !newer;
   $('ku_auto').checked = !!d.auto;
+}
+function wdShow(d) {
+  $('wd_freeze').checked = !!d.freeze;
+  $('wd_net').checked = !!d.net;
+  const m = [];
+  if (d.freeze) m.push(`Freeze watchdog on (${esc(d.freeze_sec)})` + (d.freeze_by === 'by hand' ? ', set up by hand' : ''));
+  if (d.net) m.push(d.net_timer === 'active' ? 'Network watchdog running' : `<span class="bad">Network watchdog timer ${esc(d.net_timer || 'not installed')}</span>`);
+  $('wd_msg').className = 'small sub'; $('wd_msg').innerHTML = m.join(' · ');
+  $('wd_logbox').hidden = !(d.net_log || []).length;
+  $('wd_log').innerHTML = (d.net_log || []).map(l => `<li>${esc(l)}</li>`).join('');
+}
+async function openWatchdog() {
+  const d = await fetch('/api/watchdog', {cache: 'no-store'}).then(r => r.json()).catch(() => null);
+  if (d) wdShow(d);
+}
+for (const [id, key] of [['wd_freeze', 'freeze'], ['wd_net', 'net']]) {
+  $(id).addEventListener('change', async () => {
+    const r = await post('/api/watchdog', {[key]: $(id).checked});
+    if (r.status === 401) { afterLogin = 'set'; $(id).checked = !$(id).checked; return openSettings(); }
+    if (r.ok) wdShow(r.j); else { $('wd_msg').className = 'small bad'; $('wd_msg').textContent = r.j.error || 'Failed'; }
+  });
 }
 async function openKit() {
   const d = await fetch('/api/update', {cache: 'no-store'}).then(r => r.json()).catch(() => null);
