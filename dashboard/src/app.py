@@ -2875,7 +2875,7 @@ def share_pill():
     h = st.get("holder")
     state = ("down" if c["mode"] == "client" and st.get("err") else
              "trouble" if c["mode"] == "host" and st.get("rotctld") not in ("running", "off", None) else
-             "free" if not h else "here" if is_me(h) else "other")
+             "free" if not h else "here" if holder_here(c["mode"], h) else "other")
     v = {"mode": c["mode"], "linked": c.get("linked"), "state": state, "err": st.get("err")}
     share_pill_cache.update(at=time.time(), v=v)
     return v
@@ -2980,13 +2980,33 @@ def share_status(remote=False):
         try:
             with urllib.request.urlopen("http://%s:%d/api/rotorshare?local=1" % (host, PORT), timeout=4) as r:
                 h = json.load(r)
-            st.update(holder=h.get("holder"), since=h.get("since"), log=h.get("log", [])[:15],
+            st.update(holder=h.get("holder"), since=h.get("since"), log=[[t, host_words(m, c)] for t, m in h.get("log", [])[:15]],
                       rotctld=h.get("rotctld"), err=h.get("err"))
         except Exception as e:
             st["err"] = "couldn't reach the host station's dashboard at %s: %s" % (host, str(e)[:80])
     st["me"] = lan_ip()
+    st["holder_here"] = holder_here(st["mode"], st.get("holder"))
     st["conf"] = {k: c.get(k) for k in ("model", "device", "baud", "address", "linked") if c.get(k) is not None}
     return st
+
+
+def holder_here(mode, holder):
+    """Is the station holding the rotator this one? On the host, its own SatNOGS client connects from Docker's
+    network (172.16-31.x), so that counts as here. A station using another's rotator only connects from its own
+    address: a Docker address there is the host's own client, not this station (2026.42.0 fix: both showed
+    "in use here")."""
+    if not holder:
+        return False
+    return holder == lan_ip() if mode == "client" else is_me(holder)
+
+
+def host_words(msg, c):
+    """The host's log, read on the other station: the host's "this station" is the linked station, and the
+    host's name for this one ("station 1920 (192.168.0.250)") is this station."""
+    me = lan_ip()
+    msg = re.sub(r"station \d+ \(%s\)" % re.escape(me), "\x00", msg) if me else msg
+    msg = msg.replace("this station", "station %s" % c.get("linked") if c.get("linked") else "the host station")
+    return msg.replace("\x00", "this station")
 
 
 def save_share(body):
