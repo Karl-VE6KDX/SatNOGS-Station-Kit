@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.43.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.44.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -1221,13 +1221,16 @@ def live_view():
     s, e = iso_s(o["start"]), iso_s(o["end"])
     period = el_["period_min"] * 60
     centre = min(max(now, s - period / 2), e + period / 2) if cur else s
-    track = []
+    track, alts = [], []
     t = centre - period * 0.55
     while t <= centre + period * 0.55:                       # a little over one orbit, every 30 s
         st = sat_state(sat, obs, t)
         if st:
             track.append([int(t), round(st[0], 2), round(st[1], 2), round(st[2])])
+            alts.append(st[2])
         t += 30
+    if len(alts) > 20:                                       # lowest and highest above the real (flattened) Earth,
+        el_["perigee_km"], el_["apogee_km"] = round(min(alts)), round(max(alts))   # the same ground the "km up" figure uses
     sky = []
     t = s
     while t <= e + 1:                                        # the pass on the sky, every 5 s
