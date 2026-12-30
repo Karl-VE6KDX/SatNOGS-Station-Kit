@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.42.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.43.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -224,8 +224,8 @@ def health():
 def upcoming(sid):
     # all pages: with more than 25 future observations the nearest ones are on the last page
     data = fetch_all(f"{API}/observations/?ground_station={sid}&status=future&format=json", fresh=True)
-    keep = ("id", "start", "end", "tle0", "norad_cat_id", "max_altitude", "transmitter_mode",
-            "transmitter_description", "observer")
+    keep = ("id", "start", "end", "tle0", "tle1", "tle2", "norad_cat_id", "max_altitude", "transmitter_mode",
+            "transmitter_description", "transmitter_downlink_low", "observer")
     out = []
     for o in data:
         p = {k: o.get(k) for k in keep}
@@ -1135,6 +1135,112 @@ def pass_now(sid, ahead=300):
             return True, "%s pass %s" % (p.get("sat") or "a", "in progress" if s <= now
                                           else "starts in under %d minutes" % (ahead // 60))
     return False, ""
+
+
+# ---------- live pass view (2026.43.0) ----------
+# The current or next pass on this station: where the satellite is, its orbit and footprint for the globe,
+# the pass on the sky plot, and live azimuth, elevation, range and Doppler. The orbit data comes with each
+# scheduled observation from SatNOGS Network, so nothing else is needed (no DB token).
+RE_KM, MU = 6378.137, 398600.4418
+
+
+def _teme_to_ecef(r, jd, fr):
+    g = _gmst(jd, fr)
+    return (r[0] * math.cos(g) + r[1] * math.sin(g), -r[0] * math.sin(g) + r[1] * math.cos(g), r[2])
+
+
+def _geodetic(x, y, z):
+    a, f = RE_KM, 1 / 298.257223563
+    e2 = f * (2 - f)
+    lon = math.atan2(y, x)
+    p = math.hypot(x, y)
+    lat = math.atan2(z, p * (1 - e2))
+    for _ in range(4):
+        n = a / math.sqrt(1 - e2 * math.sin(lat) ** 2)
+        h = p / max(math.cos(lat), 1e-9) - n
+        lat = math.atan2(z, p * (1 - e2 * n / (n + h)))
+    n = a / math.sqrt(1 - e2 * math.sin(lat) ** 2)
+    return math.degrees(lat), math.degrees(lon), p / max(math.cos(lat), 1e-9) - n
+
+
+def sat_state(sat, obs, t):
+    """(lat, lon, alt km, az, el, range km, range rate km/s) at unix time t, or None."""
+    out = []
+    for dt in (0.0, 1.0):
+        tm = time.gmtime(t + dt)
+        jd, fr = jday(tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec + ((t + dt) % 1))
+        e, r, _ = sat.sgp4(jd, fr)
+        if e:
+            return None
+        out.append(_teme_to_ecef(r, jd, fr))
+    (x, y, z), (x1, y1, z1) = out
+    la, lo, (ox, oy, oz) = obs
+    def topo(x, y, z):
+        dx, dy, dz = x - ox, y - oy, z - oz
+        east = -math.sin(lo) * dx + math.cos(lo) * dy
+        north = -math.sin(la) * math.cos(lo) * dx - math.sin(la) * math.sin(lo) * dy + math.cos(la) * dz
+        up = math.cos(la) * math.cos(lo) * dx + math.cos(la) * math.sin(lo) * dy + math.sin(la) * dz
+        rng = math.sqrt(dx * dx + dy * dy + dz * dz)
+        return (math.degrees(math.atan2(east, north)) % 360, math.degrees(math.atan2(up, math.hypot(east, north))), rng)
+    az, el, rng = topo(x, y, z)
+    rng1 = topo(x1, y1, z1)[2]
+    lat, lon, alt = _geodetic(x, y, z)
+    return lat, lon, alt, az, el, rng, rng1 - rng
+
+
+def orbit_elements(sat):
+    n = sat.no_kozai / 60.0                                   # rad/s
+    a = (MU / (n * n)) ** (1 / 3)
+    e = sat.ecco
+    ep = (sat.jdsatepoch + sat.jdsatepochF - 2440587.5) * 86400
+    return {"perigee_km": round(a * (1 - e) - RE_KM), "apogee_km": round(a * (1 + e) - RE_KM),
+            "incl_deg": round(math.degrees(sat.inclo), 1), "period_min": round(2 * math.pi / n / 60, 1),
+            "epoch": int(ep)}
+
+
+def live_view():
+    if not HAVE_SGP4:
+        return {"error": "The live pass view needs python3-sgp4: sudo apt install python3-sgp4"}
+    sid = station_id()
+    busy, why = pass_now(sid, 0)
+    with lock:
+        ups = list(pass_check["ups"] or [])
+    now = time.time()
+    cur = next((p for p in ups if iso_s(p.get("start")) and iso_s(p["start"]) <= now < iso_s(p.get("end") or "") ), None)
+    nxt = None if cur else next((p for p in ups if (iso_s(p.get("start")) or 0) > now), None)
+    o = cur or nxt
+    if not o:
+        return {"state": "none"}
+    if not (o.get("tle1") and o.get("tle2")):
+        return {"state": "none", "error": "no orbit data with the next observation"}
+    meta = station_meta(sid)
+    lat, lng, alt = meta.get("lat"), meta.get("lon"), meta.get("alt") or 0
+    obs = _observer(lat, lng, alt)
+    sat = Satrec.twoline2rv(o["tle1"], o["tle2"])
+    el_ = orbit_elements(sat)
+    s, e = iso_s(o["start"]), iso_s(o["end"])
+    period = el_["period_min"] * 60
+    centre = min(max(now, s - period / 2), e + period / 2) if cur else s
+    track = []
+    t = centre - period * 0.55
+    while t <= centre + period * 0.55:                       # a little over one orbit, every 30 s
+        st = sat_state(sat, obs, t)
+        if st:
+            track.append([int(t), round(st[0], 2), round(st[1], 2), round(st[2])])
+        t += 30
+    sky = []
+    t = s
+    while t <= e + 1:                                        # the pass on the sky, every 5 s
+        st = sat_state(sat, obs, t)
+        if st:
+            sky.append([int(t), round(st[3], 1), round(st[4], 1), round(st[5], 1), round(st[6], 4)])
+        t += 5
+    f = o.get("transmitter_downlink_low")
+    return {"state": "now" if cur else "next", "id": o.get("id"), "sat": o.get("sat"), "norad": o.get("norad_cat_id"),
+            "mode": o.get("transmitter_mode"), "tx": o.get("transmitter_description"), "freq": f,
+            "start": s, "end": e, "max_el": o.get("max_altitude"), "observer": o.get("observer"),
+            "station": {"lat": lat, "lon": lng, "alt": alt, "min_el": meta.get("min_horizon")},
+            "elements": el_, "track": track, "sky": sky, "now": int(now)}
 
 
 # ---------- scheduler: find passes and schedule them on SatNOGS Network ----------
@@ -3646,6 +3752,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, {"count": counted()})
+        elif path == "/api/live":
+            try:
+                self.send(200, cached("live", 30, live_view))
+            except Exception as e:
+                self.send(200, {"state": "none", "error": str(e)[:200]})
         elif path == "/api/watchdog":
             self.send(200, watchdog_status())
         elif path == "/api/update":

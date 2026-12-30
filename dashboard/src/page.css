@@ -93,6 +93,16 @@ header{position:sticky;top:0;z-index:30;background:var(--bg);transition:padding 
 body.scrolled header{padding-top:8px;padding-bottom:8px;border-bottom:1px solid var(--line);box-shadow:0 4px 14px rgba(0,0,0,.18)}
 body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
 @media (max-width:640px){body.scrolled header>:not(nav){display:none}body.scrolled header{padding:6px 12px}}
+.live{display:grid;grid-template-columns:minmax(0,440px) minmax(0,360px) minmax(260px,1fr);gap:24px;align-items:center;margin-top:10px}
+.live canvas{width:100%;height:auto;aspect-ratio:1}
+.livestats{min-width:0}
+@media (min-width:1500px){.livestats{display:grid;grid-template-columns:auto auto;column-gap:36px;justify-content:start;align-items:start}
+.livestats .lvbig,#lv_note{grid-column:1/-1}.lvbig{font-size:28px}#lv_orbit{margin-top:0;padding-top:0;border-top:0;padding-left:36px;border-left:1px solid var(--line)}}
+@media (max-width:900px){.live{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.livestats{grid-column:1/-1}}
+@media (max-width:480px){.live{grid-template-columns:minmax(0,1fr)}.live canvas{max-width:360px;margin:0 auto}}.lvbig{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;margin-bottom:6px}
+#lv_now dd,#lv_orbit dd{font-variant-numeric:tabular-nums}#lv_orbit{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 #sh_log{margin:6px 0 0;padding-left:18px}#sh_status{margin-bottom:8px}#sh_status .mini{margin-left:6px}input.changed,select.changed{outline:2px solid var(--acc)}
 .sharepill{cursor:pointer}
 #updrun pre{max-height:240px;overflow:auto;white-space:pre-wrap;margin:6px 0 0}#updnote details{margin-top:6px}
+.subtabs{margin:0 0 2px;align-self:start;justify-self:start}.subtabs button{padding:6px 16px;font-size:14px}
+.setpane:not([hidden]){display:grid;gap:16px;min-width:0}details.more{margin:-4px 0 8px}details.more>summary{cursor:pointer;color:var(--acc);list-style:none;display:inline}details.more>summary::-webkit-details-marker{display:none}details.more[open]>summary{display:block;margin-bottom:4px}
