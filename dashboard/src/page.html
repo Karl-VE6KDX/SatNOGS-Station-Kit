@@ -12,6 +12,23 @@
 <div id="updrun" class="stale" hidden><div id="updmsg"></div><details id="updlogbox"><summary class="small sub">Installer output</summary><pre id="updlog" class="small"></pre></details></div>
 <div id="satnote" class="stale" hidden></div>
 <main id="dash">
+<details class="card wide fold" id="f_live" data-open="1" hidden><summary><h2 id="lv_title">Live pass</h2><span class="sub small" id="lv_sub"></span><span class="chev">&#9662;</span></summary>
+<div class="live">
+  <canvas id="lv_globe" width="300" height="300" role="img" aria-label="Globe with the satellite's orbit and footprint"></canvas>
+  <canvas id="lv_sky" width="240" height="240" role="img" aria-label="Sky plot of the pass"></canvas>
+  <div class="livestats">
+    <div class="lvbig" id="lv_big"></div>
+    <dl class="kv" id="lv_now"></dl>
+    <dl class="kv" id="lv_orbit"></dl>
+    <p class="sub small" id="lv_note"></p>
+  </div>
+</div>
+<details class="more small sub" id="lv_help"><summary>What am I looking at?</summary>
+<p><b>The globe</b> is the Earth seen from above this station (the green dot). The orange line is the satellite's path, and the orange dot is where it is right now. The shaded circle around it is its <b>footprint</b>: everyone inside it can see the satellite above their horizon, so this station can hear it whenever the green dot is inside the circle.</p>
+<p><b>The sky plot</b> is the sky above the station, as if you lay on your back with your head to the north: the outer ring is the horizon, the centre is straight overhead. The line is the satellite's path across the sky from where it rises (AOS) to where it sets (LOS); the antenna follows it.</p>
+<p><b>Doppler</b>: as the satellite races towards us at several kilometres a second its signal arrives slightly higher in frequency, and lower as it moves away, like a passing siren. The station corrects for it while recording.</p>
+<p><b>The orbit</b>: height above the Earth at its lowest and highest points, the tilt of its path to the equator (inclination), and the time for one trip round the Earth (period).</p>
+</details></details>
 <div class="wide grid2"><div class="col"><section class="card"><h2>Station health</h2><dl class="kv" id="health"></dl></section>
 <section class="card usecard"><div class="hrow"><h2>Who uses this station</h2><div class="seg" id="useseg"><button type="button" data-p="week">Week</button><button type="button" data-p="month">Month</button><button type="button" data-p="year">Year</button></div></div><div id="usage" class="empty">Loading…</div></section></div>
 <div class="col"><section class="card"><h2>Latest grade</h2><div id="latest" class="empty">Loading…</div></section>
@@ -26,6 +43,7 @@
 <label class="chk small" style="margin:0"><input type="checkbox" id="digibeac"> Show satellite beacons</label></div>
 <div id="digimap" hidden></div><p class="sub small" id="digimapnote" hidden></p>
 <div class="scroll" id="digilist"></div></div></details>
+<details class="card wide fold" id="f_sstvlog" data-open="1"><summary><h2>SSTV checks</h2><span class="sub small" id="svlognote"></span><span class="chev">&#9662;</span></summary><div id="sv_log" class="sub small" style="margin-top:10px">Loading…</div></details>
 <details class="card wide fold" id="f_bysat" data-open="1"><summary><h2>Signal % by satellite</h2><span class="sub small" id="bysatnote"></span><span class="chev">&#9662;</span></summary><div id="bysat" style="margin-top:10px"></div></details>
 </main>
 <section id="sched" hidden>
@@ -117,48 +135,24 @@
   <div id="editor" hidden>
     <div class="bar2"><span class="sub">Logged in as <b id="who"></b></span>
       <button type="button" id="undo">Undo last change</button><button type="button" id="logout">Log out</button></div>
+    <div class="seg subtabs" id="setnav"><button type="button" data-pane="station" class="on">Station</button><button type="button" data-pane="rotor">Rotator</button><button type="button" data-pane="dec">Decoders</button><button type="button" data-pane="kit">Kit</button></div>
+    <div class="setpane" data-pane="station">
     <div id="groups" class="grid2"></div>
-    <div class="card" id="mq_card"><h2>Grade publishing (MQTT)</h2>
-      <div id="mq_none" hidden><p class="sub">The station-side grader isn't installed on this Pi, so there are no grades to publish. To install it (and keep this dashboard), log in with PuTTY and run:</p>
-        <pre id="mq_cmd" class="small" style="white-space:pre-wrap">curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh &amp;&amp; sudo sh install.sh</pre>
-        <button type="button" class="mini" id="mq_copy">Copy</button></div>
-      <div id="mq_form" hidden>
-        <p class="sub small">The grader grades each pass on this Pi. With MQTT on, it also sends every grade to your broker (Node-RED, Home Assistant…). These settings only restart the grader, never the SatNOGS client, so saving is safe during a pass.</p>
-        <label class="chk"><input type="checkbox" id="mq_on"> Send grades to an MQTT broker</label>
-        <div class="row3">
-          <label>Broker address<input id="mq_host" placeholder="192.168.0.158" autocomplete="off"><span class="ferr" id="mqe_host"></span></label>
-          <label>Port<input id="mq_port" inputmode="numeric" placeholder="1883"><span class="ferr" id="mqe_port"></span></label>
-        </div>
-        <label>Topic<input id="mq_topic" autocomplete="off"><span class="ferr" id="mqe_topic"></span></label>
-        <div class="row3">
-          <label>User name <small>only if your broker needs a login</small><input id="mq_user" autocomplete="off"><span class="ferr" id="mqe_user"></span></label>
-          <label>Password <small id="mq_pwhint">leave blank to keep the saved one</small><input id="mq_pass" type="password" autocomplete="new-password"><span class="ferr" id="mqe_password"></span></label>
-        </div>
-        <label class="chk" id="mq_clearbox" hidden><input type="checkbox" id="mq_clear"> Remove the saved password</label>
-        <p class="sub small" id="mq_client"></p>
-        <div class="bar2"><button type="button" class="primary" id="mq_save">Save</button><button type="button" id="mq_test">Send test message</button><button type="button" id="mq_undo">Undo last change</button></div>
-        <p id="mq_msg" class="small"></p>
-      </div>
+    <div class="card"><h2>Other settings in config.yml</h2><p class="sub" id="other"></p></div>
     </div>
-    <div class="grid2">
-    <div class="card" id="sv_card"><h2>SSTV pictures</h2>
-      <p class="sub small">After each pass of a satellite on this list, the station-side grader looks for SSTV pictures in the recording (Robot 36/72, Martin, Scottie, PD 90/120/180), at low priority. Pictures show in the dashboard's Pictures box. Schedule the satellite's SSTV or FM transmitter: other modes don't record FM audio.</p>
-      <p class="bad small" id="sv_none" hidden></p>
-      <div id="sv_form">
-        <label class="chk"><input type="checkbox" id="sv_on"> Decode SSTV pictures after each pass</label>
-        <label class="chk"><input type="checkbox" id="sv_up"> Also upload them to the observation on SatNOGS</label>
-        <label>Satellites <small class="sub">(NORAD numbers)</small><div class="satpick"><span id="sv_tags"></span><input id="sv_add" inputmode="numeric" placeholder="Add a NORAD number, e.g. 57172" autocomplete="off"></div></label>
-        <div class="bar2"><button type="button" class="primary" id="sv_save">Save</button><button type="button" id="sv_reset">Default list</button><span id="sv_msg" class="small"></span></div>
-        <div id="sv_log" class="sub small"></div>
+    <div class="setpane grid2" data-pane="rotor" hidden>
+    <div class="card" id="rt_card"><h2>Rotator test</h2>
+      <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one.</p><details class="more small sub"><summary>More</summary>Locked during passes and for 10 minutes before one.</details>
+      <p class="small" id="rt_none" hidden></p>
+      <div id="rt_form">
+        <div class="rtpos"><div><span class="sub small">Azimuth</span><b id="rt_az">–</b></div><div><span class="sub small">Elevation</span><b id="rt_el">–</b></div><button type="button" class="mini" id="rt_read">Read</button></div>
+        <div class="row3"><label>Azimuth<input id="rt_taz" inputmode="decimal" value="180"></label><label>Elevation<input id="rt_tel" inputmode="decimal" value="45"></label></div>
+        <div class="bar2 rtquick"><span class="sub small">Quick:</span><button type="button" class="mini" data-q="0,0">N 0°</button><button type="button" class="mini" data-q="90,0">E</button><button type="button" class="mini" data-q="180,0">S</button><button type="button" class="mini" data-q="270,0">W</button><button type="button" class="mini" data-q="0,90">Up</button></div>
+        <div class="bar2"><button type="button" class="primary" id="rt_go">Go</button><button type="button" id="rt_stop" class="danger">Stop</button><button type="button" id="rt_park">Park</button></div>
+        <div class="bar2 rtparkrow"><span class="sub small">Park position:</span><input id="rt_paz" inputmode="decimal" placeholder="az" aria-label="Park azimuth"><input id="rt_pel" inputmode="decimal" placeholder="el" aria-label="Park elevation"><button type="button" class="mini" id="rt_psave">Save</button><span class="sub small" id="rt_pnote"></span></div>
+        <label class="chk"><input type="checkbox" id="rt_after"> Park after each pass</label>
+        <p id="rt_msg" class="small"></p>
       </div>
-    </div>
-    <div class="card" id="dg_card"><h2>Digipeater traffic</h2>
-      <p class="sub small">Shows the APRS and AX.25 packets this station hears through satellite digipeaters (ISS, now on 437.825; ERMINAZ-2U on 435.900 and about 25 more, read from SatNOGS DB): who was heard, their path, position on a map, messages. The grader keeps each pass's frames; the last week's passes come from SatNOGS.</p>
-      <p class="bad small" id="dg_none" hidden></p>
-      <label class="chk"><input type="checkbox" id="dg_on"> Show digipeater traffic on the dashboard</label>
-      <label class="chk"><input type="checkbox" id="dg_mqtt"> Also send each new packet to MQTT <small class="sub" id="dg_mqhint"></small></label>
-      <label>MQTT topic <small class="sub">(leave empty for the default)</small><input id="dg_topic" autocomplete="off"></label>
-      <div class="bar2"><button type="button" class="primary" id="dg_save">Save</button><span id="dg_msg" class="small"></span></div>
     </div>
     <div class="card" id="sh_card"><h2>Shared rotator</h2>
       <div id="sh_status" class="small"></div>
@@ -177,6 +171,59 @@
       <p id="sh_msg" class="small"></p>
       <details id="sh_logbox" hidden><summary class="small sub">Log</summary><ul id="sh_log" class="small sub"></ul></details>
     </div>
+    </div>
+    <div class="setpane" data-pane="dec" hidden>
+    <div class="grid2">
+    <div class="card" id="sv_card"><h2>SSTV pictures</h2>
+      <p class="sub small">After each pass of a satellite on this list, the station-side grader looks for SSTV pictures in the recording (Robot 36/72, Martin, Scottie, PD 90/120/180), at low priority.</p><details class="more small sub"><summary>More</summary>Pictures show in the dashboard's Pictures box. Schedule the satellite's SSTV or FM transmitter: other modes don't record FM audio.</details>
+      <p class="bad small" id="sv_none" hidden></p>
+      <div id="sv_form">
+        <label class="chk"><input type="checkbox" id="sv_on"> Decode SSTV pictures after each pass</label>
+        <label class="chk"><input type="checkbox" id="sv_up"> Also upload them to the observation on SatNOGS</label>
+        <label>Satellites <small class="sub">(NORAD numbers)</small><div class="satpick"><span id="sv_tags"></span><input id="sv_add" inputmode="numeric" placeholder="Add a NORAD number, e.g. 57172" autocomplete="off"></div></label>
+        <div class="bar2"><button type="button" class="primary" id="sv_save">Save</button><button type="button" id="sv_reset">Default list</button><span id="sv_msg" class="small"></span></div>
+      </div>
+    </div>
+    <div class="card" id="dg_card"><h2>Digipeater traffic</h2>
+      <p class="sub small">Shows the APRS and AX.25 packets this station hears through satellite digipeaters (ISS, now on 437.825; ERMINAZ-2U on 435.900 and about 25 more, read from SatNOGS DB): who was heard, their path, position on a map, messages.</p><details class="more small sub"><summary>More</summary>The grader keeps each pass's frames; the last week's passes come from SatNOGS.</details>
+      <p class="bad small" id="dg_none" hidden></p>
+      <label class="chk"><input type="checkbox" id="dg_on"> Show digipeater traffic on the dashboard</label>
+      <label class="chk"><input type="checkbox" id="dg_mqtt"> Also send each new packet to MQTT <small class="sub" id="dg_mqhint"></small></label>
+      <label>MQTT topic <small class="sub">(leave empty for the default)</small><input id="dg_topic" autocomplete="off"></label>
+      <div class="bar2"><button type="button" class="primary" id="dg_save">Save</button><span id="dg_msg" class="small"></span></div>
+    </div>
+    </div>
+    <div class="card" id="mq_card"><h2>Grade publishing (MQTT)</h2>
+      <div id="mq_none" hidden><p class="sub">The station-side grader isn't installed on this Pi, so there are no grades to publish. To install it (and keep this dashboard), log in with PuTTY and run:</p>
+        <pre id="mq_cmd" class="small" style="white-space:pre-wrap">curl -fLO https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main/install.sh &amp;&amp; sudo sh install.sh</pre>
+        <button type="button" class="mini" id="mq_copy">Copy</button></div>
+      <div id="mq_form" hidden>
+        <p class="sub small">The grader grades each pass on this Pi. With MQTT on, it also sends every grade to your broker (Node-RED, Home Assistant…).</p><details class="more small sub"><summary>More</summary>These settings only restart the grader, never the SatNOGS client, so saving is safe during a pass.</details>
+        <label class="chk"><input type="checkbox" id="mq_on"> Send grades to an MQTT broker</label>
+        <div class="row3">
+          <label>Broker address<input id="mq_host" placeholder="192.168.0.158" autocomplete="off"><span class="ferr" id="mqe_host"></span></label>
+          <label>Port<input id="mq_port" inputmode="numeric" placeholder="1883"><span class="ferr" id="mqe_port"></span></label>
+        </div>
+        <label>Topic<input id="mq_topic" autocomplete="off"><span class="ferr" id="mqe_topic"></span></label>
+        <div class="row3">
+          <label>User name <small>only if your broker needs a login</small><input id="mq_user" autocomplete="off"><span class="ferr" id="mqe_user"></span></label>
+          <label>Password <small id="mq_pwhint">leave blank to keep the saved one</small><input id="mq_pass" type="password" autocomplete="new-password"><span class="ferr" id="mqe_password"></span></label>
+        </div>
+        <label class="chk" id="mq_clearbox" hidden><input type="checkbox" id="mq_clear"> Remove the saved password</label>
+        <p class="sub small" id="mq_client"></p>
+        <div class="bar2"><button type="button" class="primary" id="mq_save">Save</button><button type="button" id="mq_test">Send test message</button><button type="button" id="mq_undo">Undo last change</button></div>
+        <p id="mq_msg" class="small"></p>
+      </div>
+    </div>
+    </div>
+    <div class="setpane grid2" data-pane="kit" hidden>
+    <div class="card" id="ku_card"><h2>Kit updates</h2>
+      <p class="sub small" id="ku_ver"></p>
+      <div class="bar2"><button type="button" id="ku_check">Check for updates</button><button type="button" class="primary" id="ku_go" hidden>Update now</button></div>
+      <label class="chk"><input type="checkbox" id="ku_auto"> Update automatically</label>
+      <p class="sub small">Installs each new release by itself, when no pass is due in the next 30 minutes. The SatNOGS client keeps running; only the dashboard and the grader restart.</p>
+      <p id="ku_msg" class="small"></p>
+    </div>
     <div class="card" id="wd_card"><h2>Watchdogs</h2>
       <p class="sub small">For stations nobody can get to quickly.</p>
       <label class="chk"><input type="checkbox" id="wd_freeze"> Reboot if the Pi freezes</label>
@@ -186,39 +233,20 @@
       <p id="wd_msg" class="small"></p>
       <details id="wd_logbox" hidden><summary class="small sub">Network watchdog log</summary><ul id="wd_log" class="small sub"></ul></details>
     </div>
-    <div class="card" id="ku_card"><h2>Kit updates</h2>
-      <p class="sub small" id="ku_ver"></p>
-      <div class="bar2"><button type="button" id="ku_check">Check for updates</button><button type="button" class="primary" id="ku_go" hidden>Update now</button></div>
-      <label class="chk"><input type="checkbox" id="ku_auto"> Update automatically</label>
-      <p class="sub small">Installs each new release by itself, when no pass is due in the next 30 minutes. The SatNOGS client keeps running; only the dashboard and the grader restart.</p>
-      <p id="ku_msg" class="small"></p>
-    </div>
     <div class="card" id="ct_card"><h2>Kit user count</h2>
-      <p class="sub small">Once a day the station checks GitHub for a new kit version. Counted stations read the version file attached to the latest release, and GitHub counts those downloads, so the kit's author can see roughly how many stations use it. Nothing about the station is sent: it's the same file for everyone.</p>
+      <p class="sub small">Once a day the station checks GitHub for a new kit version. Counted stations read the version file attached to the latest release, and GitHub counts those downloads, so the kit's author can see roughly how many stations use it.</p><details class="more small sub"><summary>More</summary>Nothing about the station is sent: it's the same file for everyone.</details>
       <label class="chk"><input type="checkbox" id="ct_on"> Count this station</label>
       <div class="bar2"><button type="button" class="primary" id="ct_save">Save</button><span id="ct_msg" class="small"></span></div>
     </div>
-    <div class="card" id="rt_card"><h2>Rotator test</h2>
-      <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one. Locked during passes and for 10 minutes before one.</p>
-      <p class="small" id="rt_none" hidden></p>
-      <div id="rt_form">
-        <div class="rtpos"><div><span class="sub small">Azimuth</span><b id="rt_az">–</b></div><div><span class="sub small">Elevation</span><b id="rt_el">–</b></div><button type="button" class="mini" id="rt_read">Read</button></div>
-        <div class="row3"><label>Azimuth<input id="rt_taz" inputmode="decimal" value="180"></label><label>Elevation<input id="rt_tel" inputmode="decimal" value="45"></label></div>
-        <div class="bar2 rtquick"><span class="sub small">Quick:</span><button type="button" class="mini" data-q="0,0">N 0°</button><button type="button" class="mini" data-q="90,0">E</button><button type="button" class="mini" data-q="180,0">S</button><button type="button" class="mini" data-q="270,0">W</button><button type="button" class="mini" data-q="0,90">Up</button></div>
-        <div class="bar2"><button type="button" class="primary" id="rt_go">Go</button><button type="button" id="rt_stop" class="danger">Stop</button><button type="button" id="rt_park">Park</button></div>
-        <div class="bar2 rtparkrow"><span class="sub small">Park position:</span><input id="rt_paz" inputmode="decimal" placeholder="az" aria-label="Park azimuth"><input id="rt_pel" inputmode="decimal" placeholder="el" aria-label="Park elevation"><button type="button" class="mini" id="rt_psave">Save</button><span class="sub small" id="rt_pnote"></span></div>
-        <label class="chk"><input type="checkbox" id="rt_after"> Park after each pass</label>
-        <p id="rt_msg" class="small"></p>
-      </div>
     </div>
-    </div>
-    <div class="card"><h2>Other settings in config.yml</h2><p class="sub" id="other"></p></div>
+    <div class="setpane" data-pane="station" id="stationtail">
     <div class="bar2 sticky"><button type="button" id="review" class="primary">Review changes</button><span id="emsg" class="bad"></span></div>
     <div id="diff" class="card" hidden><h2>About to change</h2><ul id="difflist"></ul>
       <p class="sub" id="diffnote">Applying restarts the SatNOGS client for a few seconds. The old settings are saved, so Undo can put them back.</p>
       <button type="button" id="go" class="primary">Apply now</button> <button type="button" id="cancel">Cancel</button>
       <label class="chk" id="forcebox" hidden><input type="checkbox" id="force"> I've checked no observation is running</label></div>
     <div id="applybox" class="card" hidden><h2>Applying</h2><div id="astatus"></div><pre id="alog"></pre></div>
+    </div>
   </div>
 </section>
 <dialog id="askdlg"><p id="askmsg"></p><div class="bar2"><button type="button" class="primary" id="askok">OK</button><button type="button" id="askno">Cancel</button></div></dialog>
