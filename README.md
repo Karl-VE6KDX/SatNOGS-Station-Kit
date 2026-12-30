@@ -40,6 +40,10 @@ Run it again any time to update.
 
 **Updating from the dashboard** (from v2026.41.0): when a new release is out, the yellow **Update available** banner has an **Update now** button (log in first, with the Pi's SSH password). The Pi downloads the installer from that release's own tag and runs it in the background, the page shows its output, and the dashboard reloads on the new version a minute or two later. Updates wait for a gap between passes; the SatNOGS client keeps running. Settings › **Kit updates** has **Check for updates** and **Update automatically**, which installs each new release by itself when no pass is due in the next 30 minutes (off unless you tick it). Stations on versions before 2026.41.0 need one last update with the command above.
 
+**Watchdogs for remote stations** (Settings › Watchdogs, from v2026.42.0, both off until ticked):
+- **Reboot if the Pi freezes:** turns on the Pi's hardware watchdog (systemd `RuntimeWatchdogSec=15`), so a hung Pi reboots by itself.
+- **Recover if the network is lost:** a small script (`kit-netwatch`, run every minute by a systemd timer, apart from the dashboard) checks the router and the internet. After 5 minutes without either it restarts the network and the Wi-Fi driver (a Pi 4's can get stuck); after 10 minutes it reboots, but not while the SatNOGS client is recording, at most once an hour and three times a day, so a router that's switched off doesn't keep rebooting the Pi. Its log shows in the card.
+
 ## Quick start: a new station
 
 1. **Open the wizard**: [https://karl-ve6kdx.github.io/SatNOGS-Station-Kit/](https://karl-ve6kdx.github.io/SatNOGS-Station-Kit/) (or open `docs/index.html` from a download of this repository).

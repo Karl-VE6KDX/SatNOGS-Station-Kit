@@ -177,6 +177,15 @@
       <p id="sh_msg" class="small"></p>
       <details id="sh_logbox" hidden><summary class="small sub">Log</summary><ul id="sh_log" class="small sub"></ul></details>
     </div>
+    <div class="card" id="wd_card"><h2>Watchdogs</h2>
+      <p class="sub small">For stations nobody can get to quickly.</p>
+      <label class="chk"><input type="checkbox" id="wd_freeze"> Reboot if the Pi freezes</label>
+      <p class="sub small">The Pi's built-in hardware watchdog: if the system stops responding for 15 seconds, it reboots by itself.</p>
+      <label class="chk"><input type="checkbox" id="wd_net"> Recover if the network is lost</label>
+      <p class="sub small">Checked every minute. After 5 minutes with no reply from the router or the internet it restarts the network (and the Wi-Fi driver, which can get stuck on a Pi 4); after 10 minutes it reboots, but not during a recording, at most once an hour and three times a day.</p>
+      <p id="wd_msg" class="small"></p>
+      <details id="wd_logbox" hidden><summary class="small sub">Network watchdog log</summary><ul id="wd_log" class="small sub"></ul></details>
+    </div>
     <div class="card" id="ku_card"><h2>Kit updates</h2>
       <p class="sub small" id="ku_ver"></p>
       <div class="bar2"><button type="button" id="ku_check">Check for updates</button><button type="button" class="primary" id="ku_go" hidden>Update now</button></div>
