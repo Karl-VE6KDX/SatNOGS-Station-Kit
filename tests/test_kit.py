@@ -600,6 +600,14 @@ class ParkAndApply(unittest.TestCase):
             dash.share_pill_cache["at"] = 0
             dash.share_status = lambda h=holder: {"holder": h, "err": None}
             self.assertEqual(dash.share_pill()["state"], state)
+        # the host's own client connects from Docker (172.x): "here" on the host, "other" on the client station
+        dash.share_pill_cache["at"] = 0
+        dash.share_status = lambda: {"holder": "172.18.0.2", "err": None}
+        self.assertEqual(dash.share_pill()["state"], "other")
+        dash.share_conf = lambda: {"mode": "host", "linked": 1920}
+        dash.share_pill_cache["at"] = 0
+        self.assertEqual(dash.share_pill()["state"], "here")
+        self.assertEqual(dash.host_words("this station took the rotator", {"linked": 3345}), "station 3345 took the rotator")
         dash.share_conf = lambda: {"mode": "off"}
         self.assertIsNone(dash.share_pill())
 

@@ -51,7 +51,7 @@ bootcmd:
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from statistics import median
 
-    KIT_VERSION = "2026.42.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+    KIT_VERSION = "2026.42.1"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
     KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
     # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
     # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -2899,7 +2899,7 @@ bootcmd:
         h = st.get("holder")
         state = ("down" if c["mode"] == "client" and st.get("err") else
                  "trouble" if c["mode"] == "host" and st.get("rotctld") not in ("running", "off", None) else
-                 "free" if not h else "here" if is_me(h) else "other")
+                 "free" if not h else "here" if holder_here(c["mode"], h) else "other")
         v = {"mode": c["mode"], "linked": c.get("linked"), "state": state, "err": st.get("err")}
         share_pill_cache.update(at=time.time(), v=v)
         return v
@@ -3004,13 +3004,33 @@ bootcmd:
             try:
                 with urllib.request.urlopen("http://%s:%d/api/rotorshare?local=1" % (host, PORT), timeout=4) as r:
                     h = json.load(r)
-                st.update(holder=h.get("holder"), since=h.get("since"), log=h.get("log", [])[:15],
+                st.update(holder=h.get("holder"), since=h.get("since"), log=[[t, host_words(m, c)] for t, m in h.get("log", [])[:15]],
                           rotctld=h.get("rotctld"), err=h.get("err"))
             except Exception as e:
                 st["err"] = "couldn't reach the host station's dashboard at %s: %s" % (host, str(e)[:80])
         st["me"] = lan_ip()
+        st["holder_here"] = holder_here(st["mode"], st.get("holder"))
         st["conf"] = {k: c.get(k) for k in ("model", "device", "baud", "address", "linked") if c.get(k) is not None}
         return st
+
+
+    def holder_here(mode, holder):
+        """Is the station holding the rotator this one? On the host, its own SatNOGS client connects from Docker's
+        network (172.16-31.x), so that counts as here. A station using another's rotator only connects from its own
+        address: a Docker address there is the host's own client, not this station (2026.42.0 fix: both showed
+        "in use here")."""
+        if not holder:
+            return False
+        return holder == lan_ip() if mode == "client" else is_me(holder)
+
+
+    def host_words(msg, c):
+        """The host's log, read on the other station: the host's "this station" is the linked station, and the
+        host's name for this one ("station 1920 (192.168.0.250)") is this station."""
+        me = lan_ip()
+        msg = re.sub(r"station \d+ \(%s\)" % re.escape(me), "\x00", msg) if me else msg
+        msg = msg.replace("this station", "station %s" % c.get("linked") if c.get("linked") else "the host station")
+        return msg.replace("\x00", "this station")
 
 
     def save_share(body):
@@ -4892,7 +4912,6 @@ bootcmd:
       }[sh.state] || ['ver', 'Rotator: shared', ''];
       return ` <span class="net ${cls} sharepill" data-share="1" title="${esc(tip)}">${esc(txt)}</span>`;
     }
-    function shWho(ip) { return !ip ? '' : (SH && (ip === SH.me || /^172\.(1[6-9]|2\d|3[01])\./.test(ip))) ? 'this station' : ip; }
     let SH_EDIT = false;
     function shDraw() {
       const m = $('sh_mode').value;
@@ -4902,7 +4921,7 @@ bootcmd:
       $('sh_form').hidden = on && !SH_EDIT;
       if (!on) { $('sh_status').innerHTML = ''; $('sh_logbox').hidden = true; return; }
       const c = SH.conf || {}, ln = c.linked ? 'station ' + c.linked : 'the other station';
-      const who = SH.holder ? shWho(SH.holder) : '';
+      const who = SH.holder ? (SH.holder_here ? 'this station' : SH.holder) : '';
       const st = [SH.mode === 'host' ? `<b>Sharing</b> this station's rotator with ${esc(ln)} (${esc(SH.address || '')})`
                                      : `<b>Using</b> the rotator of ${esc(ln)} (${esc(c.address || '')})`];
       st.push(SH.holder ? `In use by <b>${esc(who === 'this station' ? 'this station' : ln)}</b> since ${esc(hm(SH.since * 1000))}` : 'Free');
@@ -5796,7 +5815,7 @@ bootcmd:
     STATION_ID = os.getenv("SATNOGS_STATION_ID", "")   # set inside the satnogs-client container
     WAIT_SECONDS = 180
     POLL_SECONDS = 3
-    KIT_VERSION = "2026.42.0"   # SatNOGS Station Kit version (shown on the station dashboard)
+    KIT_VERSION = "2026.42.1"   # SatNOGS Station Kit version (shown on the station dashboard)
     EDGE_ROWS = 25
 
 
@@ -6157,7 +6176,7 @@ bootcmd:
     MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
     MQTT_USER = os.getenv("MQTT_USER", "")
     MQTT_PASS = os.getenv("MQTT_PASS", "")
-    KIT_VERSION = "2026.42.0"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.42.1"   # SatNOGS Station Kit version
     POLL = int(os.getenv("POLL_SECONDS", "5"))
     STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
     KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -6566,7 +6585,7 @@ bootcmd:
     import time
     import urllib.request
 
-    KIT_VERSION = "2026.42.0"   # SatNOGS Station Kit version
+    KIT_VERSION = "2026.42.1"   # SatNOGS Station Kit version
     HOME = os.getenv("KIT_SSTV_HOME", "/opt/satnogs-non-free/sstv")
     DATA = os.getenv("SATNOGS_OUTPUT_PATH", "/tmp/.satnogs/data")
     API = os.getenv("SATNOGS_NETWORK_API_URL", "https://network.satnogs.org/api/").rstrip("/") + "/"
