@@ -114,15 +114,18 @@ class Scheduler(unittest.TestCase):
                      "downlink_low": 435075000, "mode": "BPSK"},
                     {"uuid": "LILAPRS000000000000000", "norad_cat_id": 40908, "alive": True, "status": "active", "type": "Transmitter",
                      "downlink_low": 144390000, "mode": "AFSK"}]
-        self.real = (dash.db_cached, dash.station_meta, dash.station_id, dash.existing_obs)
+        self.real = (dash.db_cached, dash.station_meta, dash.station_id, dash.existing_obs, dash.tx_stats, dash.own_record)
         dash.db_cached = lambda name, path, max_age=0: self.tles if name == "tle" else self.txs
+        self.stats = {"JAMbeacon0000000000000": [2, 300, 50, 352]}          # almost never heard across SatNOGS
+        dash.tx_stats = lambda: self.stats
+        dash.own_record = lambda: {}
         dash.station_meta = lambda sid: {"id": 2009, "lat": 54.89, "lon": -112.299, "alt": 550, "min_horizon": 0,
                                          "min_culmination": 0, "antennas": [(430e6, 440e6)]}
         dash.station_id = lambda: 2009
         dash.existing_obs = lambda sid: []
 
     def tearDown(self):
-        dash.db_cached, dash.station_meta, dash.station_id, dash.existing_obs = self.real
+        dash.db_cached, dash.station_meta, dash.station_id, dash.existing_obs, dash.tx_stats, dash.own_record = self.real
 
     def test_search_by_any_name(self):
         for q in ("jamx", "BJ1BJA", "100470", "object f"):
@@ -141,6 +144,34 @@ class Scheduler(unittest.TestCase):
         t0 = 1798185600                                    # 2026-12-25 00:00 UTC, near the orbit data's date
         passes = dash.find_sat_passes(JAMX_TLE, dash._observer(54.89, -112.299, 550), t0, t0 + 86400, 0)
         self.assertGreaterEqual(len(passes), 4)            # a polar orbit passes Alberta several times a day
+
+    def test_rarely_heard(self):
+        self.assertTrue(dash.rarely_heard([2, 300, 50, 352], None))
+        self.assertFalse(dash.rarely_heard([200, 300, 50, 550], None))
+        self.assertFalse(dash.rarely_heard([0, 5, 2, 7], None))            # too few graded to judge: "new"
+        self.assertFalse(dash.rarely_heard([2, 300, 50, 352], [3, 4]))     # this station hears it: that wins
+        self.assertTrue(dash.rarely_heard([200, 100, 0, 300], [0, 6]))     # and the other way round
+
+    def test_marks_and_hiding(self):
+        _, sats = dash.candidates()
+        t = sats[100470]["tx"][0]
+        self.assertTrue(t["rare"] and not t["new"] and t["net"][3] == 352)
+        real = dash.find_sat_passes
+        dash.find_sat_passes = lambda tle, obs, a, b, h: [(time.time() + 3600, time.time() + 4200, 50)]
+        try:
+            self.assertEqual(len(dash.compute_passes(6, 0)), 1)
+            self.assertEqual(dash.compute_passes(6, 0, skip_rare=True), [])
+        finally:
+            dash.find_sat_passes = real
+
+    def test_refusals_remembered(self):
+        dash.remember_refusals(2009, [("JAMbeacon0000000000000", "No permission to schedule observations on station: 2009"),
+                                      ("LILAPRS000000000000000", "overlaps another observation")])
+        self.assertEqual(dash.refused_set(2009), {"JAMbeacon0000000000000"})   # only the lasting kind
+        self.assertEqual(dash.refused_set(1920), set())
+        self.stats = {}
+        _, sats = dash.candidates()
+        self.assertTrue(sats[100470]["tx"][0].get("refused"))
 
     def test_gr_transmitter_choice(self):
         txs = [{"uuid": "CW", "gr": False, "fv": False}, {"uuid": "GFSK", "gr": True, "fv": False}]
@@ -857,3 +888,38 @@ class Grader(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WiFi(unittest.TestCase):
+    """Wi-Fi signal in Station health: read from /proc and `iw`, never needs a scan."""
+    def fake(self, route, wireless, iw):
+        real_open, real_run = open, dash.run
+        files = {"/proc/net/route": route, "/proc/net/wireless": wireless}
+        def fopen(p, *a, **k):
+            return io.StringIO(files[p]) if p in files else real_open(p, *a, **k)
+        dash.open = fopen
+        dash.run = lambda cmd, timeout=10: iw if cmd[:2] == ["iw", "dev"] else ""
+        self.addCleanup(lambda: (delattr(dash, "open"), setattr(dash, "run", real_run)))
+
+    ROUTE_W = "Iface\tDestination\tGateway\nwlan0\t00000000\t0100A8C0\nwlan0\t0000A8C0\t00000000\n"
+    WIRELESS = ("Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise |  nwid  crypt\n"
+                " wlan0: 0000   63.  -47.  -256        0      0      0      0     36        0\n")
+
+    def test_wifi_reading(self):
+        self.fake(self.ROUTE_W, self.WIRELESS, "Connected to 60:83:e7:f0:c2:73 (on wlan0)\n\tSSID: x\n\tfreq: 2422.0\n\tsignal: -47 dBm\n")
+        w = dash.wifi_now()
+        self.assertEqual((w["iface"], w["ok"], w["dbm"], w["band"]), ("wlan0", True, -47, "2.4 GHz"))
+
+    def test_five_ghz_and_iw_signal(self):
+        self.fake(self.ROUTE_W, self.WIRELESS.replace("-47.", "0."), "Connected to x\n\tfreq: 5805\n\tsignal: -78 dBm\n")
+        w = dash.wifi_now()
+        self.assertEqual((w["dbm"], w["band"]), (-78, "5 GHz"))
+
+    def test_not_connected(self):
+        self.fake("Iface\tDestination\n", self.WIRELESS, "Not connected.\n")
+        w = dash.wifi_now()
+        self.assertEqual((w["ok"], w["dbm"]), (False, None))
+
+    def test_wired(self):
+        self.fake("Iface\tDestination\tGateway\neth0\t00000000\t0100A8C0\n", "", "")
+        self.assertEqual(dash.wifi_now(), {"wired": "eth0"})
