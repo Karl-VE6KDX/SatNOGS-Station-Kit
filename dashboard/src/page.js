@@ -47,6 +47,19 @@ function render() {
   if (h.disk_free_gb != null) sys.push(`Disk <span class="${h.disk_free_gb < 2 ? 'bad' : h.disk_free_gb < 5 ? 'warn' : ''}">${h.disk_free_gb} GB free</span>`);
   if (h.uptime_s != null) sys.push('Up ' + Math.floor(h.uptime_s / 86400) + ' d ' + Math.floor(h.uptime_s % 86400 / 3600) + ' h');
   if (sys.length) rows.push(['System', sys.join(dot)]);
+  const w = h.wifi;                                  // Wi-Fi signal (or Wired)
+  if (w && w.wired) rows.push(['Network', 'Wired <span class="sub">(' + esc(w.wired) + ')</span>']);
+  else if (w) {
+    const q = v => v == null ? '' : v >= -60 ? 'ok' : v >= -70 ? 'warn' : 'bad', word = v => v >= -60 ? 'good' : v >= -70 ? 'fair' : 'weak';
+    const wl = [];
+    if (!w.ok) wl.push('<span class="bad">not connected</span>');
+    else if (w.dbm != null) wl.push(`<span class="${q(w.dbm)}" title="Signal at the Pi: better than −60 dBm is good, −60 to −70 fair, below −70 weak">${w.dbm} dBm</span> <span class="sub">(${word(w.dbm)})</span>`);
+    if (w.band) wl.push(esc(w.band));
+    if (w.weakest != null && w.weakest < (w.dbm == null ? 0 : w.dbm) - 3) wl.push(`weakest today <span class="${q(w.weakest)}">${w.weakest}</span>`);
+    if (w.drops != null) wl.push(w.drops ? `<span class="${w.drops > 2 ? 'bad' : 'warn'}">${w.drops} drop${w.drops > 1 ? 's' : ''} in 24 h</span>` + (w.last_drop ? ` <span class="sub">(last ${esc(fmtT(w.last_drop * 1000))})</span>` : '') : 'no drops in 24 h');
+    if (w.aos && w.aos.dbm != null) wl.push(`at last AOS <span class="${q(w.aos.dbm)}" title="${esc(w.aos.sat || '')}, ${esc(fmtT(w.aos.t * 1000))}">${w.aos.dbm}</span>`);
+    rows.push(['Wi-Fi', wl.join(dot)]);
+  }
   const img = (h.containers || []).find(c => c.name === 'satnogs_satnogs-client');
   const S = (data.versions || {}).satnogs || {};
   const cli = [];
@@ -930,7 +943,7 @@ async function openSched() {
     ? '<b>GR</b> ticked: passes use the transmitter gr-satellites ' + esc(SS.gr_version) + ' decodes (marked GR), so extra frames go to SatNOGS. Only satellites gr-satellites knows can be ticked.'
     : '<b>GR</b> ticks are greyed out: switch on <b>Decode with gr-satellites</b> in Settings to use them on this station. On other people\'s stations they still pick the gr-satellites frequency.';
   if (!PLdirty) { PL = JSON.parse(JSON.stringify(SS.cfg.priorities || [])); drawPL(); }
-  if (document.activeElement !== $('s_minel')) { $('s_auto').checked = !!SS.cfg.auto; $('s_hours').value = String(SS.cfg.hours); $('s_minel').value = SS.cfg.min_el; }
+  if (document.activeElement !== $('s_minel')) { $('s_auto').checked = !!SS.cfg.auto; $('s_rare').checked = SS.cfg.skip_rare !== false; $('s_hours').value = String(SS.cfg.hours); $('s_minel').value = SS.cfg.min_el; }
   $('s_autostate').textContent = SS.cfg.auto
     ? (SS.last_auto ? 'Last automatic run ' + new Date(SS.last_auto * 1000).toLocaleTimeString() + '. ' : '') + (SS.next_auto ? 'Next about ' + new Date(SS.next_auto * 1000).toLocaleTimeString() + '.' : 'First run in a minute or two.')
     : 'Automatic scheduling is off.';
@@ -956,9 +969,9 @@ function drawFound() {
     if (d === lastDay) return ''; lastDay = d; return `<tr class="day"><td colspan="8">${esc(d)}</td></tr>`; };
   $('f_rows').innerHTML = F.length ? F.map((p, i) => dayRow(p) + `<tr${p.conflict ? ' class="dim"' : ''}>
     <td><input type="checkbox" data-i="${i}" ${p.conflict ? 'disabled' : ''} ${p.preselect && !p.conflict ? 'checked' : ''}></td>
-    <td class="t">${esc(hm(p.start))}&ndash;${esc(hm(p.end))}</td><td><span id="kb_${i}">${kindBadge(p.tx.find(t => t.uuid === p.pick))}</span><b>${esc(p.name)}</b><span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
+    <td class="t">${esc(hm(p.start))}&ndash;${esc(hm(p.end))}</td><td><span id="kb_${i}">${kindBadge(p.tx.find(t => t.uuid === p.pick))}</span><b>${esc(p.name)}</b>${hereRec(p)}<span class="gr" id="gr_${i}" title="gr-satellites decodes this transmitter on this station: extra frames go to SatNOGS" ${grBadge(p, p.pick) ? '' : 'hidden'}>GR</span><div class="clashnote" id="cl_${i}"></div></td>
     <td class="${p.max_el >= 35 ? 'hi' : ''}">${esc(p.max_el)}°</td><td class="t">${esc(p.mins)} min</td>
-    <td><select data-tx="${i}" class="txs">${p.tx.map(t => `<option value="${esc(t.uuid)}" data-full="${esc(txLabel(t))}" data-short="${esc(txShort(t))}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txShort(t))}</option>`).join('')}</select></td>
+    <td><select data-tx="${i}" class="txs">${p.tx.map(t => `<option value="${esc(t.uuid)}" data-full="${esc(txLabel(t))}" data-short="${esc(txShort(t))}" ${t.uuid === p.pick ? 'selected' : ''}>${esc(txShort(t))}</option>`).join('')}</select><div class="txh" id="th_${i}">${txHealth(p.tx.find(t => t.uuid === p.pick), p)}</div></td>
     <td>${p.prio ? esc(p.prio) : ''}</td>
     <td>${p.scheduled ? '<span class="ok">scheduled</span> ' : p.conflict ? (!FS && p.clash && p.clash.length ? clashCell(p) : `<span class="sub">${FS ? 'already taken on that station' : 'overlaps a scheduled pass'}</span> `) : ''}<button type="button" class="mini" data-star="${i}" title="Add this satellite to the priority list">+ priority</button></td></tr>`).join('')
     : '<tr><td colspan="8" class="empty">No passes found. Try more hours or a lower elevation.</td></tr>';
@@ -995,12 +1008,12 @@ function markClashes() {
 $('f_txallsel').addEventListener('change', e => {
   const v = e.target.value; if (!v) return;
   (SS.found || []).forEach((p, i) => { p.pick = v; const sel = document.querySelector(`[data-tx="${i}"]`);
-    if (sel) { sel.value = v; txFull(sel, false); const g = $('gr_' + i); if (g) g.hidden = !grBadge(p, v); const kb = $('kb_' + i); if (kb) kb.innerHTML = kindBadge(p.tx.find(t => t.uuid === v)); } });
+    if (sel) { sel.value = v; txFull(sel, false); const g = $('gr_' + i); if (g) g.hidden = !grBadge(p, v); const kb = $('kb_' + i); if (kb) kb.innerHTML = kindBadge(p.tx.find(t => t.uuid === v)); const th = $('th_' + i); if (th) th.innerHTML = txHealth(p.tx.find(t => t.uuid === v), p); } });
   const m = e.target.querySelector('option[value=""]'); if (m) m.remove();
 });
 $('f_rows').addEventListener('focusin', e => { if (e.target.classList.contains('txs')) txFull(e.target, true); });
 $('f_rows').addEventListener('focusout', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); });
-$('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; SS.found[i].pick = e.target.value; $('kb_' + i).innerHTML = kindBadge(SS.found[i].tx.find(t => t.uuid === e.target.value)); $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value);
+$('f_rows').addEventListener('change', e => { if (e.target.classList.contains('txs')) txFull(e.target, false); if (e.target.dataset.tx !== undefined) { const i = +e.target.dataset.tx; SS.found[i].pick = e.target.value; $('kb_' + i).innerHTML = kindBadge(SS.found[i].tx.find(t => t.uuid === e.target.value)); $('th_' + i).innerHTML = txHealth(SS.found[i].tx.find(t => t.uuid === e.target.value), SS.found[i]); $('gr_' + i).hidden = !grBadge(SS.found[i], e.target.value);
     const ps = new Set(SS.found.map(p => p.pick)); if ($('f_txall').hidden === false) { if (ps.size === 1) $('f_txallsel').value = e.target.value; else if (!$('f_txallsel').querySelector('option[value=""]')) { $('f_txallsel').insertAdjacentHTML('afterbegin', '<option value="">(mixed)</option>'); $('f_txallsel').value = ''; } else $('f_txallsel').value = ''; } }
   if (e.target.dataset.i !== undefined) { const c = markClashes(); $('f_smsg').className = c ? 'bad' : 'sub'; $('f_smsg').textContent = c ? 'Passes marked in red overlap or are less than a minute apart: untick one of each pair.' : ''; } });
 // what's in the way on your own station, with Delete (as the station owner can on the SatNOGS site)
@@ -1066,12 +1079,30 @@ $('f_st').addEventListener('change', () => { $('f_sres').hidden = true; });
 drawTags();
 // Type: SSTV, APRS/digipeaters, voice, data, CW (from SatNOGS DB modes and descriptions); remembered per browser
 const KINDS = {sstv: 'SSTV', digi: 'APRS/DIGI', voice: 'VOICE', data: 'DATA', cw: 'CW'};
+// how often a transmitter is heard: SatNOGS's Good / not graded / Bad counts, plus this station's own record
+function txHealth(t, p) {
+  if (!t) return '';
+  const out = [];
+  if (t.refused) out.push('<span class="bad small" title="SatNOGS refused permission for this transmitter on this station before (remembered for 30 days)">refused here before</span>');
+  const n = t.net;
+  if (n && n[3]) {
+    const tot = n[0] + n[1] + n[2] || 1, g = 100 * n[0] / tot, u = 100 * n[2] / tot, b = 100 - g - u;
+    const pct = n[0] + n[1] ? Math.round(100 * n[0] / (n[0] + n[1])) + '% of graded passes had a signal' : 'none graded yet';
+    out.push(`<span class="txbar" title="Across SatNOGS: ${n[0]} Good · ${n[2]} not graded · ${n[1]} Bad of ${n[3]} observations (${pct})"><i class="g" style="width:${g.toFixed(1)}%"></i><i class="u" style="width:${u.toFixed(1)}%"></i><i class="b" style="width:${b.toFixed(1)}%"></i></span>`);
+  }
+  if (t.new) out.push('<span class="sub small" title="Fewer than 20 observations on SatNOGS so far">new</span>');
+  else if (t.rare) out.push('<span class="warn small" title="Heard on under 10% of graded passes">rarely heard</span>');
+  return out.join(' ');
+}
+function hereRec(p) {
+  return p.here ? ` <span class="sub small" title="This station's graded passes of this satellite: with a signal / graded">here ${p.here[0]}/${p.here[1]}</span>` : '';
+}
 const kindBadge = t => t && t.kind ? `<span class="kind k-${esc(t.kind)}" title="Transmitter type">${esc(KINDS[t.kind] || t.kind)}</span>` : '';
 try { const k = localStorage.getItem('dash_kind'); if (k !== null) $('f_kind').value = k; } catch (e) {}
 $('f_kind').addEventListener('change', () => { try { localStorage.setItem('dash_kind', $('f_kind').value); } catch (e) {} drawTags(); });
 $('f_go').addEventListener('click', async () => {
   $('f_msg').className = 'sub'; $('f_msg').textContent = 'Starting…';
-  const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad), kind: $('f_kind').value});
+  const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad), kind: $('f_kind').value, skip_rare: $('f_rare').checked});
   if (r.status === 401) return openSched();
   if (!r.ok) { $('f_msg').className = 'bad'; $('f_msg').textContent = r.j.error || 'Failed'; return; }
   setTimeout(openSched, 800);
@@ -1092,7 +1123,7 @@ $('f_sched').addEventListener('click', async () => {
   if (r.ok) { SS.found.forEach((p, i) => { if (picks.some(x => x.start === p.start && x.norad === p.norad)) { p.conflict = true; p.scheduled = true; p.preselect = false; } }); drawFound(); load(); if (FS) loadOthers(); }
 });
 $('s_saveauto').addEventListener('click', async () => {
-  const r = await post('/api/sched/config', {auto: $('s_auto').checked, hours: +$('s_hours').value, min_el: +$('s_minel').value || 0});
+  const r = await post('/api/sched/config', {auto: $('s_auto').checked, hours: +$('s_hours').value, min_el: +$('s_minel').value || 0, skip_rare: $('s_rare').checked});
   $('s_automsg').className = r.ok ? 'ok' : 'bad'; $('s_automsg').textContent = r.ok ? 'Saved.' : (r.j.error || 'Failed');
   if (r.ok && $('s_auto').checked && !PL.length) $('s_automsg').textContent = 'Saved. Add satellites to the priority list so it has something to schedule.';
   openSched();
@@ -1253,20 +1284,77 @@ function lvFootprint(lat, lon, altkm, minEl) {
   return pts;
 }
 const LV_STILL = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : {matches: false};
-function lvLink(g, x1, y1, x2, y2, C) {   // the downlink: from the satellite (x1,y1) down to the station (x2,y2)
-  const t = LV_STILL.matches ? 0 : performance.now() / 1000;
+// the downlink, from the satellite (x1,y1) to the station (x2,y2), drawn as what the transmitter sends:
+// 0s and 1s for data, Morse (the satellite's name) for CW, bits of picture for SSTV, sound waves for voice
+const LV_MORSE = {A: '.-', B: '-...', C: '-.-.', D: '-..', E: '.', F: '..-.', G: '--.', H: '....', I: '..', J: '.---', K: '-.-', L: '.-..', M: '--',
+  N: '-.', O: '---', P: '.--.', Q: '--.-', R: '.-.', S: '...', T: '-', U: '..-', V: '...-', W: '.--', X: '-..-', Y: '-.--', Z: '--..',
+  0: '-----', 1: '.----', 2: '..---', 3: '...--', 4: '....-', 5: '.....', 6: '-....', 7: '--...', 8: '---..', 9: '----.'};
+function lvKind(d) {
+  const m = String(d.mode || ''), tx = String(d.tx || '');
+  if (/sstv/i.test(m + ' ' + tx)) return 'sstv';
+  if (/^cw/i.test(m) || /\bcw\b|beacon.*cw/i.test(m)) return 'cw';
+  if (/aprs|digi|afsk|packet|ax\.?25|bps|fsk|psk|msk|lora|tlm|telemetry/i.test(m + ' ' + tx)) return 'data';
+  if (/^(fm|nfm|am|ssb|usb|lsb)\b/i.test(m)) return 'voice';
+  return 'data';
+}
+function lvMorseSeq(name) {
+  if (LV.morseFor === name) return LV.morse;
+  const seq = [];
+  for (const ch of String(name || 'CQ').toUpperCase()) {
+    const c = LV_MORSE[ch];
+    if (c) { for (const e of c) seq.push(e); seq.push(' '); }
+  }
+  seq.push(' ', ' ');
+  LV.morseFor = name; LV.morse = seq;
+  return seq;
+}
+function lvHash(n) { n = Math.imul(n ^ 0x5bd1e995, 0x27d4eb2d); n ^= n >>> 15; return (n >>> 0) / 4294967296; }
+function lvLink(g, x1, y1, x2, y2, C, d) {
+  const still = LV_STILL.matches, t = still ? 0 : performance.now() / 1000;
+  const L = Math.hypot(x2 - x1, y2 - y1), ang = Math.atan2(y2 - y1, x2 - x1);
   g.save();
   g.strokeStyle = C.acc; g.lineWidth = 2; g.globalAlpha = .25;
   g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
-  g.globalAlpha = .9; g.setLineDash([6, 8]); g.lineDashOffset = -(t * 28) % 14;
-  g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
-  g.setLineDash([]);
-  if (!LV_STILL.matches) {
-    for (let k = 0; k < 3; k++) {                 // three packets on their way down
-      const f = ((t * 0.6) + k / 3) % 1, x = x1 + (x2 - x1) * f, y = y1 + (y2 - y1) * f;
-      g.globalAlpha = Math.sin(Math.PI * f); g.fillStyle = C.warn;
-      g.beginPath(); g.arc(x, y, 3.2, 0, 2 * Math.PI); g.fill();
+  const kind = d ? lvKind(d) : 'data', gap = kind === 'cw' ? 7 : kind === 'sstv' ? 8 : 10, speed = 22;
+  const n = Math.floor(L / gap);
+  if (n < 3) {                                                     // too short for symbols: the old packets
+    for (let k = 0; k < 2; k++) {
+      const f = ((t * 0.6) + k / 2) % 1;
+      g.globalAlpha = still ? .9 : Math.sin(Math.PI * f); g.fillStyle = C.warn;
+      g.beginPath(); g.arc(x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, 2.6, 0, 2 * Math.PI); g.fill();
     }
+    g.restore(); return;
+  }
+  const shift = t * speed, base = Math.floor(shift / gap), off = shift - base * gap;
+  const flip = Math.abs(ang) > Math.PI / 2, rot = flip ? ang + Math.PI : ang;   // keep digits the right way up
+  const seq = kind === 'cw' ? lvMorseSeq(d && d.sat) : null;
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineJoin = 'round';
+  for (let k = 0; k <= n; k++) {
+    const s = k * gap + off;                                       // distance from the satellite
+    if (s < 4 || s > L - 6) continue;
+    const slot = k - base, x = x1 + Math.cos(ang) * s, y = y1 + Math.sin(ang) * s;
+    g.globalAlpha = Math.min(1, 1.6 * Math.sin(Math.PI * s / L));
+    g.save(); g.translate(x, y); g.rotate(rot);
+    if (kind === 'data') {
+      g.font = '700 9px ui-monospace, Menlo, Consolas, monospace';
+      const ch = lvHash(slot) < .5 ? '0' : '1';
+      g.strokeStyle = C.card; g.lineWidth = 2.5; g.strokeText(ch, 0, 0); g.fillStyle = C.warn; g.fillText(ch, 0, 0);
+    } else if (kind === 'cw') {
+      const e = seq[(((-slot) % seq.length) + seq.length) % seq.length];   // sent in order, first letter first
+      g.fillStyle = C.warn; g.strokeStyle = C.card; g.lineWidth = 1.5;
+      if (e === '.') { g.beginPath(); g.arc(0, 0, 1.8, 0, 2 * Math.PI); g.stroke(); g.fill(); }
+      else if (e === '-') { g.beginPath(); g.rect(-3, -1.3, 6, 2.6); g.stroke(); g.fill(); }
+    } else if (kind === 'sstv') {
+      const h = lvHash(slot), hues = [205, 190, 140, 45, 25, 280];
+      g.fillStyle = `hsl(${hues[Math.floor(h * hues.length)]} 75% ${50 + lvHash(slot + 7) * 15}%)`;
+      g.strokeStyle = C.card; g.lineWidth = 1; g.beginPath(); g.rect(-2.6, -2.6, 5.2, 5.2); g.stroke(); g.fill();
+    } else {                                                       // voice: a little sound wave across the line
+      g.strokeStyle = C.warn; g.lineWidth = 1.4; g.beginPath();
+      const a = 1.5 + 2 * lvHash(slot);
+      for (let u = -3.5; u <= 3.5; u += .5) { const v = Math.sin(u * 1.8) * a; u === -3.5 ? g.moveTo(v, u) : g.lineTo(v, u); }
+      g.stroke();
+    }
+    g.restore();
   }
   g.restore();
 }
@@ -1389,7 +1477,7 @@ function lvGlobe(d, pos, live) {
     g.setLineDash([]); g.globalAlpha = 1;
   }
   const [sx, sy] = P(lat0, lon0);                                       // the station
-  if (pos && live) { const [x, y] = P(pos[1], pos[2]); lvLink(g, x, y, sx, sy, C); }
+  if (pos && live) { const [x, y] = P(pos[1], pos[2]); lvLink(g, x, y, sx, sy, C, d); }
   lvHouse(g, sx, sy, C);
   if (pos) { const [x, y, v] = P(pos[1], pos[2]); lvSat(g, x, y, C, 30, !v); }
   g.restore();
@@ -1424,7 +1512,7 @@ function lvSky(d, cur, t) {
     if (sat && Math.hypot(sat[0] - lx, sat[1] - y) < 22) return;      // the satellite is sitting on it: leave it out for now
     g.fillText(s, lx, y); });
   const live = cur && t >= a[0] && t <= b[0];
-  if (live) { const [x, y] = P(cur[1], cur[2]); lvLink(g, x, y, cx, cy, C); }
+  if (live) { const [x, y] = P(cur[1], cur[2]); lvLink(g, x, y, cx, cy, C, d); }
   lvHouse(g, cx, cy, C);                                                 // you, looking up
   if (live) { const [x, y] = P(cur[1], cur[2]); lvSat(g, x, y, C, 26, false); }
 }
@@ -1484,3 +1572,6 @@ function lvAutoOpen() {
 }
 setInterval(() => { lvAutoOpen(); if (!$('dash').hidden && !document.hidden && $('f_live').open) lvTick(); }, 1000);
 setInterval(lvLoad, 30000);
+// remember the "Hide transmitters that rarely have a signal" choice in this browser
+try { if (localStorage.getItem('f_rare') === '0') $('f_rare').checked = false; } catch (e) {}
+$('f_rare').addEventListener('change', () => { try { localStorage.setItem('f_rare', $('f_rare').checked ? '1' : '0'); } catch (e) {} });

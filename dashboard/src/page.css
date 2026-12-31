@@ -93,6 +93,9 @@ header{position:sticky;top:0;z-index:30;background:var(--bg);transition:padding 
 body.scrolled header{padding-top:8px;padding-bottom:8px;border-bottom:1px solid var(--line);box-shadow:0 4px 14px rgba(0,0,0,.18)}
 body.scrolled h1{font-size:18px}body.scrolled #upd{display:none}
 @media (max-width:640px){body.scrolled header>:not(nav){display:none}body.scrolled header{padding:6px 12px}}
+.txh{margin-top:3px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-height:6px}
+.txbar{display:inline-flex;width:70px;height:6px;border-radius:3px;overflow:hidden;background:var(--line)}.txbar i{display:block;height:100%}
+.txbar .g{background:var(--ok)}.txbar .u{background:var(--warn)}.txbar .b{background:var(--bad)}
 .live{display:grid;grid-template-columns:minmax(0,440px) minmax(0,360px) minmax(260px,1fr);gap:24px;align-items:center;margin-top:10px}
 .live canvas{width:100%;height:auto;aspect-ratio:1}
 .livestats{min-width:0}

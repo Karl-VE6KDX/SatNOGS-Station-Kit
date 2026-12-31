@@ -27,7 +27,7 @@ import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, u
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.44.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.45.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -207,6 +207,7 @@ def health():
         if len(p) == 3:
             cont.append({"name": p[0], "status": p[1], "image": p[2]})
     h["containers"] = cont
+    h["wifi"] = wifi_report()
     raw = run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.ExitCode}}|{{.State.Error}}",
                "satnogs_satnogs-client"]).strip()
     st, _, err = raw.partition("|")
@@ -218,6 +219,137 @@ def health():
     except (OSError, ValueError, NameError):
         pass
     return h
+
+
+# ---------- Wi-Fi signal (2026.45.0) ----------
+# The driver keeps the signal level in /proc/net/wireless; `iw` adds the frequency. Sampled once a minute
+# for the weakest reading of the day; drops come from wpa_supplicant's log (or the samples if there's no log).
+WIFI_FILE = STATE + "/wifi.json"
+wifi = {"samples": [], "drops": [], "drops_at": 0, "aos": None, "aos_id": None, "saved": 0, "prev_ok": None}
+
+
+def default_iface():
+    try:
+        for line in open("/proc/net/route").read().splitlines()[1:]:
+            p = line.split()
+            if len(p) > 2 and p[1] == "00000000":
+                return p[0]
+    except OSError:
+        pass
+    return None
+
+
+def wifi_now():
+    """Wi-Fi link in use: {iface, ok, dbm, freq, band}; {'wired': iface} on Ethernet; None with no Wi-Fi."""
+    dev = default_iface()
+    if dev and not dev.startswith("wl"):
+        return {"wired": dev} if dev.startswith(("eth", "en")) else None
+    name, level = None, None
+    try:
+        for line in open("/proc/net/wireless").read().splitlines()[2:]:
+            nm, _, rest = line.partition(":")
+            nm = nm.strip()
+            if dev and nm != dev:
+                continue
+            f = rest.split()
+            name = nm
+            try:
+                level = float(f[2].rstrip("."))
+            except (IndexError, ValueError):
+                level = None
+            break
+    except OSError:
+        pass
+    name = name or dev
+    if not name:
+        return None
+    out = {"iface": name, "ok": bool(dev), "dbm": None}
+    if level:
+        out["dbm"] = int(level if level < 0 else level - 256)   # some drivers count it unsigned
+    link = run(["iw", "dev", name, "link"], timeout=5)
+    if "Not connected" in link:
+        out["ok"], out["dbm"] = False, None
+    m = re.search(r"freq:\s*([\d.]+)", link)
+    if m:
+        f = float(m.group(1))
+        out["freq"] = int(f)
+        out["band"] = "2.4 GHz" if f < 3000 else "5 GHz" if f < 5925 else "6 GHz"
+    m = re.search(r"signal:\s*(-?\d+)", link)
+    if m and out["dbm"] is None and out["ok"]:
+        out["dbm"] = int(m.group(1))
+    return out
+
+
+def wifi_drops():
+    """Times of Wi-Fi disconnects in the last 24 h from wpa_supplicant's log, or None if there's no log."""
+    out = run(["journalctl", "-q", "--no-pager", "-o", "short-unix", "--since", "-24h", "-t", "wpa_supplicant"], timeout=20)
+    if not out:
+        return None
+    ts = []
+    for line in out.splitlines():
+        if "CTRL-EVENT-DISCONNECTED" in line:
+            try:
+                ts.append(int(float(line.split()[0])))
+            except (ValueError, IndexError):
+                pass
+    return ts
+
+
+def wifi_tick():
+    now = time.time()
+    w = wifi_now()
+    if not w or "iface" not in w:
+        return
+    with lock:
+        wifi["samples"] = [x for x in wifi["samples"] if x[0] > now - 86400] + [[int(now), w["dbm"] if w["ok"] else None]]
+        if wifi["prev_ok"] and not w["ok"]:
+            wifi.setdefault("seen_drops", []).append(int(now))
+        wifi["prev_ok"] = w["ok"]
+        ups = list(pass_check.get("ups") or [])
+    for p in ups:                                             # the signal as a pass starts (AOS)
+        a = iso_s(p.get("start") or "")
+        if a and 0 <= now - a < 120 and wifi["aos_id"] != p.get("id"):
+            wifi["aos"], wifi["aos_id"] = {"t": int(a), "dbm": w["dbm"] if w["ok"] else None, "sat": p.get("sat")}, p.get("id")
+    if now - wifi["drops_at"] > 600:
+        d = wifi_drops()
+        wifi["drops"] = d if d is not None else [t for t in wifi.get("seen_drops", []) if t > now - 86400]
+        wifi["drops_at"] = now
+    if now - wifi["saved"] > 600:
+        wifi["saved"] = now
+        try:
+            tmp = WIFI_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({k: wifi[k] for k in ("samples", "aos", "aos_id")}, f)
+            os.replace(tmp, WIFI_FILE)
+        except OSError:
+            pass
+
+
+def wifi_loop():
+    try:
+        d = json.load(open(WIFI_FILE))
+        wifi.update({k: d[k] for k in ("samples", "aos", "aos_id") if k in d})
+    except (OSError, ValueError):
+        pass
+    while True:
+        try:
+            wifi_tick()
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+def wifi_report():
+    w = wifi_now()
+    if not w or "wired" in w:
+        return w
+    now = time.time()
+    with lock:
+        day = [x[1] for x in wifi["samples"] if x[0] > now - 86400 and x[1] is not None]
+        drops = [t for t in wifi["drops"] if t > now - 86400]
+        aos = wifi["aos"] if wifi["aos"] and wifi["aos"]["t"] > now - 86400 else None
+    w.update(weakest=min(day) if len(day) >= 10 else None, drops=len(drops), last_drop=max(drops) if drops else None, aos=aos)
+    return w
 
 
 # ---------- SatNOGS Network ----------
@@ -1267,7 +1399,7 @@ sched_cfg_lock = threading.Lock()
 
 
 def sched_cfg():
-    d = {"auto": False, "hours": 2, "min_el": 20, "priorities": [], "favs": [], "guard_find": None}
+    d = {"auto": False, "hours": 2, "min_el": 20, "priorities": [], "favs": [], "guard_find": None, "skip_rare": True}
     try:
         d.update(json.load(open(SCHED_FILE)))
     except Exception:
@@ -1436,6 +1568,90 @@ TX_KINDS = ("sstv", "digi", "voice", "data", "cw")
 LIGHT_KINDS = ("sstv", "digi")          # few satellites: searched like a handful of picked ones
 
 
+# ---------- how often each transmitter is heard (2026.45.0) ----------
+# SatNOGS Network keeps Good / Bad / not-yet-graded counts for every transmitter over its whole life
+# (the bar on its scheduling page): one download of about 1 MB for all of them, refreshed daily.
+# This station's own graded passes (the kit's grader) count for more where there are enough of them.
+TXSTATS_FILE = STATE + "/net-txstats.json"
+DEAD_RATE, MIN_VETTED, MIN_HERE = 0.10, 20, 3
+
+
+def tx_stats():
+    """{transmitter uuid: [good, bad, unknown, total]}; {} if SatNOGS can't be reached and nothing is saved."""
+    try:
+        if time.time() - os.path.getmtime(TXSTATS_FILE) < 86400:
+            return json.load(open(TXSTATS_FILE))
+    except (OSError, ValueError):
+        pass
+    try:
+        st, data = http_json(NET + "/transmitters/?format=json", timeout=120)
+        if st == 200 and isinstance(data, list):
+            out = {}
+            for x in data:
+                c = x.get("stats") or {}
+                if x.get("uuid"):
+                    out[x["uuid"]] = [int(c.get("good_count") or 0), int(c.get("bad_count") or 0),
+                                      int(c.get("unknown_count") or 0), int(c.get("total_count") or 0)]
+            os.makedirs(STATE, exist_ok=True)
+            json.dump(out, open(TXSTATS_FILE + ".tmp", "w"))
+            os.replace(TXSTATS_FILE + ".tmp", TXSTATS_FILE)
+            return out
+    except Exception:
+        pass
+    try:
+        return json.load(open(TXSTATS_FILE))           # an old copy is better than nothing
+    except (OSError, ValueError):
+        return {}
+
+
+def own_record():
+    """{norad: [passes with a signal, passes graded]} from this station's grader (last 500 grades)."""
+    out = {}
+    for g in read_grades(500) or []:
+        n = (obs_cache.get(str(g.get("obs_id"))) or {}).get("norad_cat_id")
+        v = g.get("verdict")
+        if not n or v not in ("signal", "possible", "no_signal"):
+            continue
+        r = out.setdefault(n, [0, 0])
+        r[0] += v == "signal"
+        r[1] += 1
+    return out
+
+
+def rarely_heard(net, here):
+    """True when a transmitter is very seldom heard: by this station's own record if it has tried the
+    satellite at least MIN_HERE times, else by SatNOGS's graded observations (at least MIN_VETTED)."""
+    if here and here[1] >= MIN_HERE:
+        return here[0] / here[1] < DEAD_RATE
+    if net and net[0] + net[1] >= MIN_VETTED:
+        return net[0] / (net[0] + net[1]) < DEAD_RATE
+    return False
+
+
+def refused_set(sid):
+    """Transmitters SatNOGS refused permission for on station sid (remembered 30 days)."""
+    now, out = time.time(), set()
+    for k, t in (sched_cfg().get("refused") or {}).items():
+        st, _, uuid = k.partition("|")
+        if st == str(sid) and now - t < 30 * 86400:
+            out.add(uuid)
+    return out
+
+
+def remember_refusals(sid, pairs):
+    """pairs: [(transmitter uuid, SatNOGS's reason)]. Only refusals that will happen again are kept."""
+    keep = [u for u, why in pairs if re.search(r"permission", str(why), re.I)]
+    if not keep:
+        return
+    with sched_cfg_lock:
+        c = sched_cfg()
+        r = {k: t for k, t in (c.get("refused") or {}).items() if time.time() - t < 30 * 86400}
+        for u in keep:
+            r["%s|%s" % (sid, u)] = int(time.time())
+        c["refused"] = r
+        save_sched_cfg(c)
+
+
 def tx_kind(t):
     d, m = str(t.get("desc") or t.get("description") or "").lower(), str(t.get("mode") or "").upper()
     if m == "SSTV" or re.search(r"sstv|robot ?(36|72)|\bpd ?(50|90|120|160|180|240)\b|martin|scottie", d):
@@ -1461,6 +1677,8 @@ def candidates(meta=None):
         if t.get("norad_cat_id") and t.get("tle1") and t.get("tle2"):
             tles[t["norad_cat_id"]] = t
     sats = {}
+    stats, here = tx_stats(), ({} if other else own_record())
+    refused = refused_set(meta.get("id") if other else station_id())
     for x in db_cached("transmitters", "/transmitters/?format=json"):
         f, n = x.get("downlink_low"), x.get("norad_cat_id")
         if (not f or n not in tles or not x.get("alive") or x.get("status") != "active"
@@ -1477,7 +1695,17 @@ def candidates(meta=None):
         s["tx"].append({"uuid": x["uuid"], "desc": ("frequency violator · " if fv else "") + (x.get("description") or ""),
                         "mode": x.get("mode") or "", "freq": round(f / 1e6, 3), "fv": fv,
                         "gr": gr_tx_ok(n, f / 1e6, x.get("mode"))})
-        s["tx"][-1]["kind"] = tx_kind(x)
+        t = s["tx"][-1]
+        t["kind"] = tx_kind(x)
+        net = stats.get(x["uuid"])
+        if net:
+            t["net"] = net
+        t["new"] = not net or net[3] < MIN_VETTED
+        t["rare"] = rarely_heard(net, here.get(n))
+        if x["uuid"] in refused:
+            t["refused"] = True
+        if here.get(n):
+            s["here"] = here[n]
     return meta, sats
 
 
@@ -1587,10 +1815,17 @@ def obs_brief(o):
 NET_AHEAD = 48 * 3600
 
 
-def compute_passes(hours, min_el, norads=None, target=None, kind=None):
+def compute_passes(hours, min_el, norads=None, target=None, kind=None, skip_rare=False):
     """Passes for this station, or for another station `target` (a green_stations() entry).
-    With `kind`, only satellites with a transmitter of that type (see tx_kind)."""
+    With `kind`, only satellites with a transmitter of that type (see tx_kind). With skip_rare,
+    transmitters that are rarely heard or that SatNOGS refused on that station are left out
+    (and satellites left with none)."""
     meta, sats = candidates(target)
+    if skip_rare:
+        for n in list(sats):
+            sats[n]["tx"] = [t for t in sats[n]["tx"] if not t.get("rare") and not t.get("refused")]
+            if not sats[n]["tx"]:
+                del sats[n]
     if norads is not None:
         sats = {n: s for n, s in sats.items() if n in norads}
     if kind:
@@ -1614,6 +1849,8 @@ def compute_passes(hours, min_el, norads=None, target=None, kind=None):
             hits = [info for s0, e, info in busy if a < e + 60 and b > s0 - 60]
             p = {"norad": n, "name": s["name"], "tx": s["tx"], "start": iso(a), "end": iso(b),
                  "max_el": round(mx), "mins": round((b - a) / 60), "conflict": bool(hits)}
+            if s.get("here"):
+                p["here"] = s["here"]
             if hits and not target:          # own station: the page can offer to delete what's in the way
                 p["clash"] = hits[:4]
             found.append(p)
@@ -1782,6 +2019,7 @@ def schedule_obs(items, target=None):
         if it["tx"] in fv:
             attempt([it])
             time.sleep(0.3)
+    remember_refusals(sid, [(it["tx"], why) for it, why in refused])
     n = len(done)
     if n:
         if target:
@@ -1896,13 +2134,14 @@ def pretick(found, pr, limit=PRETICK_MAX):
     return chosen
 
 
-def manual_find(hours, min_el, prio_only, target=None, only=None, kind=None):
+def manual_find(hours, min_el, prio_only, target=None, only=None, kind=None, skip_rare=False):
     def job():
         cfg = sched_cfg()
         norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
         if only:
             norads = set(only) if norads is None else norads & set(only)
-        found = compute_passes(hours, min_el, norads, target, kind)
+        # satellites you picked by name are always shown, marked, so you can still choose them
+        found = compute_passes(hours, min_el, norads, target, kind, skip_rare and not only)
         pr = {p["norad"]: p for p in cfg["priorities"]}
         gr_on = gr_on_for(target)
         for p in found:
@@ -1930,7 +2169,7 @@ def auto_run():
     if not pr:
         slog("Auto: no satellites in the priority list, nothing to do.")
         return
-    found = [p for p in compute_passes(cfg["hours"], cfg["min_el"], set(pr)) if not p["conflict"]]
+    found = [p for p in compute_passes(cfg["hours"], cfg["min_el"], set(pr), skip_rare=cfg.get("skip_rare", True)) if not p["conflict"]]
     found.sort(key=lambda p: (-pr[p["norad"]]["prio"], -p["max_el"]))
     chosen = []
     for p in found:
@@ -2047,6 +2286,8 @@ def clean_cfg(body):
         c["min_el"] = max(0, min(90, int(body["min_el"])))
     if "guard_find" in body:
         c["guard_find"] = bool(body["guard_find"])
+    if "skip_rare" in body:
+        c["skip_rare"] = bool(body["skip_rare"])
     if "favs" in body:
         c["favs"] = sorted({int(x) for x in body["favs"][:100] if 0 < int(x) < 10 ** 7})
     if "priorities" in body:
@@ -4092,7 +4333,7 @@ class Handler(BaseHTTPRequestHandler):
                         target = other_station(other)
                     except Exception as e:
                         return self.send(409, {"error": str(e)[:300]})
-                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only, kind):
+                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only, kind, bool(body.get("skip_rare"))):
                     return self.send(409, {"error": "Already working on something; try again in a moment."})
                 return self.send(200, {"ok": True})
             items = []
@@ -4359,4 +4600,5 @@ if __name__ == "__main__":
         threading.Thread(target=latest_loop, daemon=True).start()
         threading.Thread(target=share_loop, daemon=True).start()
         threading.Thread(target=park_loop, daemon=True).start()
+        threading.Thread(target=wifi_loop, daemon=True).start()
         ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

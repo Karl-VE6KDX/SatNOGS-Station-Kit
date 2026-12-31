@@ -63,6 +63,7 @@
           <label>Look ahead<select id="s_hours"><option value="1">1 hour</option><option value="2">2 hours</option><option value="3">3 hours</option><option value="6">6 hours</option></select></label>
           <label>Lowest max elevation<input id="s_minel" inputmode="numeric" value="20"></label>
         </div>
+        <label class="chk"><input type="checkbox" id="s_rare" checked> Skip transmitters that rarely have a signal, or that SatNOGS refused on this station</label>
         <p class="sub small">Short look-aheads leave the later hours free for other SatNOGS users. Passes already scheduled are never overlapped. It never runs during an observation.</p>
         <button type="button" class="primary" id="s_saveauto">Save</button> <span id="s_automsg" class="sub"></span>
         <p class="sub small" id="s_autostate"></p>
@@ -88,6 +89,7 @@
         </label>
         <label>Type <small class="sub">(what the transmitter is for)</small><select id="f_kind"><option value="">All transmitters</option><option value="sstv">SSTV pictures</option><option value="digi">APRS / digipeaters</option><option value="voice">Voice repeaters (FM, linear)</option><option value="data">Telemetry / data</option><option value="cw">CW beacons</option></select></label>
         <label class="chk"><input type="checkbox" id="f_prio"> Only satellites in my priority list</label>
+        <label class="chk"><input type="checkbox" id="f_rare" checked> Hide transmitters that rarely have a signal <small class="sub">(heard on under 10% of graded passes, by this station's own record when it has one, else across SatNOGS; or refused on that station before. Satellites you pick by name are always shown.)</small></label>
         <label class="chk"><input type="checkbox" id="f_guard"> Wait while this station is recording <small id="f_guardhint"></small></label>
         <p class="sub small" id="f_hint">Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.</p>
         <button type="button" class="primary" id="f_go">Find passes</button> <span id="f_msg" class="sub"></span>
