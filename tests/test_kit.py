@@ -1083,3 +1083,179 @@ class TelemetryFixes(unittest.TestCase):
         dash.save_tlm_hidden([68635, "57172"])
         self.assertEqual(dash.tlm_hidden(), {"68635", "57172"})
         dash.save_tlm_hidden([])
+
+
+class MeteorPictures(unittest.TestCase):
+    """Meteor-M: recorder inside the container (grader file run as kit_meteor.py), SatDump on the host,
+    the dashboard's switch and the Scheduler's transmitter choice."""
+    @classmethod
+    def setUpClass(cls):
+        cls.home = os.path.join(TMP, "meteor-home")
+        os.makedirs(cls.home, exist_ok=True)
+        os.environ["KIT_METEOR_HOME"] = cls.home
+        cls.w = load("watcher_m", "grader/grade_watcher.py")
+
+    def test_sample_rate_matches_satnogs_client(self):
+        # values from satnogsclient/radio/grsat.py find_sample_rate (client 2.2)
+        for baud, script, rate in (("40000.0", "satnogs_fsk.py", 160000), ("32000", "satnogs_fsk.py", 128000),
+                                   ("72000.0", "satnogs_fm.py", 48000), ("40000.0", "satnogs_bpsk.py", 160000),
+                                   ("9600", "satnogs_fsk.py", 57600), ("None", "satnogs_noaa_apt_decoder.py", 66560)):
+            self.assertEqual(self.w.iq_rate(baud, script), rate, (baud, script))
+
+    def test_norad_from_tle_argument(self):
+        tle = json.dumps({"tle0": "METEOR M2-3", "tle1": "1 57166U ...", "tle2": "2 57166  98.6 100.0"})
+        self.assertEqual(self.w.tle_norad(tle), 57166)
+        self.assertEqual(self.w.tle_norad("garbage"), 0)
+
+    def _conf(self, on=True):
+        with open(os.path.join(self.home, "conf.json"), "w") as f:
+            json.dump({"on": on, "upload": True, "sats": [57166, 59051]}, f)
+
+    def test_record_only_meteor_passes_wide_enough(self):
+        import socket
+        self._conf()
+        os.environ["UDP_DUMP_PORT"] = "57391"
+        script = os.path.join(ROOT, "grader", "grade_watcher.py")
+        env = dict(os.environ)
+        tle = json.dumps({"tle2": "2 57166  98.6"})
+        subprocess.run([sys.executable, script, "pre", "777", "72000.0", "satnogs_fm.py", tle], env=env, timeout=30)
+        self.assertIn("48 kHz", json.load(open(os.path.join(self.home, "log.json")))[0]["note"])
+        subprocess.run([sys.executable, script, "pre", "778", "9600", "satnogs_fsk.py", json.dumps({"tle2": "2 25544 51"})], env=env, timeout=30)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "rec", "778.pid")))
+        subprocess.run([sys.executable, script, "pre", "779", "40000.0", "satnogs_fsk.py", tle], env=env, timeout=30)
+        pid = os.path.join(self.home, "rec", "779.pid")
+        for _ in range(50):
+            if os.path.exists(pid):
+                break
+            time.sleep(0.1)
+        time.sleep(0.5)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        pkt = (b"\x00\x00\x80\x3e" * 2) * 184           # complex 0.25+0.25j
+        for _ in range(500):
+            s.sendto(pkt, ("127.0.0.1", 57391))
+            time.sleep(0.001)
+        time.sleep(0.3)
+        subprocess.run([sys.executable, script, "post", "779"], env=env, timeout=30)
+        meta = os.path.join(self.home, "rec", "779.json")
+        for _ in range(50):
+            if os.path.exists(meta):
+                break
+            time.sleep(0.1)
+        m = json.load(open(meta))
+        self.assertTrue(m["done"])
+        self.assertEqual((m["rate"], m["norad"]), (160000, 57166))
+        self.assertGreater(m["samples"], 0)
+        raw = open(os.path.join(self.home, "rec", "779.raw"), "rb").read()
+        self.assertEqual(len(raw), m["samples"] * (4 if m["format"] == "s16" else 8))
+        if m["format"] == "s16":
+            self.assertEqual(raw[:4], (4096).to_bytes(2, "little", signed=True) * 2)
+
+    def _png(self, path, w=1568, h=800):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + w.to_bytes(4, "big") + h.to_bytes(4, "big") + b"\0" * 20)
+
+    def test_picks_best_pictures(self):
+        d = os.path.join(TMP, "sdout", "MSU-MR")
+        for n in ("MSU-MR_rgb_AVHRR_221_False_Color.png", "MSU-MR_rgb_AVHRR_221_False_Color_corrected.png",
+                  "MSU-MR_rgb_Natural_Color_corrected.png", "MSU-MR_10.8um_Thermal_IR_(Uncalibrated)_corrected.png",
+                  "MSU-MR_rgb_AVHRR_124_False_Color_corrected.png", "MSU-MR-1.png",
+                  "MSU-MR_rgb_AVHRR_3a21_False_Color_projected.png"):
+            self._png(os.path.join(d, n))
+        self._png(os.path.join(d, "MSU-MR_rgb_Day_Microphysics_corrected.png"), h=20)   # too short: ignored
+        got = [os.path.basename(p) for p in self.w.m_pick(os.path.dirname(d))]
+        self.assertEqual(got, ["MSU-MR_rgb_AVHRR_221_False_Color_corrected.png", "MSU-MR_rgb_Natural_Color_corrected.png",
+                               "MSU-MR_10.8um_Thermal_IR_(Uncalibrated)_corrected.png"])
+        night = os.path.join(TMP, "sdnight")
+        self._png(os.path.join(night, "MSU-MR", "MSU-MR-5.png"))
+        self.assertEqual([os.path.basename(p) for p in self.w.m_pick(night)], ["MSU-MR-5.png"])
+
+    def test_decode_with_satdump(self):
+        w = self.w
+        host = os.path.join(TMP, "m-host")
+        rec = os.path.join(host, "rec")
+        os.makedirs(rec, exist_ok=True)
+        os.makedirs(os.path.join(host, "out"), exist_ok=True)
+        open(os.path.join(rec, "901.raw"), "wb").write(b"\0" * 4000)
+        json.dump({"obs": 901, "norad": 59051, "rate": 160000, "format": "s16", "samples": 1000, "seconds": 300,
+                   "peak": 0.2, "done": True}, open(os.path.join(rec, "901.json"), "w"))
+        bindir = os.path.join(TMP, "fakebin")
+        os.makedirs(bindir, exist_ok=True)
+        fake = os.path.join(bindir, "satdump")
+        # a fake SatDump: finds nothing at 72k, pictures at 80k; records its arguments
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" >> %s/args\n[ \"$1\" = meteor_m2-x_lrpt_80k ] || exit 0\n"
+                    "mkdir -p \"$4/MSU-MR\"\npython3 -c \"import sys;open(sys.argv[1],'wb').write(b'\\x89PNG\\r\\n\\x1a\\n'+b'\\0\\0\\0\\rIHDR'+(1568).to_bytes(4,'big')+(900).to_bytes(4,'big')+bytes(20))\" \"$4/MSU-MR/MSU-MR_rgb_Natural_Color_corrected.png\"\n" % TMP)
+        os.chmod(fake, 0o755)
+        calls = []
+        saved = (w.M_DIR_HOST, w.PIC_DIR, w.dexec, w.flowgraph_running, os.environ["PATH"])
+        try:
+            w.M_DIR_HOST, w.PIC_DIR = host, os.path.join(TMP, "m-pics")
+            w.dexec = lambda args, timeout=120: calls.append(args) or types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            w.flowgraph_running = lambda: False
+            os.environ["PATH"] = bindir + os.pathsep + os.environ["PATH"]
+            w.m_state["busy"] = "901.json"
+            w.m_decode(os.path.join(rec, "901.json"), {"on": True, "upload": True})
+        finally:
+            w.M_DIR_HOST, w.PIC_DIR, w.dexec, w.flowgraph_running, os.environ["PATH"] = saved
+        args = open(os.path.join(TMP, "args")).read().splitlines()
+        self.assertEqual([a.split()[0] for a in args], ["meteor_m2-x_lrpt", "meteor_m2-x_lrpt_80k"])
+        self.assertIn("--samplerate 160000 --baseband_format cs16", args[0])
+        self.assertTrue(os.path.exists(os.path.join(TMP, "m-pics", "data_901_meteor_1.png")))
+        self.assertEqual(calls[0][0], "cp")
+        self.assertTrue(calls[0][-1].startswith("/tmp/.satnogs/data/data_901_meteor_1"))
+        log = json.load(open(os.path.join(host, "log.json")))[0]
+        self.assertIn("1 picture (80k)", log["note"])
+        self.assertEqual(log["pictures"][0]["what"], "Natural Color")
+        self.assertEqual(w.m_what("msu_mr_rgb_AVHRR_221_False_Color_corrected.png"), "AVHRR 221 False Color")
+        self.assertEqual(w.m_what("msu_mr_rgb_MSU-MR_124_False_Color.png"), "124 False Color")
+        self.assertFalse(os.path.exists(os.path.join(rec, "901.raw")))   # recording deleted afterwards
+        self.assertIsNone(w.m_state["busy"])
+
+    def test_script_settings_written_unsafe(self):
+        conf = dash.CONF
+        os.makedirs(os.path.dirname(conf), exist_ok=True)
+        open(conf, "w").write("satnogs_station_id: '1920'\n")
+        dash.write_config(dict(dash.M_KEYS))
+        text = open(conf).read()
+        self.assertIn("satnogs_pre_observation_script: !unsafe 'python3 /opt/satnogs-non-free/kit_meteor.py pre {{ID}}", text)
+        self.assertEqual(dash.m_hooks(), "ours")
+        dash.write_config({k: None for k in dash.M_KEYS})
+        self.assertEqual(dash.m_hooks(), "none")
+        open(conf, "a").write("satnogs_post_observation_script: '/home/pi/my-upload.sh {{ID}}'\n")
+        self.assertEqual(dash.m_hooks(), "other")
+        code, reply = dash.save_meteor({"on": True})
+        self.assertEqual(code, 409)
+        self.assertIn("own before/after-pass scripts", reply["error"])
+
+    def test_scheduler_picks_iq_transmitter(self):
+        txs = [{"uuid": "LRPT72", "desc": "LRPT", "net": [50, 5, 1, 56]},
+               {"uuid": "IQ137100", "iq": True, "net": [3, 9, 0, 12]},
+               {"uuid": "IQ137900", "iq": True, "net": [40, 10, 0, 50]}]
+        self.assertEqual(dash.choose_tx(txs, {"tx": "LRPT72"}, False), "IQ137900")
+        self.assertEqual(dash.choose_tx(txs[:1], {"tx": "LRPT72"}, False), "LRPT72")
+
+
+class GrOnly(unittest.TestCase):
+    """Issue #31: Find passes, "Only satellites gr-satellites decodes"."""
+    def test_only_gr_satellites_with_gr_transmitter(self):
+        gr_norad = sorted(dash.GRSAT_FREQS)[0]
+        seen = {}
+        def fake(hours, min_el, norads=None, target=None, kind=None, skip_rare=False):
+            seen["norads"] = norads
+            return [{"norad": gr_norad, "name": "GR", "start": iso(time.time() + 600), "end": iso(time.time() + 1200), "max_el": 40,
+                     "conflict": False, "tx": [{"uuid": "CWBEACON", "kind": "cw"}, {"uuid": "GRDATA", "gr": True, "kind": "data"}]},
+                    {"norad": 99999, "name": "NOGR", "start": iso(time.time() + 600), "end": iso(time.time() + 1200), "max_el": 40,
+                     "conflict": False, "tx": [{"uuid": "X", "kind": "data"}]}]
+        saved = (dash.compute_passes, dash.run_job)
+        try:
+            dash.compute_passes = fake
+            dash.run_job = lambda what, job: job() or True
+            dash.manual_find(12, 20, False, gr_only=True)
+        finally:
+            dash.compute_passes, dash.run_job = saved
+        self.assertTrue(seen["norads"] <= set(dash.GRSAT_FREQS))
+        found = dash.sched["found"]
+        self.assertEqual([p["norad"] for p in found], [gr_norad])
+        self.assertEqual(found[0]["pick"], "GRDATA")
+        self.assertIn("f_gr", dash.PAGE)

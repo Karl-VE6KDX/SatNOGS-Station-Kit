@@ -34,7 +34,7 @@ import sys
 import time
 import urllib.request
 
-KIT_VERSION = "2026.46.0"   # SatNOGS Station Kit version
+KIT_VERSION = "2026.47.0"   # SatNOGS Station Kit version
 HOME = os.getenv("KIT_SSTV_HOME", "/opt/satnogs-non-free/sstv")
 DATA = os.getenv("SATNOGS_OUTPUT_PATH", "/tmp/.satnogs/data")
 API = os.getenv("SATNOGS_NETWORK_API_URL", "https://network.satnogs.org/api/").rstrip("/") + "/"

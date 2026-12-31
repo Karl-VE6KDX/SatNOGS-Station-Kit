@@ -473,7 +473,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor(); openDigi(); openTlm(); openCount(); openShare(); openKit(); openWatchdog();
+  openMqtt(); openSstv(); openMeteor(); openRotor(); openDigi(); openTlm(); openCount(); openShare(); openKit(); openWatchdog();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -549,6 +549,41 @@ $('sv_save').addEventListener('click', async () => {
   if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
   $('sv_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('sv_msg').textContent = r.j.msg || r.j.error || '';
   if (r.ok) { const m = $('sv_msg').textContent; await openSstv(); $('sv_msg').textContent = m; $('sv_msg').className = 'small ok'; }
+});
+// ---------- Meteor weather pictures ----------
+let MT = null, mtTimer = null;
+async function openMeteor() {
+  const r = await fetch('/api/meteor', {cache: 'no-store'}); if (!r.ok) return;
+  MT = await r.json();
+  const why = !MT.grader ? 'Needs the station-side grader, which records and decodes the passes. Install it with the install.sh line shown under Grade publishing.' : '';
+  $('mt_none').hidden = !why; $('mt_none').textContent = why; $('mt_form').hidden = !MT.grader;
+  if (!mtTimer) { $('mt_on').checked = MT.on; $('mt_up').checked = MT.upload; }
+  const missing = MT.sats.filter(n => !MT.in_prio.includes(n));
+  $('mt_prio_l').hidden = !missing.length; if (!missing.length) $('mt_prio').checked = false;
+  const I = MT.install || {}, st = [];
+  if (I.state === 'busy') st.push(['sub', I.msg || 'Installing SatDump…']);
+  else if (I.state === 'failed') st.push(['bad', 'SatDump install failed: ' + I.msg]);
+  if (MT.satdump) st.push(['ok', 'SatDump ' + MT.satdump + ' installed']);
+  else if (MT.on && I.state !== 'busy') st.push(['warn', 'SatDump isn\'t installed yet: Save again to retry.']);
+  if (MT.on) {
+    if (MT.applying) st.push(['sub', 'Applying the settings…']);
+    else if (MT.hooks === 'ours' && MT.hooks_live) st.push(['ok', 'Recorder hooked into the SatNOGS client']);
+    else if (MT.hooks === 'ours') st.push(['warn', 'The SatNOGS client hasn\'t picked up the before-pass script yet (check Settings > Apply output).']);
+    if (!MT.recorder) st.push(['warn', 'The recorder (kit_meteor.py) appears when the grader restarts: run Update now if it doesn\'t.']);
+  }
+  $('mt_state').innerHTML = st.map(([c, t]) => `<span class="${c}">${esc(t)}</span>`).join(' · ');
+  const L = MT.log || [];
+  $('mt_log').innerHTML = L.length ? 'Recent passes:<ul>' + L.map(e => `<li>${esc(new Date(e.at * 1000).toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}))} · <a href="https://network.satnogs.org/observations/${esc(e.obs)}/" target="_blank" rel="noopener">#${esc(e.obs)}</a> ${esc((MT.names || {})[e.norad] || e.norad || '')}: ${esc(e.note || '')}${(e.pictures || []).length ? ' — ' + esc(e.pictures.map(p => p.what).join(', ')) : ''}</li>`).join('') + '</ul>'
+    : (MT.on ? 'No Meteor passes recorded yet.' : '');
+  clearTimeout(mtTimer); mtTimer = null;
+  if (I.state === 'busy' || MT.applying || (MT.on && MT.hooks === 'ours' && !MT.hooks_live)) mtTimer = setTimeout(openMeteor, 5000);
+}
+$('mt_save').addEventListener('click', async () => {
+  $('mt_msg').className = 'small sub'; $('mt_msg').textContent = 'Saving…';
+  const r = await post('/api/meteor', {on: $('mt_on').checked, upload: $('mt_up').checked, add_prio: $('mt_prio').checked});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('mt_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('mt_msg').textContent = r.j.msg || r.j.error || '';
+  if (r.ok) { clearTimeout(mtTimer); mtTimer = null; openMeteor(); }
 });
 // ---------- digipeater traffic settings ----------
 async function openDigi() {
@@ -1018,6 +1053,7 @@ async function openSched() {
   if (!SS.have_net_token) w.push('No Network API token in Settings.');
   if (!SS.have_db_token) w.push('No SatNOGS DB API token: add it in Settings under Artifacts (it is needed for orbit data).');
   $('s_warn').hidden = !w.length; $('s_warn').textContent = w.join(' ');
+  $('f_grhint').textContent = SS.grsat_on ? '(marked GR; their passes use the GR transmitter)' : '(marked GR; gr-satellites is off on this station in Settings, so this only helps on other stations)';
   $('p_grnote').innerHTML = SS.grsat_on
     ? '<b>GR</b> ticked: passes use the transmitter gr-satellites ' + esc(SS.gr_version) + ' decodes (marked GR), so extra frames go to SatNOGS. Only satellites gr-satellites knows can be ticked.'
     : '<b>GR</b> ticks are greyed out: switch on <b>Decode with gr-satellites</b> in Settings to use them on this station. On other people\'s stations they still pick the gr-satellites frequency.';
@@ -1181,7 +1217,7 @@ try { const k = localStorage.getItem('dash_kind'); if (k !== null) $('f_kind').v
 $('f_kind').addEventListener('change', () => { try { localStorage.setItem('dash_kind', $('f_kind').value); } catch (e) {} drawTags(); });
 $('f_go').addEventListener('click', async () => {
   $('f_msg').className = 'sub'; $('f_msg').textContent = 'Starting…';
-  const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad), kind: $('f_kind').value, skip_rare: $('f_rare').checked});
+  const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad), kind: $('f_kind').value, skip_rare: $('f_rare').checked, gr_only: $('f_gr').checked});
   if (r.status === 401) return openSched();
   if (!r.ok) { $('f_msg').className = 'bad'; $('f_msg').textContent = r.j.error || 'Failed'; return; }
   setTimeout(openSched, 800);
@@ -1212,13 +1248,14 @@ function drawPL() {
     const txs = p.txs || (SATS && (SATS.find(s => s.norad === p.norad) || {}).tx) || [];
     // GR ticked: show the transmitter that will actually be used (the scheduler picks the GR one)
     if (SS && SS.grsat_on && p.gr !== false && GRN().has(p.norad) && txs.length && !(txs.find(t => t.uuid === p.tx) || {}).gr) p.tx = grTx(txs, p.tx);
-    const opts = txs.length ? txs.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.tx ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')
+    const meteor = SS && (SS.meteor_sats || []).includes(p.norad);
+    const opts = meteor ? '<option value="">automatic: LRPT IQ recording (Meteor pictures)</option>' : txs.length ? txs.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.tx ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')
       : `<option value="${esc(p.tx)}">${p.tx ? 'saved transmitter' : 'first in range'}</option>`;
     const grc = GRN().has(p.norad)
       ? `<input type="checkbox" data-pgr="${i}" ${p.gr !== false ? 'checked' : ''} title="${SS && SS.grsat_on ? 'Use the transmitter gr-satellites decodes' : 'gr-satellites is off on this station (Settings). Still used on other people\'s stations.'}">`
       : '<span class="sub" title="gr-satellites doesn\'t know this satellite">&ndash;</span>';
     return `<tr><td><b>${esc(p.name)}</b> <span class="sub">${esc(p.norad)}</span></td>
-      <td><select data-ptx="${i}">${opts}</select></td>
+      <td><select data-ptx="${i}" ${meteor ? 'disabled title="Meteor pictures (Settings > Decoders) always uses the LRPT IQ recording transmitter"' : ''}>${opts}</select></td>
       <td style="${SS && SS.grsat_on ? '' : 'opacity:.5'}">${grc}</td>
       <td><input data-pp="${i}" inputmode="numeric" value="${esc(p.prio)}" style="max-width:90px"></td>
       <td class="t"><button type="button" class="mini" data-pfind="${i}" title="Find passes for just this satellite">Find passes</button> <button type="button" class="mini" data-del="${i}">Remove</button></td></tr>`; }).join('')
@@ -1350,6 +1387,28 @@ function lvProj(lat, lon, lat0, lon0, R, cx, cy) {
   let x = Math.cos(p) * Math.sin(l), y = Math.cos(p0) * Math.sin(p) - Math.sin(p0) * Math.cos(p) * Math.cos(l);
   if (cosc < 0) { const n = Math.hypot(x, y) || 1; x /= n; y /= n; }   // behind: pin to the edge
   return [cx + R * x, cy - R * y, cosc >= 0];
+}
+// Outline of an area on the globe (land, a footprint) as a canvas path, cut at the Earth's edge: a stretch
+// that goes behind the Earth is replaced by the shorter arc of the edge between where it leaves and comes
+// back. Returns false (and draws nothing) when all of it is behind.
+function lvArea(g, ring, P, cx, cy, Rz) {
+  const q = ring.map(([la, lo]) => P(la, lo)), n = q.length;
+  const s = q.findIndex(p => p[2]);
+  if (s < 0) return false;
+  const ang = p => Math.atan2(p[1] - cy, p[0] - cx);
+  g.moveTo(q[s][0], q[s][1]);
+  let out = null, last = null;
+  for (let k = 1; k <= n; k++) {
+    const p = q[(s + k) % n];
+    if (!p[2]) { if (!out) out = p; last = p; continue; }
+    if (out) {
+      const a1 = ang(out), a2 = ang(last), dd = Math.atan2(Math.sin(a2 - a1), Math.cos(a2 - a1));
+      g.lineTo(out[0], out[1]); g.arc(cx, cy, Rz, a1, a1 + dd, dd < 0); out = null;
+    }
+    g.lineTo(p[0], p[1]);
+  }
+  g.closePath();
+  return true;
 }
 function lvFootprint(lat, lon, altkm, minEl) {
   // ground radius (as an angle at the Earth's centre) of where the satellite is at least minEl above the horizon
@@ -1505,8 +1564,11 @@ function lvGlobe(d, pos, live) {
     const dl = ((pos[2] - lon0 + 540) % 360) - 180;
     const sep = Math.acos(Math.max(-1, Math.min(1, Math.sin(lat0 * rad) * Math.sin(pos[1] * rad) + Math.cos(lat0 * rad) * Math.cos(pos[1] * rad) * Math.cos(dl * rad)))) / rad;
     const ang = Math.acos(6378.137 / (6378.137 + pos[3])) / rad;          // footprint radius, degrees
-    const view = Math.max(8, Math.min(40, sep * .62 + ang * .35));         // how far from the centre the frame reaches
-    latc = lat0 + (pos[1] - lat0) * .5 * f; lonc = lon0 + dl * .5 * f;
+    // close by (a pass): frame the house and the satellite together. Far round the Earth (before a pass):
+    // follow the satellite itself, with its footprint around it
+    const near = sep < 60, m = near ? .5 : 1;
+    const view = near ? Math.max(8, Math.min(40, sep * .62 + ang * .35)) : Math.max(15, Math.min(40, ang * 1.35));
+    latc = lat0 + (pos[1] - lat0) * m * f; lonc = lon0 + dl * m * f;
     Z = 1 + f * (1 / Math.sin(view * rad) - 1);
   }
   const P = (la, lo) => lvProj(la, lo, latc, lonc, R * Z, cx, cy);
@@ -1527,19 +1589,22 @@ function lvGlobe(d, pos, live) {
   if (!LANDR) LANDR = LAND.split('|').map(r => r.split(' ').map(p => p.split(',').map(Number)));
   g.fillStyle = C.mute; g.globalAlpha = .28;                            // land
   for (const r of LANDR) {
-    let vis = false; g.beginPath();
-    r.forEach(([lo, la], i) => { const [x, y, v] = P(la, lo); vis = vis || v; i ? g.lineTo(x, y) : g.moveTo(x, y); });
-    if (vis) g.fill();
+    g.beginPath();
+    if (lvArea(g, r.map(([lo, la]) => [la, lo]), P, cx, cy, R * Z)) g.fill();
   }
   g.globalAlpha = 1;
   if (pos) {                                                            // footprint
     const fp = lvFootprint(pos[1], pos[2], pos[3]);
-    g.beginPath(); fp.forEach(([la, lo], i) => { const [x, y] = P(la, lo); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    // all of it behind the Earth: draw nothing (pinned to the edge it would wrap the whole globe in orange)
+    g.beginPath();
+    const fpVis = lvArea(g, fp, P, cx, cy, R * Z);
+    if (fpVis) {
     g.fillStyle = C.acc; g.globalAlpha = .13; g.fill(); g.globalAlpha = .8; g.setLineDash([4, 4]); g.strokeStyle = C.acc; g.lineWidth = 1.2; g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    }
     const me = +d.station.min_el;
-    if (me > 0) {                                                       // where it's at least the station's minimum elevation
+    if (me > 0 && fpVis) {                                                       // where it's at least the station's minimum elevation
       const fi = lvFootprint(pos[1], pos[2], pos[3], me);
-      g.beginPath(); fi.forEach(([la, lo], i) => { const [x, y] = P(la, lo); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+      g.beginPath(); lvArea(g, fi, P, cx, cy, R * Z);
       g.strokeStyle = C.acc; g.globalAlpha = .45; g.lineWidth = 1; g.setLineDash([1.5, 3]); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
     }
   }
@@ -1653,6 +1718,8 @@ setInterval(() => { lvAutoOpen(); if (!$('dash').hidden && !document.hidden && $
 setInterval(lvLoad, 30000);
 // remember the "Hide transmitters that rarely have a signal" choice in this browser
 try { if (localStorage.getItem('f_rare') === '0') $('f_rare').checked = false; } catch (e) {}
+try { if (localStorage.getItem('f_gr') === '1') $('f_gr').checked = true; } catch (e) {}
+$('f_gr').addEventListener('change', () => { try { localStorage.setItem('f_gr', $('f_gr').checked ? '1' : '0'); } catch (e) {} });
 $('f_rare').addEventListener('change', () => { try { localStorage.setItem('f_rare', $('f_rare').checked ? '1' : '0'); } catch (e) {} });
 
 // ---------- full-screen classroom view (/view): the live pass, large, with that satellite's own telemetry ----------
