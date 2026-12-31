@@ -923,3 +923,163 @@ class WiFi(unittest.TestCase):
     def test_wired(self):
         self.fake("Iface\tDestination\tGateway\neth0\t00000000\t0100A8C0\n", "", "")
         self.assertEqual(dash.wifi_now(), {"wired": "eth0"})
+
+
+class Telemetry(unittest.TestCase):
+    """Telemetry from space: headline values picked by name, units only where the name gives one."""
+    FS = {"packet_type": "beacon_basic", "satellite_name": "CTS1", "uptime_ms": 5028850, "eps_battery_voltage_mv": 15619,
+          "eps_battery_percent": 89, "eps_battery_temperature_0_cc": 32767, "eps_battery_temperature_1_cc": 1763,
+          "obc_temperature_cc": 2050, "reboot_reason": "brownout_reset", "cts1_operation_state": "nominal_with_radio_tx",
+          "friendly_message": "Hello from CalgaryToSpace FrontierSat", "crc32": 2007621082, "dest_callsign": "CTS1"}
+
+    def test_highlights(self):
+        hl = {h[0]: (h[2], h[3]) for h in dash.tlm_highlights(self.FS)}
+        self.assertEqual(hl["Battery"], (15.62, "V"))
+        self.assertEqual(hl["Battery charge"], (89, "%"))
+        self.assertEqual(hl["Battery temperature"], (17.6, "°C"))         # the 32767 "no reading" one is skipped
+        self.assertEqual(hl["Computer temperature"], (20.5, "°C"))
+        self.assertEqual(hl["Uptime"], (1.4, "h"))
+        self.assertEqual(hl["Last reset"][0], "brownout_reset")
+        self.assertIn("FrontierSat", hl["Message"][0])
+        self.assertNotIn("crc32", [h[1] for h in dash.tlm_highlights(self.FS)])
+
+    def test_no_unit_guessing(self):
+        self.assertEqual(dash.tlm_unit("bcn_eps_batt1_temp", 2126), (2126, ""))  # raw: the name doesn't say
+
+    def test_store_and_round(self):
+        dash.tlm.update(sats={}, seen=[], n_undec=0)
+        dash.tlm_store(69015, "FrontierSat", "15758318", 1798526967, self.FS)
+        dash.tlm_store(69015, "FrontierSat", "15758319", 1798527967, dict(self.FS, eps_battery_voltage_mv=15500))
+        s = dash.tlm["sats"]["69015"]
+        self.assertEqual((s["frames"], s["obs"]), (2, "15758319"))
+        self.assertEqual([v for t, v in s["hist"]["eps_battery_voltage_mv"]], [15619, 15500])   # stored raw
+        rep = dash.tlm_report()
+        self.assertEqual([v for t, v in rep["sats"][0]["hist"]["eps_battery_voltage_mv"]], [15.62, 15.5])  # shown in volts
+        self.assertEqual(rep["sats"][0]["name"], "FrontierSat")
+
+
+class TelemetryFiles(unittest.TestCase):
+    def test_client_json_frames_unwrapped(self):
+        """The SatNOGS client stores each packet as JSON with a base64 "pdu"; telemetry must decode the packet."""
+        import base64, tempfile
+        pkt = bytes.fromhex("86829cac82a6609882a6a04040e103f0")
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "data_15788746_2026-12-31T18-09-32"), "w") as f:
+            json.dump({"pdu": base64.b64encode(pkt).decode(), "timestamp": "2026-12-31T18:09:32Z"}, f)
+        got = []
+        real = (dash.FRAMES, dash.tlm_have, dash.sched_guard, dash.obs_norad, dash.tlm_decode, dash.tlm_save, dash.light_pi)
+        dash.FRAMES, dash.tlm_have, dash.sched_guard, dash.light_pi = d, (lambda: True), (lambda: None), (lambda: False)
+        dash.obs_norad = lambda oid: (68635, "CANVAS")
+        dash.obs_cache["15788746"] = {"norad_cat_id": 68635}
+        dash.tlm_decode = lambda items: got.extend(items) or {}
+        dash.tlm_save = lambda: None
+        dash.catalog["dec"] = {"68635": ["canvas", "X"]}
+        dash.TLM_NAMES.clear(); dash.tlm.update(seen=[])
+        try:
+            dash.tlm_round()
+        finally:
+            dash.FRAMES, dash.tlm_have, dash.sched_guard, dash.obs_norad, dash.tlm_decode, dash.tlm_save, dash.light_pi = real
+        self.assertEqual(got[0][1:], ("canvas", pkt))
+
+
+class TelemetryUnits(unittest.TestCase):
+    """Real-world values from SatNOGS's telemetry dashboards (fixture: parts of the real CANVAS and UmKA-1 ones)."""
+    G = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "grafana-canvas-umka.json")))
+
+    def test_math(self):
+        self.assertAlmostEqual(dash.g_eval("*0.2820000 - 577.700", 2118), 19.576, 3)   # CANVAS battery temperature
+        self.assertEqual(dash.g_eval(" / 100", 2370), 23.7)
+        self.assertEqual(dash.g_eval(" / -1", 122), -122.0)
+        self.assertEqual(dash.g_eval("&49152/16384", 0xC000), 3.0)                    # InfluxQL: & binds like *
+        self.assertEqual(dash.g_eval("*1000+400000000", 37250), 437250000.0)
+        self.assertIsNone(dash.g_eval("*__import__('os')", 1))
+
+    def test_canvas(self):
+        conv = dash.g_fields(self.G["canvas"])
+        self.assertNotIn("pid", conv)                                                 # counters and times are left out
+        f = {"bcn_eps_batt1_temp": 2118, "bcn_battery_curr": 145, "bcn_pwr_mntr1_all_pnl_curr": 114, "bcn_eps_battery_soc": 97,
+             "bcn_mode_system_mode": 1, "bcn_pwr_mntr3_main_bus_voltage": 16720, "bcn_eps_uhf_pwr": True}
+        self.assertEqual(dash.tlm_convert("bcn_eps_batt1_temp", 2118, conv), ("BAT 1 TEMP", 19.58, "°C"))
+        self.assertEqual(dash.tlm_convert("bcn_battery_curr", 145, conv), ("Battery Current", 0.234, "A"))
+        self.assertEqual(dash.tlm_convert("bcn_mode_system_mode", 1, conv), ("CDH Mode", "SAFE", ""))
+        self.assertEqual(dash.tlm_convert("bcn_eps_uhf_pwr", True, conv), ("UHF Power State", "ENABLED", ""))
+        hl = {h[1]: h for h in dash.tlm_highlights(f, conv)}
+        self.assertEqual(hl["bcn_pwr_mntr3_main_bus_voltage"][2:], [16.72, "V"])
+        self.assertEqual(hl["bcn_eps_battery_soc"][2:], [97, "%"])
+
+    def test_umka(self):
+        conv = dash.g_fields(self.G["umka"])
+        self.assertEqual(dash.tlm_convert("uab", 7860, conv), ("Battery Voltage", 7.86, "V"))
+        self.assertEqual(dash.tlm_convert("uptime_uhf", 76925, conv), ("Uptime UMKA-1", "21 h 22 min", ""))
+        self.assertEqual(dash.tlm_convert("t1_pw", 2370, conv), ("Battery 1", 23.7, "°C"))
+        self.assertEqual(dash.tlm_convert("isb1", 1140, conv), ("Solar panel 1", 1140, "mA"))
+
+    def test_zero_battery_is_no_reading(self):
+        dash.tlm.update(sats={})
+        dash.tlm_store(69015, "FrontierSat", "1", 100, {"eps_battery_voltage_mv": 15619, "obc_temperature_cc": 2050})
+        dash.tlm_store(69015, "FrontierSat", "2", 200, {"eps_battery_voltage_mv": 0, "obc_temperature_cc": 3480})
+        f = dash.tlm["sats"]["69015"]["fields"]
+        self.assertEqual((f["eps_battery_voltage_mv"], f["obc_temperature_cc"]), (15619, 3480))
+        self.assertNotIn("Battery", [h[0] for h in dash.tlm_highlights({"eps_battery_voltage_mv": 0, "obc_temperature_cc": 3480})])
+
+
+class TelemetryRefetch(unittest.TestCase):
+    def test_refetch_collects_last_week(self):
+        now = time.time()
+        rows = [{"id": 501, "start": iso(now - 3600), "norad_cat_id": 68635, "tle0": "0 CANVAS",
+                 "demoddata": [{"payload_demod": dash.PIC_HOST + "/x/data_501_a"}, {"payload_demod": dash.PIC_HOST + "/x/data_501_img.png"}]},
+                {"id": 502, "start": iso(now - 7200), "norad_cat_id": 99999, "tle0": "0 NODEC", "demoddata": [{"payload_demod": dash.PIC_HOST + "/x/data_502_a"}]},
+                {"id": 400, "start": iso(now - 9 * 86400), "norad_cat_id": 68635, "tle0": "0 CANVAS", "demoddata": [{"payload_demod": dash.PIC_HOST + "/x/data_400_a"}]}]
+        real = (dash.fetch_json, dash.station_id, dash.tlm_have, dash.tlm_round_inner, dash.save_usage, dash.save_obs_cache)
+        ran = []
+        dash.fetch_json = lambda url, **k: (rows, None)
+        dash.station_id, dash.tlm_have = (lambda: 3345), (lambda: True)
+        dash.tlm_round_inner = lambda progress=None: ran.append(1)
+        dash.save_usage = dash.save_obs_cache = lambda: None
+        dash.catalog["dec"] = {"68635": ["canvas", "X"]}
+        dash.usage["tframes"] = {}
+        dash.tlm["refetch"] = None
+        try:
+            dash.tlm_refetch()
+            for _ in range(50):
+                if (dash.tlm.get("refetch") or {}).get("state") in ("ok", "failed"):
+                    break
+                time.sleep(0.05)
+        finally:
+            dash.fetch_json, dash.station_id, dash.tlm_have, dash.tlm_round_inner, dash.save_usage, dash.save_obs_cache = real
+        self.assertEqual(dash.tlm["refetch"]["state"], "ok", dash.tlm["refetch"])
+        self.assertEqual(list(dash.usage["tframes"]), ["501"])                 # decoder satellites, last 7 days only
+        self.assertEqual(dash.usage["tframes"]["501"]["urls"], [dash.PIC_HOST + "/x/data_501_a"])   # pictures left out
+        self.assertEqual(ran, [1])
+        self.assertIn("502", dash.obs_cache)                                     # every pass's satellite is remembered
+
+
+class TelemetryFixes(unittest.TestCase):
+    def test_sanity_and_durations(self):
+        conv = {"cur": {"label": "Battery Current", "unit": "amp", "expr": "*0.0008", "map": {}},
+                "t": {"label": "CDH temp", "unit": "celsius", "expr": "", "map": {}},
+                "up": {"label": "Uptime", "unit": "s", "expr": "", "map": {}},
+                "upm": {"label": "Uptime", "unit": "m", "expr": "/60", "map": {}},
+                "v": {"label": "tlm_mb_battpack_0_voltage", "unit": "volt", "expr": "*0.008", "map": {}}}
+        self.assertEqual(dash.tlm_convert("cur", 65500, conv)[1], dash.OUT_OF_RANGE)   # 52.4 A: not physical
+        self.assertEqual(dash.tlm_convert("t", 2366, conv)[1], dash.OUT_OF_RANGE)
+        self.assertEqual(dash.tlm_convert("up", 897546, conv)[1], "10 d 9 h")
+        self.assertEqual(dash.tlm_convert("upm", 36565, conv)[1], "10 h 9 min")       # KOSTKA: seconds / 60, in minutes
+        hl = dash.tlm_highlights({"cur": 65500, "t": 2366, "v": 376}, conv)
+        self.assertEqual([h[1] for h in hl], ["v"])                                    # out-of-range values stay off the tiles
+
+    def test_labels(self):
+        dashb = {"panels": [{"title": "Voltages", "fieldConfig": {"defaults": {"unit": "volt"}}, "targets": [
+            {"alias": "tlm_mb_battpack_0_voltage", "select": [[{"type": "field", "params": ["tlm_mb_battpack_0_voltage"]}, {"type": "math", "params": ["*0.008"]}]]}]},
+            {"title": "Temperatures", "fieldConfig": {"defaults": {"unit": "celsius"}}, "targets": [
+            {"alias": "MCU", "select": [[{"type": "field", "params": ["mrg_temp_mcu"]}, {"type": "math", "params": [" / 100"]}]]},
+            {"alias": "MCU", "select": [[{"type": "field", "params": ["obc_temp_mcu_f"]}]]}]}]}
+        conv = dash.g_fields(dashb)
+        self.assertEqual(conv["tlm_mb_battpack_0_voltage"]["label"], "Battpack 0 voltage")
+        labels = [h[0] for h in dash.tlm_highlights({"mrg_temp_mcu": 2383, "obc_temp_mcu_f": 17.78}, conv)]
+        self.assertEqual(sorted(labels), ["MCU", "MCU (MRG)"])                       # second one gets its subsystem
+
+    def test_hidden(self):
+        dash.save_tlm_hidden([68635, "57172"])
+        self.assertEqual(dash.tlm_hidden(), {"68635", "57172"})
+        dash.save_tlm_hidden([])

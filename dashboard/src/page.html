@@ -23,6 +23,8 @@
     <p class="sub small" id="lv_note"></p>
   </div>
 </div>
+<div id="cl_tlm" class="cltlm" hidden></div>
+<p class="small" id="lv_full"><a href="/view" target="_blank" rel="noopener" title="Globe, sky plot and the satellite's own telemetry, large, for a projector or TV">Full-screen view &#8599;</a></p>
 <details class="more small sub" id="lv_help"><summary>What am I looking at?</summary>
 <p><b>The globe</b> is the Earth seen from above this station (the green house). The orange line is the satellite's path, and the little cubesat is where it is right now. The shaded circle around it is its <b>footprint</b>: everyone inside it can see the satellite above their horizon, so this station can hear it whenever the house is inside the circle. The fainter dotted ring inside it is where the satellite is high enough for this station to use (above its minimum elevation, set in SatNOGS); the outer circle is where it's above the horizon at all. During a pass the globe zooms in on the house and the satellite; click it to switch between the close-up and the whole globe.</p>
 <p><b>The sky plot</b> is the sky above the station, as if you lay on your back with your head to the north: the outer ring is the horizon, the centre is straight overhead. The line is the satellite's path across the sky from where it rises (AOS) to where it sets (LOS); the antenna follows it.</p>
@@ -38,6 +40,9 @@
 <main id="res" hidden>
 <details class="card wide fold" id="f_history" data-open="1"><summary><h2>Grade history</h2><span class="sub small" id="tograde"></span><span class="chev">&#9662;</span></summary><div class="scroll" id="history" style="margin-top:10px"></div></details>
 <details class="card wide fold" id="f_pics" data-open="1"><summary><h2>Pictures</h2><span class="sub small" id="picnote"></span><span class="chev">&#9662;</span></summary><div id="pics" class="empty" style="margin-top:10px">Loading…</div></details>
+<details class="card wide fold" id="f_tlm" data-open="1" hidden><summary><h2>Telemetry from space</h2><span class="sub small" id="tlmnote"></span><span class="chev">&#9662;</span></summary>
+  <p class="sub small" style="margin-top:8px">Numbers the satellites sent about themselves (battery, temperatures, solar panels, their own messages), decoded from this station's own recordings with SatNOGS's decoder for each satellite. Values are turned into real units (volts, amps, °C…) with the conversions on SatNOGS's telemetry dashboard for each satellite, written by the satellite teams and the SatNOGS community; where a satellite has none, its decoder's own units are used, and anything left without a known unit says "raw value".</p>
+  <div id="tlm" class="empty">Loading…</div></details>
 <details class="card wide fold" id="f_digi" data-open="1" hidden><summary><h2>Digipeater traffic</h2><span class="sub small" id="diginote"></span><span class="chev">&#9662;</span></summary>
 <div style="margin-top:10px"><div class="hrow"><div class="seg" id="digiseg"><button type="button" data-d="1">24 h</button><button type="button" data-d="7">7 days</button><button type="button" data-d="30">30 days</button></div>
 <label class="chk small" style="margin:0"><input type="checkbox" id="digibeac"> Show satellite beacons</label></div>
@@ -194,6 +199,14 @@
       <label>MQTT topic <small class="sub">(leave empty for the default)</small><input id="dg_topic" autocomplete="off"></label>
       <div class="bar2"><button type="button" class="primary" id="dg_save">Save</button><span id="dg_msg" class="small"></span></div>
     </div>
+    </div>
+    <div class="card" id="tl_card"><h2>Telemetry from space</h2>
+      <p class="sub small">Decodes the packets this station receives into readable values (battery, temperatures, solar panels, messages) for every satellite SatNOGS has a decoder for, and shows them on Results.</p><details class="more small sub"><summary>More</summary>It installs SatNOGS's own decoder package (satnogs-decoders, about 17 MB) into the dashboard's folder and refreshes it monthly as decoders for new satellites arrive. Decoding runs after passes, at low priority, never during a recording. The grader keeps each pass's packets; the last week's passes come from SatNOGS.</details>
+      <label class="chk"><input type="checkbox" id="tl_on"> Decode satellite telemetry from this station's passes</label>
+      <p class="sub small" id="tl_state"></p>
+      <div id="tl_pick" hidden><p class="small" style="margin:8px 0 4px"><b>Show on Results and in the full-screen view</b> <span class="sub">(newly heard satellites start ticked)</span></p><div id="tl_list" class="tlpick"></div></div>
+      <div class="bar2"><button type="button" class="primary" id="tl_save">Save</button><button type="button" id="tl_refetch" title="Read this station's passes from the last 7 days on SatNOGS again and decode all their packets from scratch">Fetch the last week again</button><span id="tl_msg" class="small"></span></div>
+      <p class="sub small" id="tl_rf"></p>
     </div>
     <div class="card" id="mq_card"><h2>Grade publishing (MQTT)</h2>
       <div id="mq_none" hidden><p class="sub">The station-side grader isn't installed on this Pi, so there are no grades to publish. To install it (and keep this dashboard), log in with PuTTY and run:</p>

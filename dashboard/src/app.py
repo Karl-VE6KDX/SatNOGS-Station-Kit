@@ -23,11 +23,11 @@ refused while an observation is running or about to start; the Settings page
 only accepts requests from itself. Keep it on your home network: never forward
 port 8080 on your router. Python standard library only.
 """
-import calendar, gzip, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import calendar, gzip, hashlib, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.45.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.46.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -427,13 +427,18 @@ def usage_take(rows, now):
                    and PIC_EXT.search(str(d.get("payload_demod")))]
             if img:
                 usage["pics"][str(o["id"])] = {"t": int(a), "sat": (sat_name(o) or "")[:60], "who": str(o.get("observer") or "")[:40], "img": img[:12]}
-            if o.get("norad_cat_id") in digi["norads"] and b > now - 7 * 86400 and digi_conf()["on"]:
+            dg = o.get("norad_cat_id") in digi["norads"] and digi_conf()["on"]
+            tl = str(o.get("norad_cat_id")) in (catalog.get("dec") or {}) and digi_conf()["tlm"]
+            if (dg or tl) and b > now - 7 * 86400:
                 fr = [d.get("payload_demod") for d in (o.get("demoddata") or [])
                       if isinstance(d, dict) and str(d.get("payload_demod") or "").startswith(PIC_HOST + "/")
                       and not PIC_EXT.search(str(d.get("payload_demod")))]
                 if fr:
-                    usage.setdefault("frames", {})[str(o["id"])] = {"t": int(a), "urls": fr[:300],
-                                                                    "norad": o.get("norad_cat_id"), "sat": (sat_name(o) or "")[:60]}
+                    e = {"t": int(a), "urls": fr[:300], "norad": o.get("norad_cat_id"), "sat": (sat_name(o) or "")[:60]}
+                    if dg:
+                        usage.setdefault("frames", {})[str(o["id"])] = e
+                    if tl:                               # telemetry keeps its own list: these aren't digipeater packets
+                        usage.setdefault("tframes", {})[str(o["id"])] = e
     return oldest
 
 
@@ -470,6 +475,9 @@ def usage_round():
     for k in [k for k, v in usage["obs"].items() if v[1] < cut]:
         del usage["obs"][k]
         usage["pics"].pop(k, None)
+    for key in ("frames", "tframes"):                  # frame lists are only used for the last week
+        for k in [k for k, v in usage.get(key, {}).items() if v["t"] < now - 8 * 86400]:
+            del usage[key][k]
     usage["at"], usage["err"] = time.time(), None
     save_usage()
 
@@ -721,16 +729,19 @@ def load_catalog():
 
 def refresh_catalog():
     d = fetch_json(f"{DB_API}/satellites/?format=json", timeout=120)
-    names = {}
+    names, decs = {}, {}
     for x in d if isinstance(d, list) else []:
         n, nm = x.get("norad_cat_id"), (x.get("name") or "").strip()
         if not n or not nm:
             continue
         alt = [a.strip() for a in re.split(r"[,;\n]", x.get("names") or "") if a.strip() and a.strip() != nm][:6]
         names[str(n)] = [nm[:60], alt]
+        dec = [t.get("decoder") for t in (x.get("telemetries") or []) if isinstance(t, dict) and t.get("decoder")]
+        if dec:
+            decs[str(n)] = [str(dec[0])[:40], str(x.get("sat_id") or "")[:40]]
     if len(names) < 100:                       # something odd came back: keep what we have
         raise RuntimeError("satellite list looks incomplete (%d)" % len(names))
-    catalog.update(at=time.time(), names=names)
+    catalog.update(at=time.time(), names=names, dec=decs)
     try:
         os.makedirs(STATE, exist_ok=True)
         with open(CATALOG_FILE + ".tmp", "w") as f:
@@ -745,7 +756,7 @@ def catalog_loop():
     time.sleep(20)
     while True:
         wait = 3600
-        if time.time() - catalog["at"] > 24 * 3600:
+        if time.time() - catalog["at"] > 24 * 3600 or "dec" not in catalog:   # older copies lack the decoder names
             try:
                 refresh_catalog()
             except Exception:
@@ -2328,17 +2339,23 @@ def digi_conf():
     try:
         c = json.load(open(DIGI_CONF))
         if isinstance(c, dict):
-            return {"on": bool(c.get("on")), "mqtt": bool(c.get("mqtt")), "topic": str(c.get("topic") or "")}
+            return {"on": bool(c.get("on")), "mqtt": bool(c.get("mqtt")), "topic": str(c.get("topic") or ""),
+                    "tlm": bool(c.get("tlm"))}
     except (OSError, ValueError):
         pass
-    return {"on": False, "mqtt": False, "topic": ""}
+    return {"on": False, "mqtt": False, "topic": "", "tlm": False}
 
 
 def save_digi_conf(body):
     topic = str(body.get("topic") or "").strip()
     if topic and (not re.fullmatch(r"[A-Za-z0-9/_.-]{1,100}", topic) or "//" in topic or topic.startswith("/")):
         raise ValueError("Topic: letters, digits and / _ . - only, like satnogs/2009/digi")
-    c = {"on": bool(body.get("on")), "mqtt": bool(body.get("mqtt")), "topic": topic}
+    c = {"on": bool(body.get("on")), "mqtt": bool(body.get("mqtt")), "topic": topic, "tlm": digi_conf()["tlm"]}
+    return write_digi_conf(c)
+
+
+def write_digi_conf(c):
+    """The grader reads this file too: it keeps each pass's frames while digipeater traffic or telemetry is on."""
     os.makedirs(os.path.dirname(DIGI_CONF), exist_ok=True)
     tmp = DIGI_CONF + ".tmp"
     with open(tmp, "w") as f:
@@ -2687,6 +2704,713 @@ def digi_mqtt(pkts, c):
             subprocess.run(cmd, capture_output=True, timeout=15)
         except subprocess.TimeoutExpired:
             break
+
+
+# ---------- telemetry from this station's own passes (2026.46.0) ----------
+# SatNOGS publishes the decoder for each satellite it knows the packet layout of (the satnogs-decoders
+# Python package, the same one SatNOGS DB uses). With telemetry on, the dashboard installs that package
+# into its own folder and decodes the frames this station received: battery, temperatures, solar panels,
+# the satellite's own messages. Decoding runs in a separate low-priority process, never during a pass.
+TLM_LIB = STATE + "/pylib"
+TLM_FILE = STATE + "/telemetry.json"
+tlm = {"sats": {}, "seen": [], "at": 0, "err": None, "inst": {"state": None, "msg": "", "at": 0}, "n_undec": 0}
+tlm_lock = threading.Lock()
+TLM_PY = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from satnogsdecoders import decoder
+def val(v):
+    if isinstance(v, bool) or v is None or isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return round(v, 6)
+    if isinstance(v, (bytes, bytearray)):
+        return v.hex()[:120]
+    return str(v).replace("\x00", "").strip()[:160]
+out = []
+for line in sys.stdin:
+    k, dec, hx = json.loads(line)
+    try:
+        cls = getattr(decoder, dec.capitalize().replace("_", ""))
+        f = decoder.get_fields(cls.from_bytes(bytes.fromhex(hx)))
+        out.append([k, {a: val(v) for a, v in f.items()}])
+    except Exception:
+        out.append([k, None])
+print(json.dumps(out))
+"""
+
+
+def tlm_have():
+    return os.path.isdir(os.path.join(TLM_LIB, "satnogsdecoders"))
+
+
+PYPI = "https://pypi.org/pypi"
+
+
+def pypi_wheel(name, version=None):
+    """(url, sha256, version) of the pure-Python wheel of a package on PyPI."""
+    st, d = http_json("%s/%s/%sjson" % (PYPI, name, (version + "/") if version else ""), timeout=60)
+    if st != 200 or not isinstance(d, dict):
+        raise RuntimeError("PyPI didn't answer for %s (%s)" % (name, st))
+    for u in d.get("urls") or []:
+        if u.get("packagetype") == "bdist_wheel" and u.get("filename", "").endswith("-none-any.whl"):
+            return u["url"], (u.get("digests") or {}).get("sha256"), d["info"]["version"], d["info"].get("requires_dist") or []
+    raise RuntimeError("no plain-Python wheel of %s on PyPI" % name)
+
+
+def tlm_install(upgrade=False):
+    """Install (or update) satnogs-decoders and the one library it needs (kaitaistruct) into the
+    dashboard's own folder, straight from PyPI: both are plain Python, so no pip or apt is needed.
+    Each download is checked against PyPI's SHA-256, and the folder is swapped in only when complete."""
+    import zipfile, io
+    def fetch(url, sha):
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=300) as r:
+            data = r.read(64 * 1024 * 1024)
+        if sha and hashlib.sha256(data).hexdigest() != sha:
+            raise RuntimeError("download of %s didn't match PyPI's checksum" % url.rsplit("/", 1)[-1])
+        return data
+
+    def job():
+        with tlm_lock:
+            tlm["inst"] = {"state": "busy", "msg": "Downloading the SatNOGS decoders from PyPI (about 2 MB)…", "at": time.time()}
+        try:
+            url, sha, ver, req = pypi_wheel("satnogs-decoders")
+            wheels = [fetch(url, sha)]
+            kv = next((re.sub(r"[~=<>!]+", "", r.split(";")[0].split("kaitaistruct", 1)[1]).strip(" ()") for r in req
+                       if r.lower().startswith("kaitaistruct")), "")
+            for cand in ([kv, ".".join(kv.split(".")[:2])] if kv else []) + [None]:
+                try:
+                    ku, ks, _, _ = pypi_wheel("kaitaistruct", cand)
+                    break
+                except RuntimeError:
+                    continue
+            wheels.append(fetch(ku, ks))
+            tmp = TLM_LIB + ".new"
+            shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(tmp)
+            tlm["inst"]["msg"] = "Unpacking…"
+            for w in wheels:
+                with zipfile.ZipFile(io.BytesIO(w)) as z:
+                    for m in z.namelist():
+                        if m.startswith("/") or ".." in m.split("/"):
+                            raise RuntimeError("unexpected file in the download: " + m)
+                    z.extractall(tmp)
+            r = subprocess.run(["python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); from satnogsdecoders import decoder", tmp],
+                               capture_output=True, text=True, timeout=300)
+            if r.returncode != 0:
+                raise RuntimeError("the decoders didn't load: " + ((r.stderr or "").strip().splitlines() or ["?"])[-1][:160])
+            old = TLM_LIB + ".old"
+            shutil.rmtree(old, ignore_errors=True)
+            if os.path.isdir(TLM_LIB):
+                os.rename(TLM_LIB, old)
+            os.rename(tmp, TLM_LIB)
+            shutil.rmtree(old, ignore_errors=True)
+            with tlm_lock:
+                tlm["inst"] = {"state": "ok", "msg": "", "at": time.time(), "ver": ver}
+        except Exception as e:
+            shutil.rmtree(TLM_LIB + ".new", ignore_errors=True)
+            with tlm_lock:
+                tlm["inst"] = {"state": "failed", "msg": str(e)[:200], "at": time.time()}
+    if tlm["inst"].get("state") != "busy":
+        threading.Thread(target=job, daemon=True).start()
+
+
+def tlm_version():
+    try:
+        for d in os.listdir(TLM_LIB):
+            m = re.match(r"satnogs_decoders-([\d.]+)\.dist-info$", d)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def tlm_decode(items):
+    """items: [(key, decoder, frame bytes)] -> {key: fields or None}, in one low-priority process."""
+    if not items:
+        return {}
+    data = "".join(json.dumps([k, d, b.hex()]) + "\n" for k, d, b in items)
+    r = subprocess.run(["nice", "-n", "19", "python3", "-c", TLM_PY, TLM_LIB], input=data, capture_output=True,
+                       text=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "decoder failed").strip().splitlines()[-1][:200])
+    return dict(json.loads(r.stdout or "[]"))
+
+
+# Highlights: the values people look for first, by name. A unit is added only when the name says it.
+TLM_PICK = [("Battery", r"bat\w*(volt|_v$|_mv$)|vbat|batt_v"), ("Battery charge", r"bat\w*(percent|pct|soc|capacity)|_soc$"),
+            ("Battery temperature", r"bat\w*temp"), ("Battery current", r"bat\w*cur"),
+            ("Solar", r"(solar|panel|pnl|sp\d?)\w*(volt|_v$|_mv$|cur|power)"), ("Computer temperature", r"(obc|cdh|cpu|mcu)\w*temp|temp\w*(obc|cdh|cpu)"),
+            ("Temperature", r"temp"), ("Uptime", r"uptime"), ("Last reset", r"(reset|reboot)\w*(reason|cause)"),
+            ("Mode", r"(operation|system|sat|op|eps|obc)_?(mode|state)(_enum)?$|^(mode|state)$"), ("Message", r"message|msg|text|greeting")]
+TLM_SKIP = re.compile(r"callsign|ssid|^ctl$|^pid$|crc|checksum|seq|count|length|version|padding|flag|id$|^time|epoch", re.I)
+TLM_BAD = {32767, -32768, 65535, 2147483647, -1}
+
+
+def tlm_unit(name, v):
+    """(value, unit) with a unit only when the field name gives it."""
+    n = name.lower()
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return v, ""
+    if n.endswith("_mv"):
+        return round(v / 1000, 2), "V"
+    if n.endswith("_ma"):
+        return v, "mA"
+    if n.endswith("_cc"):
+        return round(v / 100, 1), "°C"
+    if n.endswith("_dc"):
+        return round(v / 10, 1), "°C"
+    if re.search(r"_(c|degc|celsius)$", n):
+        return v, "°C"
+    if re.search(r"(percent|_pct|_soc)$", n):
+        return v, "%"
+    if n.endswith("_dbm"):
+        return v, "dBm"
+    if n.endswith("_ms") and "uptime" in n:
+        return round(v / 3600000, 1), "h"
+    if re.search(r"uptime\w*_(s|sec)$", n):
+        return round(v / 3600, 1), "h"
+    if re.search(r"_(v|volt|voltage)$", n) and isinstance(v, float):
+        return round(v, 2), "V"
+    return v, ""
+
+
+# Real-world values: SatNOGS's public telemetry dashboards (dashboard.satnogs.org, Grafana) hold, for each
+# satellite, a label, a unit and the conversion for every value they chart ("raw x 0.282 - 577.7", in °C).
+# The satellite teams and the SatNOGS community write these. They're read once a week per satellite heard.
+GRAFANA = "https://dashboard.satnogs.org"
+TLM_DASH_FILE = STATE + "/tlm-dash.json"
+tlm_dash = {"index": {}, "index_at": 0, "sats": {}}
+G_UNITS = {"celsius": "°C", "volt": "V", "mvolt": "mV", "amp": "A", "mamp": "mA", "watt": "W", "mwatt": "mW",
+           "percent": "%", "percentunit": "%", "degree": "°", "rotrpm": "rpm", "rotrads": "rad/s", "s": "s",
+           "lengthm": "m", "lengthkm": "km", "velocitykmh": "km/h", "velocityms": "m/s", "hertz": "Hz",
+           "dBm": "dBm", "decibel": "dB", "dtdurations": "duration", "humidity": "%", "pressurehpa": "hPa"}
+G_SKIP_UNITS = {"dateTimeAsIso", "dateTimeFromNow", "dateTimeAsUS", "dateTimeAsLocal", "time:YYYY-MM-DD HH:mm:ss"}
+
+
+def g_eval(expr, x):
+    """Evaluate a Grafana / InfluxQL math suffix such as "*0.282 - 577.7", "/ 100" or "&49152/16384" on x.
+    Numbers and + - * / % & | ^ and brackets only, with InfluxQL's (Go's) precedence. Anything else: None."""
+    toks = re.findall(r"\d+\.?\d*(?:[eE][-+]?\d+)?|\.\d+|[-+*/%&|^()]", expr.replace(" ", ""))
+    if "".join(toks) != expr.replace(" ", ""):
+        return None
+    toks = ["x"] + toks
+    pos = [0]
+    prec = {"*": 5, "/": 5, "%": 5, "&": 5, "+": 4, "-": 4, "|": 4, "^": 4}
+
+    def atom():
+        t = toks[pos[0]]; pos[0] += 1
+        if t == "x":
+            return float(x)
+        if t == "(":
+            v = binop(0); pos[0] += 1
+            return v
+        if t == "-":
+            return -atom()
+        if t == "+":
+            return atom()
+        return float(t)
+
+    def binop(lvl):
+        v = atom()
+        while pos[0] < len(toks) and toks[pos[0]] in prec and prec[toks[pos[0]]] > lvl:
+            op = toks[pos[0]]; pos[0] += 1
+            r = binop(prec[op])
+            if op in "&|^":
+                v = float({"&": int(v) & int(r), "|": int(v) | int(r), "^": int(v) ^ int(r)}[op])
+            elif op == "%":
+                v = v % r if r else 0.0
+            elif op == "/":
+                v = v / r if r else 0.0
+            else:
+                v = {"*": v * r, "+": v + r, "-": v - r}[op]
+        return v
+    try:
+        v = binop(0)
+        return v if pos[0] == len(toks) else None
+    except (IndexError, ValueError, OverflowError):
+        return None
+
+
+def g_fields(dash):
+    """{field: {label, unit, expr, map}} from a Grafana dashboard's panels (first chart of each field wins)."""
+    out = {}
+
+    def walk(panels):
+        for p in panels or []:
+            walk(p.get("panels"))
+            dfl = (p.get("fieldConfig") or {}).get("defaults") or {}
+            unit = dfl.get("unit") or ""
+            if unit in G_SKIP_UNITS:
+                continue
+            vmap = {}
+            for m in dfl.get("mappings") or []:
+                if isinstance(m, dict) and m.get("type") == "value":
+                    for k, o in (m.get("options") or {}).items():
+                        if isinstance(o, dict) and o.get("text"):
+                            vmap[str(k).strip().lower()] = str(o["text"]).strip()[:40]
+            title = re.sub(r"\s*\((C|V|A|%|mA|mV)\)\s*$", "", str(p.get("title") or "")).strip()
+            for t in p.get("targets") or []:
+                alias = str(t.get("alias") or "")
+                for sel in t.get("select") or []:
+                    f = next((x for x in sel if isinstance(x, dict) and x.get("type") == "field"), None)
+                    if not f or not f.get("params"):
+                        continue
+                    name = str(f["params"][0])
+                    if name in out or name in ("pid", "ctl", "observer", "station") or "callsign" in name:
+                        continue
+                    expr = "".join(str((x.get("params") or [""])[0]) for x in sel if isinstance(x, dict) and x.get("type") == "math")
+                    label = alias if alias and "$" not in alias else title
+                    if re.fullmatch(r"[a-z0-9_]+", label or ""):        # a raw field name used as the label
+                        label = re.sub(r"^(tlm_|bcn_|beacon_)?(mb_)?", "", label).replace("_", " ").strip().capitalize()
+                    if not label or re.search(r"frame|leaderboard|observer|station", label, re.I):
+                        continue
+                    if not (unit in G_UNITS or vmap or expr):
+                        continue                         # a plain counter: nothing to convert
+                    out[name] = {"label": label[:40], "unit": unit, "expr": expr, "map": vmap}
+    walk(dash.get("panels"))
+    return out
+
+
+def tlm_dash_for(norad, name):
+    """Conversions for one satellite from its SatNOGS dashboard, or {} if it has none. Cached a week."""
+    now = time.time()
+    c = tlm_dash["sats"].get(str(norad))
+    if c and now - c.get("at", 0) < 7 * 86400:
+        return c.get("fields") or {}
+    if now - tlm_dash["index_at"] > 7 * 86400:
+        st, d = http_json(GRAFANA + "/api/search?type=dash-db&limit=5000", timeout=60)
+        if st == 200 and isinstance(d, list):
+            tlm_dash["index"] = {re.sub(r"[^a-z0-9]", "", x.get("title", "").lower()): x.get("uid") for x in d
+                                 if x.get("uid") and x.get("folderTitle") == "Telemetry"}
+            tlm_dash["index_at"] = now
+    names = [name] + list((catalog["names"].get(str(norad)) or ["", []])[1])
+    uid = next((tlm_dash["index"].get(re.sub(r"[^a-z0-9]", "", (n or "").lower())) for n in names
+                if tlm_dash["index"].get(re.sub(r"[^a-z0-9]", "", (n or "").lower()))), None)
+    fields = {}
+    if uid:
+        st, d = http_json("%s/api/dashboards/uid/%s" % (GRAFANA, urllib.parse.quote(uid)), timeout=60)
+        if st == 200 and isinstance(d, dict):
+            fields = g_fields(d.get("dashboard") or {})
+    tlm_dash["sats"][str(norad)] = {"at": now, "uid": uid, "fields": fields}
+    try:
+        with open(TLM_DASH_FILE + ".tmp", "w") as f:
+            json.dump(tlm_dash, f, separators=(",", ":"))
+        os.replace(TLM_DASH_FILE + ".tmp", TLM_DASH_FILE)
+    except OSError:
+        pass
+    return fields
+
+
+def fmt_duration(sec):
+    sec = int(sec)
+    d, h, m = sec // 86400, sec % 86400 // 3600, sec % 3600 // 60
+    return ("%d d %d h" % (d, h)) if d else ("%d h %d min" % (h, m)) if h else ("%d min" % m)
+
+
+DUR_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "dtdurations": 1}
+OUT_OF_RANGE = "out of range"
+
+
+def plausible(val, unit):
+    """False for values a small satellite can't physically have: almost always a "no reading" marker
+    or a counter read the wrong way. They're shown as out of range rather than as a wrong number."""
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return True
+    lim = {"A": 20, "mA": 20000, "V": 60, "mV": 60000, "W": 200, "mW": 200000}.get(unit)
+    if lim is not None:
+        return abs(val) <= lim
+    if unit == "°C":
+        return -150 <= val <= 200
+    if unit == "%":
+        return -1 <= val <= 101
+    return True
+
+
+def tlm_convert(key, v, conv):
+    """(label or None, value, unit) for one field: SatNOGS's conversion when there is one, else the
+    decoder's own unit (from the field's name), else the raw value with no unit."""
+    c = conv.get(key)
+    if c and v is not None:
+        mk = str(v).strip().lower()
+        if c["map"] and mk in c["map"]:
+            return c["label"], c["map"][mk], ""
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            x = g_eval(c["expr"], v) if c["expr"] else float(v)
+            if x is not None:
+                u = c["unit"]
+                if u in DUR_UNITS:
+                    sec = x * DUR_UNITS[u]
+                    if sec < 0:
+                        return c["label"], OUT_OF_RANGE, ""
+                    return (c["label"], fmt_duration(sec), "") if sec >= 120 else (c["label"], round(sec), "s")
+                unit = G_UNITS.get(u, "")
+                if u == "mvolt":
+                    x, unit = x / 1000, "V"
+                if not plausible(x, unit):
+                    return c["label"], OUT_OF_RANGE, ""
+                x = round(x, 3 if abs(x) < 10 else 2 if abs(x) < 100 else 1)
+                return c["label"], int(x) if x == int(x) and abs(x) >= 100 else x, unit
+    val, unit = tlm_unit(key, v)
+    if not plausible(val, unit):
+        return None, OUT_OF_RANGE, ""
+    return None, val, unit
+
+
+def tlm_highlights(fields, conv=None):
+    """The values people look for first. With SatNOGS conversions: picked by their real labels."""
+    conv = conv or {}
+    if conv:
+        out, used = [], set()
+        cands = [k for k in conv if k in fields and fields[k] is not None
+                 and not (isinstance(fields[k], (int, float)) and not isinstance(fields[k], bool) and fields[k] in TLM_BAD and not conv[k]["expr"])
+                 and not (fields[k] == 0 and TLM_NOREAD.search(k))]
+        labels = set()
+
+        def add(k, fallback):
+            lab, val, unit = tlm_convert(k, fields[k], conv)
+            if val == OUT_OF_RANGE:
+                return False
+            lab = lab or fallback
+            if lab.lower() in labels:                    # two values called "MCU": add the subsystem
+                lab = "%s (%s)" % (lab, k.split("_")[0].upper())
+                if lab.lower() in labels:
+                    return False
+            labels.add(lab.lower())
+            out.append([lab, k, val, unit]); used.add(k)
+            return True
+        for label, rx in TLM_PICK:
+            for k in cands:
+                if k not in used and re.search(rx, conv[k]["label"] + " " + k, re.I) and add(k, label):
+                    break
+        for k in cands:                                  # then the rest of the dashboard's values, in its order
+            if len(out) >= 8:
+                break
+            if k not in used and (conv[k]["unit"] in G_UNITS or conv[k]["map"]):
+                add(k, conv[k]["label"])
+        if out:
+            return out[:8]
+    return tlm_highlights_by_name(fields)
+
+
+def tlm_highlights_by_name(fields):
+    out, used = [], set()
+    for label, rx in TLM_PICK:
+        for k, v in fields.items():
+            if k in used or TLM_SKIP.search(k) or not re.search(rx, k, re.I):
+                continue
+            if v is None or v == "" or (isinstance(v, (int, float)) and v in TLM_BAD):
+                continue
+            if v == 0 and TLM_NOREAD.search(k):
+                continue                                # no reading from the power board
+            if label == "Message" and not isinstance(v, str):
+                continue
+            val, unit = tlm_unit(k, v)
+            if not plausible(val, unit):
+                continue
+            out.append([label, k, val, unit])
+            used.add(k)
+            break
+        if len(out) >= 8:
+            break
+    return out
+
+
+TLM_NOREAD = re.compile(r"bat\w*(volt|_v$|_mv$|percent|pct|soc)|vbat|batt_v|^uab$", re.I)
+TLM_HDR = re.compile(r"^(csp_hdr_\w+|\w*callsign|\w*ssid|ctl|pid|crc\w*|checksum|packet_(type|length)|"
+                     r"(ax25|frame|ccsds)_\w+|length|sync\w*|preamble)$", re.I)
+
+
+def tlm_store(norad, name, oid, t, fields):
+    """Adds one decoded packet. Packets with only addressing (headers) are skipped. Satellites send several
+    kinds of packet, so values from each are kept, every value at its latest reading."""
+    if not any(not TLM_HDR.match(k) for k in fields):
+        tlm["n_hdr"] = tlm.get("n_hdr", 0) + 1
+        return
+    s = tlm["sats"].setdefault(str(norad), {"name": name, "frames": 0, "hist": {}, "fields": {}, "ft": {}})
+    s.update(name=name, frames=s.get("frames", 0) + 1)
+    s.setdefault("fields", {}); s.setdefault("ft", {})
+    for k, v in fields.items():
+        if v == 0 and not isinstance(v, bool) and TLM_NOREAD.search(k) and s["fields"].get(k):
+            continue                                    # a zero battery reading means "no reading"
+        if t >= s["ft"].get(k, 0):
+            s["fields"][k], s["ft"][k] = v, int(t)
+    if t >= s.get("t", 0):
+        s.update(t=int(t), obs=oid)
+    s["hl"] = tlm_highlights(s["fields"])            # recomputed with SatNOGS's conversions in tlm_report
+    keep = {h[1] for h in tlm_highlights({k: v for k, v in fields.items() if not TLM_HDR.match(k)},
+                                        (tlm_dash["sats"].get(str(norad)) or {}).get("fields"))}
+    for k in keep:                                     # raw readings over time; converted when shown
+        v = fields.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            h = s["hist"].setdefault(k, [])
+            h.append([int(t), v])
+            h.sort()
+            del h[:-300]
+
+
+TLM_RUN = threading.Lock()                          # one decode at a time (the loop and "Fetch the last week again")
+
+
+def tlm_round():
+    if not TLM_RUN.acquire(blocking=False):
+        return
+    try:
+        tlm_round_inner()
+    finally:
+        TLM_RUN.release()
+
+
+def tlm_refetch():
+    """Fetch the last week of this station's passes from SatNOGS again, collect the packets of every
+    satellite with a decoder and decode everything from scratch. Runs in the background."""
+    def say(state, msg):
+        with tlm_lock:
+            tlm["refetch"] = {"state": state, "msg": msg, "at": time.time()}
+
+    def job():
+        try:
+            if not tlm_have():
+                raise RuntimeError("the SatNOGS decoders aren't installed yet")
+            sid, decs, cut = station_id(), catalog.get("dec") or {}, time.time() - 7 * 86400
+            url, page, passes, nfr = "%s/observations/?ground_station=%s&format=json" % (API, sid), 0, 0, 0
+            while url and page < 25:
+                page += 1
+                say("busy", "Reading this station's passes from SatNOGS (page %d)…" % page)
+                rows, url = fetch_json(url, timeout=30, want_next=True)
+                oldest = None
+                for o in rows or []:
+                    a = iso_s(o.get("start") or "")
+                    if not a:
+                        continue
+                    oldest = a if oldest is None else min(oldest, a)
+                    obs_cache.setdefault(str(o["id"]), {k: o.get(k) for k in ("tle0", "norad_cat_id", "start", "end", "max_altitude",
+                                                                              "transmitter_mode", "status")})
+                    if a < cut or str(o.get("norad_cat_id")) not in decs:
+                        continue
+                    fr = [d.get("payload_demod") for d in (o.get("demoddata") or [])
+                          if isinstance(d, dict) and str(d.get("payload_demod") or "").startswith(PIC_HOST + "/")
+                          and not PIC_EXT.search(str(d.get("payload_demod")))]
+                    obs_cache[str(o["id"])] = {k: o.get(k) for k in ("tle0", "norad_cat_id", "start", "end", "max_altitude",
+                                                                    "transmitter_mode", "status")}
+                    if fr:
+                        with lock:
+                            usage.setdefault("tframes", {})[str(o["id"])] = {"t": int(a), "urls": fr[:300],
+                                                                            "norad": o.get("norad_cat_id"), "sat": (sat_name(o) or "")[:60]}
+                        passes += 1
+                        nfr += len(fr[:300])
+                if oldest is not None and oldest < cut:
+                    break
+                time.sleep(1)
+            save_obs_cache()
+            save_usage()
+            say("busy", "Decoding the packets kept on this Pi…")
+            with TLM_RUN:
+                with tlm_lock:
+                    tlm.update(sats={}, seen=[], n_undec=0, n_fail=0, n_hdr=0)
+                TLM_NAMES.clear()
+                tlm_round_inner(lambda i, n: say("busy", "Downloading and decoding packets from SatNOGS: %d of %d "
+                                                       "(%d passes). Results appear as it goes." % (i, n, passes)))
+            with tlm_lock:
+                n = sum(x.get("frames", 0) for x in tlm["sats"].values())
+            say("ok", "Done: %d packets with values from %d satellites (%d passes from SatNOGS, plus the packets kept on this Pi)."
+                % (n, len(tlm["sats"]), passes))
+        except Exception as e:
+            say("failed", str(e)[:200])
+    if (tlm.get("refetch") or {}).get("state") != "busy":
+        say("busy", "Starting…")
+        threading.Thread(target=job, daemon=True).start()
+
+
+def tlm_process(frames, seen):
+    """Decode a batch of (hash, raw, obs id, time) and store the results straight away."""
+    decs, items, meta = catalog.get("dec") or {}, [], {}
+    for h, raw, oid, t, norad, name in frames:
+        if h in seen or h in meta:
+            continue
+        seen.add(h)
+        dec = decs.get(str(norad))
+        if not dec:
+            tlm["n_undec"] = tlm.get("n_undec", 0) + 1
+            continue
+        meta[h] = (norad, name, oid, t)
+        items.append((h, dec[0], raw))
+    got = {}
+    for i in range(0, len(items), 400):
+        got.update(tlm_decode(items[i:i + 400]))
+    for norad, name in {(m[0], m[1]) for h, m in meta.items() if got.get(h)}:
+        try:
+            tlm_dash_for(norad, name)                   # SatNOGS's labels, units and conversions
+        except Exception:
+            pass
+    with tlm_lock:
+        for h, f in got.items():
+            if f:
+                norad, name, oid, t = meta[h]
+                tlm_store(norad, name, oid, t, f)
+            else:
+                tlm["n_fail"] = tlm.get("n_fail", 0) + 1      # a packet type the decoder doesn't know
+        tlm["seen"] = list(seen)[-30000:]
+        tlm["at"] = time.time()
+        tlm_save()
+
+
+def tlm_round_inner(progress=None):
+    if not tlm_have():
+        return
+    if sched_guard() or (light_pi() and pass_now(station_id())[0]):
+        return                                          # never while recording
+    seen = set(tlm["seen"])
+    # 1. packets the grader kept on this Pi. Each pass's satellite is looked up once (cached); at most
+    #    20 new lookups a round, so a busy station never runs into SatNOGS's request limit.
+    try:
+        names = sorted(os.listdir(FRAMES))
+    except OSError:
+        names = []
+    frames, lookups = [], 0
+    for n in names:
+        m = FRAME_RE.match(n)
+        if not m or n in TLM_NAMES:
+            continue
+        oid = m.group(1)
+        if str(oid) not in obs_cache:
+            if lookups >= 20:
+                continue                                # next round
+            lookups += 1
+        try:
+            norad, name = obs_norad(oid)
+        except Exception:
+            continue                                    # try again next round
+        try:
+            path = os.path.join(FRAMES, n)
+            raw = frame_bytes(open(path, "rb").read(65536))   # the client wraps each packet in JSON (base64 "pdu")
+        except OSError:
+            continue
+        TLM_NAMES.add(n)
+        frames.append((hashlib.sha1(raw).hexdigest()[:16], raw, oid, frame_time(n, os.path.getmtime(path)), norad, name))
+    if frames:
+        tlm_process(frames, seen)
+    # 2. packets of the last week's passes on SatNOGS, downloaded and decoded in batches of 150
+    with lock:
+        both = dict(usage.get("frames", {}), **usage.get("tframes", {}))
+        todo = [(oid, u, d) for oid, d in both.items() if d["t"] > time.time() - 7 * 86400 for u in d["urls"]
+                if ("u:" + u) not in seen]
+    for i in range(0, len(todo), 150):
+        if progress:
+            progress(i, len(todo))
+        batch = []
+        for oid, u, d in todo[i:i + 150]:
+            try:
+                with urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=20) as r:
+                    raw = frame_bytes(r.read(65536))
+            except Exception:
+                continue
+            seen.add("u:" + u)
+            batch.append((hashlib.sha1(raw).hexdigest()[:16], raw, oid, frame_time(u, d["t"]), d.get("norad"), d.get("sat") or ""))
+        tlm_process(batch, seen)
+
+
+TLM_NAMES = set()                                    # frame files already read (they never change)
+
+
+def tlm_new_files():
+    """True when the grader has kept frame files this loop hasn't read yet (a cheap directory listing)."""
+    try:
+        return any(FRAME_RE.match(n) and n not in TLM_NAMES for n in os.listdir(FRAMES))
+    except OSError:
+        return False
+
+
+def tlm_save():
+    try:
+        with open(TLM_FILE + ".tmp", "w") as f:
+            json.dump({k: tlm.get(k, 0) for k in ("sats", "seen", "n_undec", "n_fail", "n_hdr")}, f, separators=(",", ":"))
+        os.replace(TLM_FILE + ".tmp", TLM_FILE)
+    except OSError:
+        pass
+
+
+def tlm_loop():
+    try:
+        d = json.load(open(TLM_FILE))
+        tlm.update({k: d[k] for k in ("sats", "seen", "n_undec", "n_fail", "n_hdr") if k in d})
+        try:
+            tlm_dash.update(json.load(open(TLM_DASH_FILE)))
+        except (OSError, ValueError):
+            pass
+        for n in [n for n, s in tlm["sats"].items() if not any(not TLM_HDR.match(k) for k in s.get("fields") or {})]:
+            del tlm["sats"][n]                          # header-only entries from the first test build
+    except (OSError, ValueError):
+        pass
+    time.sleep(60)
+    last = 0
+    while True:
+        c = digi_conf()
+        # every 2 minutes look for new packet files (cheap); decode as soon as there are any, and
+        # at least every 10 minutes for passes fetched back from SatNOGS
+        if c["tlm"] and (tlm_new_files() or time.time() - last > 600 or not tlm_have()):
+            last = time.time()
+            if not tlm_have() and tlm["inst"].get("state") not in ("busy", "failed"):
+                tlm_install()
+            elif tlm_have() and time.time() - os.path.getmtime(TLM_LIB) > 30 * 86400 and tlm["inst"].get("state") != "busy":
+                os.utime(TLM_LIB)
+                tlm_install(upgrade=True)                # new satellites get decoders: refresh monthly
+            try:
+                tlm_round()
+                tlm["err"] = None
+            except Exception as e:
+                tlm["err"] = str(e)[:200]
+        time.sleep(120)
+
+
+TLM_CONF = STATE + "/telemetry-conf.json"
+
+
+def tlm_hidden():
+    try:
+        return {str(n) for n in json.load(open(TLM_CONF)).get("hidden") or []}
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def save_tlm_hidden(norads):
+    h = sorted({int(n) for n in norads if 0 < int(n) < 10 ** 7})[:500]
+    with open(TLM_CONF + ".tmp", "w") as f:
+        json.dump({"hidden": h}, f)
+    os.replace(TLM_CONF + ".tmp", TLM_CONF)
+
+
+def tlm_report():
+    c = digi_conf()
+    hidden = tlm_hidden()
+    decs = catalog.get("dec") or {}
+    with tlm_lock:
+        sats = []
+        for n, s in tlm["sats"].items():
+            conv = (tlm_dash["sats"].get(n) or {}).get("fields") or {}
+            f = s.get("fields") or {}
+            hl = tlm_highlights(f, conv)
+            hist = {}
+            for label, k, val, unit in hl:
+                h = (s.get("hist") or {}).get(k)
+                if h and isinstance(val, (int, float)):
+                    pts = [[t, tlm_convert(k, v, conv)[1]] for t, v in h]
+                    hist[k] = [p for p in pts if isinstance(p[1], (int, float))]
+            shown = {}
+            for k, v in f.items():
+                lab, val, unit = tlm_convert(k, v, conv)
+                if lab or unit:
+                    shown[k] = [lab or "", val, unit]
+            dash = tlm_dash["sats"].get(n) or {}
+            sats.append({"norad": int(n), "name": s.get("name"), "t": s.get("t"), "obs": s.get("obs"), "frames": s.get("frames"),
+                         "hidden": n in hidden,
+                         "hl": hl, "fields": f, "shown": shown, "hist": hist, "sat_id": (decs.get(n) or ["", ""])[1],
+                         "dash": (GRAFANA + "/d/" + dash["uid"]) if dash.get("uid") else None})
+        sats.sort(key=lambda x: -(x["t"] or 0))
+        return {"on": c["tlm"], "installed": tlm_have(), "ver": tlm_version(), "inst": tlm["inst"], "err": tlm["err"],
+                "at": tlm["at"], "sats": sats, "undecodable": tlm.get("n_undec", 0), "decoders": len(decs),
+                "failed": tlm.get("n_fail", 0), "headers": tlm.get("n_hdr", 0), "refetch": tlm.get("refetch")}
 
 
 def digi_loop():
@@ -3951,7 +4675,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         qs = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
-        if path == "/":
+        if path in ("/", "/view"):                      # /view: the full-screen classroom view of the same page
             self.send(200, PAGE, "text/html; charset=utf-8")
         elif path == "/api/status":
             self.send(200, status())
@@ -3973,6 +4697,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 days = 7
             self.send(200, digi_report(days, (qs.get("beacons") or ["0"])[0] == "1"))
+        elif path == "/api/telemetry":
+            self.send(200, tlm_report())
         elif path == "/api/digi/config":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -4260,6 +4986,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "msg": ("Digipeater traffic is on: the grader keeps each pass's frames from now on, "
                                                      "and the last week's passes come from SatNOGS within the hour." if c["on"]
                                                      else "Digipeater traffic is off.")})
+
+        if path == "/api/telemetry/refetch":
+            if not digi_conf()["tlm"]:
+                return self.send(409, {"error": "Switch telemetry on and save first."})
+            tlm_refetch()
+            return self.send(200, {"ok": True, "msg": "Fetching the last week from SatNOGS… this takes a few minutes."})
+
+        if path == "/api/telemetry/config":
+            c = digi_conf()
+            c["tlm"] = bool(body.get("on"))
+            write_digi_conf(c)
+            if isinstance(body.get("hidden"), list):
+                try:
+                    save_tlm_hidden(body["hidden"])
+                except (TypeError, ValueError):
+                    return self.send(400, {"error": "bad satellite list"})
+            if c["tlm"] and not tlm_have():
+                tlm["inst"]["state"] = None
+                tlm_install()
+            return self.send(200, {"ok": True, "msg": ("Telemetry is on. The SatNOGS decoders are being installed (a minute or two); "
+                                                     "then the last week's passes are decoded within about 10 minutes, and each "
+                                                     "new pass after it ends." if c["tlm"] and not tlm_have() else
+                                                     "Telemetry is on: new passes are decoded within about 10 minutes of ending."
+                                                     if c["tlm"] else "Telemetry is off.")})
 
         if path == "/api/sstv":
             if not grader_installed():
@@ -4601,4 +5351,5 @@ if __name__ == "__main__":
         threading.Thread(target=share_loop, daemon=True).start()
         threading.Thread(target=park_loop, daemon=True).start()
         threading.Thread(target=wifi_loop, daemon=True).start()
+        threading.Thread(target=tlm_loop, daemon=True).start()
         ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
