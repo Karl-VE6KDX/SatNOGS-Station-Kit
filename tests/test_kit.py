@@ -1259,3 +1259,10 @@ class GrOnly(unittest.TestCase):
         self.assertEqual([p["norad"] for p in found], [gr_norad])
         self.assertEqual(found[0]["pick"], "GRDATA")
         self.assertIn("f_gr", dash.PAGE)
+
+
+class RotatorRange(unittest.TestCase):
+    def test_test_accepts_450_and_180(self):
+        src = open(os.path.join(ROOT, "dashboard", "src", "app.py")).read()
+        self.assertIn("0 <= az <= 450 and 0 <= el <= 180", src)
+        self.assertNotIn("Azimuth 0-360", src)

@@ -5237,9 +5237,10 @@ bootcmd:
                         az, el = float(body.get("az")), float(body.get("el"))
                     except (TypeError, ValueError):
                         return self.send(400, {"error": "Azimuth and elevation must be numbers."})
-                    top = 180 if rotor_info()["flip"] else 90
-                    if not (0 <= az <= 360 and 0 <= el <= top):
-                        return self.send(400, {"error": "Azimuth 0-360 and elevation 0-%d, please." % top})
+                    # up to 450° and 180°: rotators such as the Yaesu G-5500 turn past north and tip over the top;
+                    # a controller that can't go that far refuses or stops at its limit itself
+                    if not (0 <= az <= 450 and 0 <= el <= 180):
+                        return self.send(400, {"error": "Azimuth 0-450 and elevation 0-180, please."})
                 if cmd == "setpark":
                     save_park(az=az, el=el)
                     return self.send(200, {"ok": True, "park": rotor_park()})
@@ -5617,7 +5618,7 @@ bootcmd:
         </div>
         <div class="setpane grid2" data-pane="rotor" hidden>
         <div class="card" id="rt_card"><h2>Rotator test</h2>
-          <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one.</p><details class="more small sub"><summary>More</summary>Locked during passes and for 10 minutes before one.</details>
+          <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one.</p><details class="more small sub"><summary>More</summary>Locked during passes and for 10 minutes before one. Azimuth goes up to 450° and elevation up to 180°, for rotators that turn past north and tip over the top (the Yaesu G-5500 does both): 400° is north-east reached clockwise through north, and elevation 100° points 10° past straight up. A rotator that can't do that refuses or stops at its own limit.</details>
           <p class="small" id="rt_none" hidden></p>
           <div id="rt_form">
             <div class="rtpos"><div><span class="sub small">Azimuth</span><b id="rt_az">–</b></div><div><span class="sub small">Elevation</span><b id="rt_el">–</b></div><button type="button" class="mini" id="rt_read">Read</button></div>

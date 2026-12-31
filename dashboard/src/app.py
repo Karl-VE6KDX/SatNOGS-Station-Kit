@@ -5213,9 +5213,10 @@ class Handler(BaseHTTPRequestHandler):
                     az, el = float(body.get("az")), float(body.get("el"))
                 except (TypeError, ValueError):
                     return self.send(400, {"error": "Azimuth and elevation must be numbers."})
-                top = 180 if rotor_info()["flip"] else 90
-                if not (0 <= az <= 360 and 0 <= el <= top):
-                    return self.send(400, {"error": "Azimuth 0-360 and elevation 0-%d, please." % top})
+                # up to 450° and 180°: rotators such as the Yaesu G-5500 turn past north and tip over the top;
+                # a controller that can't go that far refuses or stops at its limit itself
+                if not (0 <= az <= 450 and 0 <= el <= 180):
+                    return self.send(400, {"error": "Azimuth 0-450 and elevation 0-180, please."})
             if cmd == "setpark":
                 save_park(az=az, el=el)
                 return self.send(200, {"ok": True, "park": rotor_park()})
