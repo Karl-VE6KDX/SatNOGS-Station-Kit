@@ -27,7 +27,7 @@ import calendar, gzip, hashlib, json, os, re, shutil, subprocess, sys, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.46.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.47.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -1077,6 +1077,8 @@ RANGES = {"satnogs_station_lat": (-90, 90), "satnogs_station_lon": (-180, 180),
 
 def yaml_value(raw):
     raw = raw.strip()
+    if raw.startswith("!unsafe "):
+        raw = raw[8:].strip()
     if raw[:1] == "'" and raw[-1:] == "'" and len(raw) >= 2:
         return raw[1:-1].replace("''", "'")
     if raw[:1] == '"' and raw[-1:] == '"' and len(raw) >= 2:
@@ -1184,7 +1186,8 @@ def write_config(clean):
 def fmt(k, v):
     if KINDS.get(k) == "bool":
         return v
-    return "'" + str(v).replace("'", "''") + "'"
+    q = "'" + str(v).replace("'", "''") + "'"
+    return "!unsafe " + q if k in UNSAFE_KEYS else q
 
 
 def backups():
@@ -1690,6 +1693,8 @@ def candidates(meta=None):
     sats = {}
     stats, here = tx_stats(), ({} if other else own_record())
     refused = refused_set(meta.get("id") if other else station_id())
+    mc = None if other else meteor_conf()
+    m_sats = set(mc["sats"]) if mc and mc["on"] else set()
     for x in db_cached("transmitters", "/transmitters/?format=json"):
         f, n = x.get("downlink_low"), x.get("norad_cat_id")
         if (not f or n not in tles or not x.get("alive") or x.get("status") != "active"
@@ -1713,6 +1718,10 @@ def candidates(meta=None):
             t["net"] = net
         t["new"] = not net or net[3] < MIN_VETTED
         t["rare"] = rarely_heard(net, here.get(n))
+        if n in m_sats and re.search(r"IQ recording", x.get("description") or "", re.I):
+            t["iq"] = True                # Meteor pictures: the one wide enough for SatDump
+            t["rare"] = False
+            t["desc"] = "Meteor pictures · " + t["desc"]
         if x["uuid"] in refused:
             t["refused"] = True
         if here.get(n):
@@ -2112,9 +2121,13 @@ def first_tx(txs):
 
 
 def choose_tx(txs, entry, gr_on):
-    """Transmitter for a pass. With the satellite's GR tick on (the default) and gr-satellites
+    """Transmitter for a pass. With Meteor pictures on, Meteor's "LRPT IQ recording usage" transmitter
+    (the one SatNOGS has heard most often). With the satellite's GR tick on (the default) and gr-satellites
     usable, the one gr-satellites decodes; otherwise the saved one, else the first in range."""
     saved = (entry or {}).get("tx")
+    iq = [t for t in txs if t.get("iq")]
+    if iq:                                   # Meteor pictures on: the IQ recording transmitter heard best
+        return max(iq, key=lambda t: ((t.get("net") or [0])[0], t["uuid"] == saved))["uuid"]
     if gr_on and (entry or {}).get("gr", True) is not False:
         good = [t for t in txs if t.get("gr") and not t.get("fv")] or [t for t in txs if t.get("gr")]
         if good:
@@ -2145,19 +2158,28 @@ def pretick(found, pr, limit=PRETICK_MAX):
     return chosen
 
 
-def manual_find(hours, min_el, prio_only, target=None, only=None, kind=None, skip_rare=False):
+def manual_find(hours, min_el, prio_only, target=None, only=None, kind=None, skip_rare=False, gr_only=False):
     def job():
         cfg = sched_cfg()
         norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
         if only:
             norads = set(only) if norads is None else norads & set(only)
+        if gr_only:                            # only satellites gr-satellites can decode
+            norads = set(GRSAT_FREQS) if norads is None else norads & set(GRSAT_FREQS)
         # satellites you picked by name are always shown, marked, so you can still choose them
         found = compute_passes(hours, min_el, norads, target, kind, skip_rare and not only)
+        if gr_only:
+            for p in found:
+                p["tx"].sort(key=lambda t: not t.get("gr"))
+            found = [p for p in found if any(t.get("gr") for t in p["tx"])]
         pr = {p["norad"]: p for p in cfg["priorities"]}
         gr_on = gr_on_for(target)
         for p in found:
             p["prio"] = pr.get(p["norad"], {}).get("prio", 0)
-            if kind:                           # the transmitter of the type asked for, GR one first
+            if gr_only:                        # the GR transmitter (of the type asked for, if any)
+                of = [t for t in p["tx"] if t.get("gr") and (not kind or t.get("kind") == kind)] or [t for t in p["tx"] if t.get("gr")]
+                p["pick"] = choose_tx(of, pr.get(p["norad"]), True)
+            elif kind:                         # the transmitter of the type asked for, GR one first
                 of = [t for t in p["tx"] if t.get("kind") == kind]
                 p["pick"] = choose_tx(of, pr.get(p["norad"]), gr_on) if of else choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
             else:
@@ -2221,6 +2243,8 @@ def sched_state():
     with lock:
         s = {k: sched[k] for k in ("busy", "what", "found", "found_at", "found_station", "error", "log", "last_auto")}
     s.update(grsat_on=gr_on_for(None), gr_norads=sorted(GRSAT_FREQS), gr_version=GRSAT_VERSION)
+    mc = meteor_conf()
+    s["meteor_sats"] = mc["sats"] if mc["on"] else []
     s.update(cfg=cfg, guard_find=guard_find(), light_pi=light_pi(), have_sgp4=HAVE_SGP4, have_net_token=bool(nettok), have_db_token=bool(dbtok),
              next_auto=(s["last_auto"] + 3600) if (cfg.get("auto") and s["last_auto"]) else None)
     return s
@@ -3491,6 +3515,151 @@ def save_sstv(body):
     return c
 
 
+# ---------- Meteor-M weather pictures (recorded and decoded by the grader, see grade_watcher.py) ----------
+M_DIR = os.path.join(NF_DIR, "meteor")
+M_CONF = os.path.join(M_DIR, "conf.json")
+METEOR_SATS = [57166, 59051]                    # METEOR M2-3, M2-4: LRPT on 137 MHz
+M_SCRIPT = "python3 /opt/satnogs-non-free/kit_meteor.py %s {{ID}} {{BAUD}} {{SCRIPT_NAME}} {{TLE}}"
+M_KEYS = {"satnogs_pre_observation_script": M_SCRIPT % "pre", "satnogs_post_observation_script": M_SCRIPT % "post"}
+UNSAFE_KEYS = set(M_KEYS)                       # written as !unsafe so Ansible leaves the {{...}} alone
+m_inst = {"state": "", "msg": "", "lines": [], "at": 0}
+m_env = {"at": 0, "val": None}
+
+
+def meteor_conf():
+    try:
+        c = json.load(open(M_CONF))
+        if isinstance(c, dict):
+            return {"on": bool(c.get("on")), "upload": bool(c.get("upload", True)),
+                    "sats": [int(n) for n in c.get("sats", METEOR_SATS) if str(n).isdigit()] or list(METEOR_SATS)}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"on": False, "upload": True, "sats": list(METEOR_SATS)}
+
+
+def satdump_version():
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${Status} ${Version}", "satdump"], capture_output=True, text=True)
+    m = re.match(r"install ok installed (\S+)", r.stdout or "")
+    return m.group(1) if m and shutil.which("satdump") else None
+
+
+def satdump_candidate():
+    r = subprocess.run(["apt-cache", "policy", "satdump"], capture_output=True, text=True, timeout=60)
+    m = re.search(r"Candidate:\s*(\S+)", r.stdout or "")
+    return m.group(1) if m and m.group(1) != "(none)" else None
+
+
+def satdump_install():
+    """apt install satdump (Debian 13 has it), in the background with progress for the Settings card."""
+    def job():
+        def run(cmd):
+            p = subprocess.Popen(["nice", "-n", "10"] + cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+            for line in p.stdout:
+                line = line.rstrip()
+                if line:
+                    m_inst["lines"] = (m_inst["lines"] + [line])[-12:]
+                    if re.match(r"(Unpacking|Setting up|Get:\d+)", line):
+                        m_inst["msg"] = line[:120]
+            return p.wait()
+        m_inst.update(state="busy", msg="Updating the list of software packages…", lines=[], at=time.time())
+        try:
+            run(["apt-get", "update"])
+            if not satdump_candidate():
+                raise RuntimeError("SatDump isn't in this Pi's software sources. Debian 13 (trixie) has it; "
+                                   "older systems (Raspberry Pi OS bookworm) don't")
+            m_inst["msg"] = "Installing SatDump (on a Pi 3 this can take 10 minutes or more)…"
+            if run(["apt-get", "install", "-y", "--no-install-recommends", "satdump"]) != 0 or not satdump_version():
+                raise RuntimeError("apt-get couldn't install it: " + (m_inst["lines"][-1] if m_inst["lines"] else "?"))
+            m_inst.update(state="ok", msg="", at=time.time())
+        except Exception as e:
+            m_inst.update(state="failed", msg=str(e)[:240], at=time.time())
+    if m_inst["state"] != "busy":
+        threading.Thread(target=job, daemon=True).start()
+
+
+def m_hooks():
+    """'ours', 'none', or 'other' (someone set their own before/after-pass scripts)."""
+    vals, _ = read_config()
+    have = {k: (vals.get(k) or "").strip() for k in M_KEYS}
+    if all(have[k] == M_KEYS[k] for k in M_KEYS):
+        return "ours"
+    if not any(have.values()) or all(not v or "kit_meteor.py" in v for v in have.values()):
+        return "none"
+    return "other"
+
+
+def m_client_env():
+    """Whether the running SatNOGS client has the before-pass script (checked once a minute)."""
+    if time.time() - m_env["at"] > 60:
+        r = subprocess.run(["docker", "exec", CLIENT, "printenv", "SATNOGS_PRE_OBSERVATION_SCRIPT"],
+                           capture_output=True, text=True, timeout=30)
+        m_env.update(at=time.time(), val=(r.stdout or "").strip())
+    return m_env["val"]
+
+
+def meteor_view():
+    c = meteor_conf()
+    try:
+        log = json.load(open(os.path.join(M_DIR, "log.json")))[:8]
+    except (OSError, ValueError):
+        log = []
+    hooks = m_hooks()
+    env = m_client_env() if hooks == "ours" else None
+    return dict(c, grader=grader_installed(), satdump=satdump_version(), install=dict(m_inst),
+                hooks=hooks, hooks_live=bool(env) and "kit_meteor.py pre {{ID}}" in env, applying=apply_state()["running"],
+                in_prio=sorted(n for n in c["sats"] if any(p["norad"] == n for p in sched_cfg()["priorities"])),
+                names={str(n): sat_name({"norad_cat_id": n}) or str(n) for n in set(c["sats"])}, log=log,
+                recorder=os.path.exists(os.path.join(NF_DIR, "kit_meteor.py")))
+
+
+def save_meteor(body):
+    """Returns (status, reply). Switching on: SatDump installed if needed, the before/after-pass
+    scripts set in config.yml and applied (which restarts the client, so not during a pass)."""
+    c = meteor_conf()
+    on, up = bool(body.get("on")), bool(body.get("upload", True))
+    hooks = m_hooks()
+    if on and hooks == "other":
+        return 409, {"error": "This station already has its own before/after-pass scripts (satnogs-setup > Advanced > "
+                              "Scripts). Meteor pictures need those two settings; remove yours first."}
+    want = dict(M_KEYS) if on else {k: None for k in M_KEYS}
+    need_apply = (on and hooks != "ours") or (not on and hooks == "ours")
+    if need_apply:
+        if apply_state()["running"]:
+            return 409, {"error": "An apply is already running; try again in a minute."}
+        busy, why = pass_now(station_id(), 300)
+        if busy or busy is None:
+            return 409, {"error": "Not now: " + why + ". Switching this applies the settings, which restarts the "
+                                  "SatNOGS client and would spoil the pass."}
+    os.makedirs(M_DIR, exist_ok=True)
+    c.update(on=on, upload=up)
+    with open(M_CONF + ".tmp", "w") as f:
+        json.dump(c, f)
+    os.chmod(M_CONF + ".tmp", 0o644)
+    os.replace(M_CONF + ".tmp", M_CONF)
+    msg = []
+    if body.get("add_prio"):
+        with sched_cfg_lock:
+            s = sched_cfg()
+            have = {p["norad"] for p in s["priorities"]}
+            for n in c["sats"]:
+                if n not in have:
+                    s["priorities"].append({"norad": n, "name": sat_name({"norad_cat_id": n}) or str(n), "prio": 60, "tx": ""})
+            save_sched_cfg(s)
+        msg.append("Both Meteors are on the Scheduler's priority list.")
+    if on and not satdump_version():
+        satdump_install()
+        msg.append("Installing SatDump in the background.")
+    if need_apply:
+        write_config(want)
+        start_apply("Meteor pictures " + ("on: before/after-pass scripts set" if on else "off: before/after-pass scripts removed"))
+        m_env["at"] = 0
+        msg.append("Applying the settings (the SatNOGS client restarts, about a minute).")
+    msg.insert(0, ("Meteor pictures are on: passes scheduled on \"LRPT IQ recording usage\" are recorded and decoded."
+                   if on else "Meteor pictures are off.") if body.get("on") is not None else "")
+    return 200, {"ok": True, "msg": " ".join(m for m in msg if m)}
+
+
 # ---------- rotator test (moves the rotator the same way the SatNOGS client does) ----------
 CLIENT = "satnogs_satnogs-client"
 ROT_PY = r"""
@@ -4718,6 +4887,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, sstv_view())
+        elif path == "/api/meteor":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, meteor_view())
         elif path == "/api/count":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -5019,6 +5192,12 @@ class Handler(BaseHTTPRequestHandler):
                                                      "(the grader reads this within seconds; no restart needed)." % len(c["sats"]))
                                    if c["on"] else "SSTV decoding is off."})
 
+        if path == "/api/meteor":
+            if not grader_installed():
+                return self.send(409, {"error": "Meteor pictures need the station-side grader (it records and decodes the passes)."})
+            code, reply = save_meteor(body)
+            return self.send(code, reply)
+
         if path == "/api/rotor":
             cmd = str(body.get("cmd", ""))
             if cmd == "parkafter":
@@ -5034,9 +5213,10 @@ class Handler(BaseHTTPRequestHandler):
                     az, el = float(body.get("az")), float(body.get("el"))
                 except (TypeError, ValueError):
                     return self.send(400, {"error": "Azimuth and elevation must be numbers."})
-                top = 180 if rotor_info()["flip"] else 90
-                if not (0 <= az <= 360 and 0 <= el <= top):
-                    return self.send(400, {"error": "Azimuth 0-360 and elevation 0-%d, please." % top})
+                # up to 450° and 180°: rotators such as the Yaesu G-5500 turn past north and tip over the top;
+                # a controller that can't go that far refuses or stops at its limit itself
+                if not (0 <= az <= 450 and 0 <= el <= 180):
+                    return self.send(400, {"error": "Azimuth 0-450 and elevation 0-180, please."})
             if cmd == "setpark":
                 save_park(az=az, el=el)
                 return self.send(200, {"ok": True, "park": rotor_park()})
@@ -5083,7 +5263,8 @@ class Handler(BaseHTTPRequestHandler):
                         target = other_station(other)
                     except Exception as e:
                         return self.send(409, {"error": str(e)[:300]})
-                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only, kind, bool(body.get("skip_rare"))):
+                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only, kind, bool(body.get("skip_rare")),
+                                   bool(body.get("gr_only"))):
                     return self.send(409, {"error": "Already working on something; try again in a moment."})
                 return self.send(200, {"ok": True})
             items = []

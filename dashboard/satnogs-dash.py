@@ -27,7 +27,7 @@ import calendar, gzip, hashlib, json, os, re, shutil, subprocess, sys, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.46.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2026.47.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -1077,6 +1077,8 @@ RANGES = {"satnogs_station_lat": (-90, 90), "satnogs_station_lon": (-180, 180),
 
 def yaml_value(raw):
     raw = raw.strip()
+    if raw.startswith("!unsafe "):
+        raw = raw[8:].strip()
     if raw[:1] == "'" and raw[-1:] == "'" and len(raw) >= 2:
         return raw[1:-1].replace("''", "'")
     if raw[:1] == '"' and raw[-1:] == '"' and len(raw) >= 2:
@@ -1184,7 +1186,8 @@ def write_config(clean):
 def fmt(k, v):
     if KINDS.get(k) == "bool":
         return v
-    return "'" + str(v).replace("'", "''") + "'"
+    q = "'" + str(v).replace("'", "''") + "'"
+    return "!unsafe " + q if k in UNSAFE_KEYS else q
 
 
 def backups():
@@ -1690,6 +1693,8 @@ def candidates(meta=None):
     sats = {}
     stats, here = tx_stats(), ({} if other else own_record())
     refused = refused_set(meta.get("id") if other else station_id())
+    mc = None if other else meteor_conf()
+    m_sats = set(mc["sats"]) if mc and mc["on"] else set()
     for x in db_cached("transmitters", "/transmitters/?format=json"):
         f, n = x.get("downlink_low"), x.get("norad_cat_id")
         if (not f or n not in tles or not x.get("alive") or x.get("status") != "active"
@@ -1713,6 +1718,10 @@ def candidates(meta=None):
             t["net"] = net
         t["new"] = not net or net[3] < MIN_VETTED
         t["rare"] = rarely_heard(net, here.get(n))
+        if n in m_sats and re.search(r"IQ recording", x.get("description") or "", re.I):
+            t["iq"] = True                # Meteor pictures: the one wide enough for SatDump
+            t["rare"] = False
+            t["desc"] = "Meteor pictures · " + t["desc"]
         if x["uuid"] in refused:
             t["refused"] = True
         if here.get(n):
@@ -2112,9 +2121,13 @@ def first_tx(txs):
 
 
 def choose_tx(txs, entry, gr_on):
-    """Transmitter for a pass. With the satellite's GR tick on (the default) and gr-satellites
+    """Transmitter for a pass. With Meteor pictures on, Meteor's "LRPT IQ recording usage" transmitter
+    (the one SatNOGS has heard most often). With the satellite's GR tick on (the default) and gr-satellites
     usable, the one gr-satellites decodes; otherwise the saved one, else the first in range."""
     saved = (entry or {}).get("tx")
+    iq = [t for t in txs if t.get("iq")]
+    if iq:                                   # Meteor pictures on: the IQ recording transmitter heard best
+        return max(iq, key=lambda t: ((t.get("net") or [0])[0], t["uuid"] == saved))["uuid"]
     if gr_on and (entry or {}).get("gr", True) is not False:
         good = [t for t in txs if t.get("gr") and not t.get("fv")] or [t for t in txs if t.get("gr")]
         if good:
@@ -2145,19 +2158,28 @@ def pretick(found, pr, limit=PRETICK_MAX):
     return chosen
 
 
-def manual_find(hours, min_el, prio_only, target=None, only=None, kind=None, skip_rare=False):
+def manual_find(hours, min_el, prio_only, target=None, only=None, kind=None, skip_rare=False, gr_only=False):
     def job():
         cfg = sched_cfg()
         norads = {p["norad"] for p in cfg["priorities"]} if prio_only else None
         if only:
             norads = set(only) if norads is None else norads & set(only)
+        if gr_only:                            # only satellites gr-satellites can decode
+            norads = set(GRSAT_FREQS) if norads is None else norads & set(GRSAT_FREQS)
         # satellites you picked by name are always shown, marked, so you can still choose them
         found = compute_passes(hours, min_el, norads, target, kind, skip_rare and not only)
+        if gr_only:
+            for p in found:
+                p["tx"].sort(key=lambda t: not t.get("gr"))
+            found = [p for p in found if any(t.get("gr") for t in p["tx"])]
         pr = {p["norad"]: p for p in cfg["priorities"]}
         gr_on = gr_on_for(target)
         for p in found:
             p["prio"] = pr.get(p["norad"], {}).get("prio", 0)
-            if kind:                           # the transmitter of the type asked for, GR one first
+            if gr_only:                        # the GR transmitter (of the type asked for, if any)
+                of = [t for t in p["tx"] if t.get("gr") and (not kind or t.get("kind") == kind)] or [t for t in p["tx"] if t.get("gr")]
+                p["pick"] = choose_tx(of, pr.get(p["norad"]), True)
+            elif kind:                         # the transmitter of the type asked for, GR one first
                 of = [t for t in p["tx"] if t.get("kind") == kind]
                 p["pick"] = choose_tx(of, pr.get(p["norad"]), gr_on) if of else choose_tx(p["tx"], pr.get(p["norad"]), gr_on)
             else:
@@ -2221,6 +2243,8 @@ def sched_state():
     with lock:
         s = {k: sched[k] for k in ("busy", "what", "found", "found_at", "found_station", "error", "log", "last_auto")}
     s.update(grsat_on=gr_on_for(None), gr_norads=sorted(GRSAT_FREQS), gr_version=GRSAT_VERSION)
+    mc = meteor_conf()
+    s["meteor_sats"] = mc["sats"] if mc["on"] else []
     s.update(cfg=cfg, guard_find=guard_find(), light_pi=light_pi(), have_sgp4=HAVE_SGP4, have_net_token=bool(nettok), have_db_token=bool(dbtok),
              next_auto=(s["last_auto"] + 3600) if (cfg.get("auto") and s["last_auto"]) else None)
     return s
@@ -3491,6 +3515,151 @@ def save_sstv(body):
     return c
 
 
+# ---------- Meteor-M weather pictures (recorded and decoded by the grader, see grade_watcher.py) ----------
+M_DIR = os.path.join(NF_DIR, "meteor")
+M_CONF = os.path.join(M_DIR, "conf.json")
+METEOR_SATS = [57166, 59051]                    # METEOR M2-3, M2-4: LRPT on 137 MHz
+M_SCRIPT = "python3 /opt/satnogs-non-free/kit_meteor.py %s {{ID}} {{BAUD}} {{SCRIPT_NAME}} {{TLE}}"
+M_KEYS = {"satnogs_pre_observation_script": M_SCRIPT % "pre", "satnogs_post_observation_script": M_SCRIPT % "post"}
+UNSAFE_KEYS = set(M_KEYS)                       # written as !unsafe so Ansible leaves the {{...}} alone
+m_inst = {"state": "", "msg": "", "lines": [], "at": 0}
+m_env = {"at": 0, "val": None}
+
+
+def meteor_conf():
+    try:
+        c = json.load(open(M_CONF))
+        if isinstance(c, dict):
+            return {"on": bool(c.get("on")), "upload": bool(c.get("upload", True)),
+                    "sats": [int(n) for n in c.get("sats", METEOR_SATS) if str(n).isdigit()] or list(METEOR_SATS)}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"on": False, "upload": True, "sats": list(METEOR_SATS)}
+
+
+def satdump_version():
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${Status} ${Version}", "satdump"], capture_output=True, text=True)
+    m = re.match(r"install ok installed (\S+)", r.stdout or "")
+    return m.group(1) if m and shutil.which("satdump") else None
+
+
+def satdump_candidate():
+    r = subprocess.run(["apt-cache", "policy", "satdump"], capture_output=True, text=True, timeout=60)
+    m = re.search(r"Candidate:\s*(\S+)", r.stdout or "")
+    return m.group(1) if m and m.group(1) != "(none)" else None
+
+
+def satdump_install():
+    """apt install satdump (Debian 13 has it), in the background with progress for the Settings card."""
+    def job():
+        def run(cmd):
+            p = subprocess.Popen(["nice", "-n", "10"] + cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+            for line in p.stdout:
+                line = line.rstrip()
+                if line:
+                    m_inst["lines"] = (m_inst["lines"] + [line])[-12:]
+                    if re.match(r"(Unpacking|Setting up|Get:\d+)", line):
+                        m_inst["msg"] = line[:120]
+            return p.wait()
+        m_inst.update(state="busy", msg="Updating the list of software packages…", lines=[], at=time.time())
+        try:
+            run(["apt-get", "update"])
+            if not satdump_candidate():
+                raise RuntimeError("SatDump isn't in this Pi's software sources. Debian 13 (trixie) has it; "
+                                   "older systems (Raspberry Pi OS bookworm) don't")
+            m_inst["msg"] = "Installing SatDump (on a Pi 3 this can take 10 minutes or more)…"
+            if run(["apt-get", "install", "-y", "--no-install-recommends", "satdump"]) != 0 or not satdump_version():
+                raise RuntimeError("apt-get couldn't install it: " + (m_inst["lines"][-1] if m_inst["lines"] else "?"))
+            m_inst.update(state="ok", msg="", at=time.time())
+        except Exception as e:
+            m_inst.update(state="failed", msg=str(e)[:240], at=time.time())
+    if m_inst["state"] != "busy":
+        threading.Thread(target=job, daemon=True).start()
+
+
+def m_hooks():
+    """'ours', 'none', or 'other' (someone set their own before/after-pass scripts)."""
+    vals, _ = read_config()
+    have = {k: (vals.get(k) or "").strip() for k in M_KEYS}
+    if all(have[k] == M_KEYS[k] for k in M_KEYS):
+        return "ours"
+    if not any(have.values()) or all(not v or "kit_meteor.py" in v for v in have.values()):
+        return "none"
+    return "other"
+
+
+def m_client_env():
+    """Whether the running SatNOGS client has the before-pass script (checked once a minute)."""
+    if time.time() - m_env["at"] > 60:
+        r = subprocess.run(["docker", "exec", CLIENT, "printenv", "SATNOGS_PRE_OBSERVATION_SCRIPT"],
+                           capture_output=True, text=True, timeout=30)
+        m_env.update(at=time.time(), val=(r.stdout or "").strip())
+    return m_env["val"]
+
+
+def meteor_view():
+    c = meteor_conf()
+    try:
+        log = json.load(open(os.path.join(M_DIR, "log.json")))[:8]
+    except (OSError, ValueError):
+        log = []
+    hooks = m_hooks()
+    env = m_client_env() if hooks == "ours" else None
+    return dict(c, grader=grader_installed(), satdump=satdump_version(), install=dict(m_inst),
+                hooks=hooks, hooks_live=bool(env) and "kit_meteor.py pre {{ID}}" in env, applying=apply_state()["running"],
+                in_prio=sorted(n for n in c["sats"] if any(p["norad"] == n for p in sched_cfg()["priorities"])),
+                names={str(n): sat_name({"norad_cat_id": n}) or str(n) for n in set(c["sats"])}, log=log,
+                recorder=os.path.exists(os.path.join(NF_DIR, "kit_meteor.py")))
+
+
+def save_meteor(body):
+    """Returns (status, reply). Switching on: SatDump installed if needed, the before/after-pass
+    scripts set in config.yml and applied (which restarts the client, so not during a pass)."""
+    c = meteor_conf()
+    on, up = bool(body.get("on")), bool(body.get("upload", True))
+    hooks = m_hooks()
+    if on and hooks == "other":
+        return 409, {"error": "This station already has its own before/after-pass scripts (satnogs-setup > Advanced > "
+                              "Scripts). Meteor pictures need those two settings; remove yours first."}
+    want = dict(M_KEYS) if on else {k: None for k in M_KEYS}
+    need_apply = (on and hooks != "ours") or (not on and hooks == "ours")
+    if need_apply:
+        if apply_state()["running"]:
+            return 409, {"error": "An apply is already running; try again in a minute."}
+        busy, why = pass_now(station_id(), 300)
+        if busy or busy is None:
+            return 409, {"error": "Not now: " + why + ". Switching this applies the settings, which restarts the "
+                                  "SatNOGS client and would spoil the pass."}
+    os.makedirs(M_DIR, exist_ok=True)
+    c.update(on=on, upload=up)
+    with open(M_CONF + ".tmp", "w") as f:
+        json.dump(c, f)
+    os.chmod(M_CONF + ".tmp", 0o644)
+    os.replace(M_CONF + ".tmp", M_CONF)
+    msg = []
+    if body.get("add_prio"):
+        with sched_cfg_lock:
+            s = sched_cfg()
+            have = {p["norad"] for p in s["priorities"]}
+            for n in c["sats"]:
+                if n not in have:
+                    s["priorities"].append({"norad": n, "name": sat_name({"norad_cat_id": n}) or str(n), "prio": 60, "tx": ""})
+            save_sched_cfg(s)
+        msg.append("Both Meteors are on the Scheduler's priority list.")
+    if on and not satdump_version():
+        satdump_install()
+        msg.append("Installing SatDump in the background.")
+    if need_apply:
+        write_config(want)
+        start_apply("Meteor pictures " + ("on: before/after-pass scripts set" if on else "off: before/after-pass scripts removed"))
+        m_env["at"] = 0
+        msg.append("Applying the settings (the SatNOGS client restarts, about a minute).")
+    msg.insert(0, ("Meteor pictures are on: passes scheduled on \"LRPT IQ recording usage\" are recorded and decoded."
+                   if on else "Meteor pictures are off.") if body.get("on") is not None else "")
+    return 200, {"ok": True, "msg": " ".join(m for m in msg if m)}
+
+
 # ---------- rotator test (moves the rotator the same way the SatNOGS client does) ----------
 CLIENT = "satnogs_satnogs-client"
 ROT_PY = r"""
@@ -4718,6 +4887,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, sstv_view())
+        elif path == "/api/meteor":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, meteor_view())
         elif path == "/api/count":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -5019,6 +5192,12 @@ class Handler(BaseHTTPRequestHandler):
                                                      "(the grader reads this within seconds; no restart needed)." % len(c["sats"]))
                                    if c["on"] else "SSTV decoding is off."})
 
+        if path == "/api/meteor":
+            if not grader_installed():
+                return self.send(409, {"error": "Meteor pictures need the station-side grader (it records and decodes the passes)."})
+            code, reply = save_meteor(body)
+            return self.send(code, reply)
+
         if path == "/api/rotor":
             cmd = str(body.get("cmd", ""))
             if cmd == "parkafter":
@@ -5034,9 +5213,10 @@ class Handler(BaseHTTPRequestHandler):
                     az, el = float(body.get("az")), float(body.get("el"))
                 except (TypeError, ValueError):
                     return self.send(400, {"error": "Azimuth and elevation must be numbers."})
-                top = 180 if rotor_info()["flip"] else 90
-                if not (0 <= az <= 360 and 0 <= el <= top):
-                    return self.send(400, {"error": "Azimuth 0-360 and elevation 0-%d, please." % top})
+                # up to 450° and 180°: rotators such as the Yaesu G-5500 turn past north and tip over the top;
+                # a controller that can't go that far refuses or stops at its limit itself
+                if not (0 <= az <= 450 and 0 <= el <= 180):
+                    return self.send(400, {"error": "Azimuth 0-450 and elevation 0-180, please."})
             if cmd == "setpark":
                 save_park(az=az, el=el)
                 return self.send(200, {"ok": True, "park": rotor_park()})
@@ -5083,7 +5263,8 @@ class Handler(BaseHTTPRequestHandler):
                         target = other_station(other)
                     except Exception as e:
                         return self.send(409, {"error": str(e)[:300]})
-                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only, kind, bool(body.get("skip_rare"))):
+                if not manual_find(hours, min_el, bool(body.get("prio_only")), target, only, kind, bool(body.get("skip_rare")),
+                                   bool(body.get("gr_only"))):
                     return self.send(409, {"error": "Already working on something; try again in a moment."})
                 return self.send(200, {"ok": True})
             items = []
@@ -5357,6 +5538,7 @@ body.classroom .livestats dd{white-space:nowrap}body.classroom .live canvas{max-
         </label>
         <label>Type <small class="sub">(what the transmitter is for)</small><select id="f_kind"><option value="">All transmitters</option><option value="sstv">SSTV pictures</option><option value="digi">APRS / digipeaters</option><option value="voice">Voice repeaters (FM, linear)</option><option value="data">Telemetry / data</option><option value="cw">CW beacons</option></select></label>
         <label class="chk"><input type="checkbox" id="f_prio"> Only satellites in my priority list</label>
+        <label class="chk"><input type="checkbox" id="f_gr"> Only satellites gr-satellites decodes <small class="sub" id="f_grhint">(marked GR; their passes use the GR transmitter)</small></label>
         <label class="chk"><input type="checkbox" id="f_rare" checked> Hide transmitters that rarely have a signal <small class="sub">(heard on under 10% of graded passes, by this station's own record when it has one, else across SatNOGS; or refused on that station before. Satellites you pick by name are always shown.)</small></label>
         <label class="chk"><input type="checkbox" id="f_guard"> Wait while this station is recording <small id="f_guardhint"></small></label>
         <p class="sub small" id="f_hint">Lists satellites with an active transmitter your antenna can hear, using the latest orbit data from SatNOGS DB.</p>
@@ -5412,7 +5594,7 @@ body.classroom .livestats dd{white-space:nowrap}body.classroom .live canvas{max-
     </div>
     <div class="setpane grid2" data-pane="rotor" hidden>
     <div class="card" id="rt_card"><h2>Rotator test</h2>
-      <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one.</p><details class="more small sub"><summary>More</summary>Locked during passes and for 10 minutes before one.</details>
+      <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one.</p><details class="more small sub"><summary>More</summary>Locked during passes and for 10 minutes before one. Azimuth goes up to 450° and elevation up to 180°, for rotators that turn past north and tip over the top (the Yaesu G-5500 does both): 400° is north-east reached clockwise through north, and elevation 100° points 10° past straight up. A rotator that can't do that refuses or stops at its own limit.</details>
       <p class="small" id="rt_none" hidden></p>
       <div id="rt_form">
         <div class="rtpos"><div><span class="sub small">Azimuth</span><b id="rt_az">–</b></div><div><span class="sub small">Elevation</span><b id="rt_el">–</b></div><button type="button" class="mini" id="rt_read">Read</button></div>
@@ -5452,6 +5634,18 @@ body.classroom .livestats dd{white-space:nowrap}body.classroom .live canvas{max-
         <label class="chk"><input type="checkbox" id="sv_up"> Also upload them to the observation on SatNOGS</label>
         <label>Satellites <small class="sub">(NORAD numbers)</small><div class="satpick"><span id="sv_tags"></span><input id="sv_add" inputmode="numeric" placeholder="Add a NORAD number, e.g. 57172" autocomplete="off"></div></label>
         <div class="bar2"><button type="button" class="primary" id="sv_save">Save</button><button type="button" id="sv_reset">Default list</button><span id="sv_msg" class="small"></span></div>
+      </div>
+    </div>
+    <div class="card" id="mt_card"><h2>Meteor weather pictures</h2>
+      <p class="sub small">Pictures of the Earth from the Russian weather satellites METEOR M2-3 and M2-4 (LRPT on 137 MHz). During each Meteor pass the station records the radio signal to the SD card; afterwards SatDump turns it into pictures at the lowest priority (paused while another pass is received), and the recording is deleted.</p><details class="more small sub"><summary>More</summary>Needs a 137 MHz antenna and SatDump, which Debian 13 (trixie) provides: it's installed when you switch this on. Passes must be scheduled on SatNOGS's "LRPT IQ recording usage" transmitter (the normal LRPT ones only record 48 kHz, too narrow): with this on, the Scheduler picks it for Meteor passes. A recording takes about 0.6 GB while it waits; decoding takes a few minutes on a Pi 4, longer on a Pi 3. Switching on or off sets the SatNOGS client's before/after-pass scripts and restarts it.</details>
+      <p class="bad small" id="mt_none" hidden></p>
+      <div id="mt_form">
+        <label class="chk"><input type="checkbox" id="mt_on"> Record and decode Meteor passes</label>
+        <label class="chk"><input type="checkbox" id="mt_up"> Also upload the pictures to the observation on SatNOGS</label>
+        <label class="chk" id="mt_prio_l"><input type="checkbox" id="mt_prio"> Add METEOR M2-3 and M2-4 to the Scheduler's priority list</label>
+        <div class="bar2"><button type="button" class="primary" id="mt_save">Save</button><span id="mt_msg" class="small"></span></div>
+        <p class="small" id="mt_state"></p>
+        <div id="mt_log" class="sub small"></div>
       </div>
     </div>
     <div class="card" id="dg_card"><h2>Digipeater traffic</h2>
@@ -6003,7 +6197,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openRotor(); openDigi(); openTlm(); openCount(); openShare(); openKit(); openWatchdog();
+  openMqtt(); openSstv(); openMeteor(); openRotor(); openDigi(); openTlm(); openCount(); openShare(); openKit(); openWatchdog();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -6079,6 +6273,41 @@ $('sv_save').addEventListener('click', async () => {
   if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
   $('sv_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('sv_msg').textContent = r.j.msg || r.j.error || '';
   if (r.ok) { const m = $('sv_msg').textContent; await openSstv(); $('sv_msg').textContent = m; $('sv_msg').className = 'small ok'; }
+});
+// ---------- Meteor weather pictures ----------
+let MT = null, mtTimer = null;
+async function openMeteor() {
+  const r = await fetch('/api/meteor', {cache: 'no-store'}); if (!r.ok) return;
+  MT = await r.json();
+  const why = !MT.grader ? 'Needs the station-side grader, which records and decodes the passes. Install it with the install.sh line shown under Grade publishing.' : '';
+  $('mt_none').hidden = !why; $('mt_none').textContent = why; $('mt_form').hidden = !MT.grader;
+  if (!mtTimer) { $('mt_on').checked = MT.on; $('mt_up').checked = MT.upload; }
+  const missing = MT.sats.filter(n => !MT.in_prio.includes(n));
+  $('mt_prio_l').hidden = !missing.length; if (!missing.length) $('mt_prio').checked = false;
+  const I = MT.install || {}, st = [];
+  if (I.state === 'busy') st.push(['sub', I.msg || 'Installing SatDump…']);
+  else if (I.state === 'failed') st.push(['bad', 'SatDump install failed: ' + I.msg]);
+  if (MT.satdump) st.push(['ok', 'SatDump ' + MT.satdump + ' installed']);
+  else if (MT.on && I.state !== 'busy') st.push(['warn', 'SatDump isn\'t installed yet: Save again to retry.']);
+  if (MT.on) {
+    if (MT.applying) st.push(['sub', 'Applying the settings…']);
+    else if (MT.hooks === 'ours' && MT.hooks_live) st.push(['ok', 'Recorder hooked into the SatNOGS client']);
+    else if (MT.hooks === 'ours') st.push(['warn', 'The SatNOGS client hasn\'t picked up the before-pass script yet (check Settings > Apply output).']);
+    if (!MT.recorder) st.push(['warn', 'The recorder (kit_meteor.py) appears when the grader restarts: run Update now if it doesn\'t.']);
+  }
+  $('mt_state').innerHTML = st.map(([c, t]) => `<span class="${c}">${esc(t)}</span>`).join(' · ');
+  const L = MT.log || [];
+  $('mt_log').innerHTML = L.length ? 'Recent passes:<ul>' + L.map(e => `<li>${esc(new Date(e.at * 1000).toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}))} · <a href="https://network.satnogs.org/observations/${esc(e.obs)}/" target="_blank" rel="noopener">#${esc(e.obs)}</a> ${esc((MT.names || {})[e.norad] || e.norad || '')}: ${esc(e.note || '')}${(e.pictures || []).length ? ' — ' + esc(e.pictures.map(p => p.what).join(', ')) : ''}</li>`).join('') + '</ul>'
+    : (MT.on ? 'No Meteor passes recorded yet.' : '');
+  clearTimeout(mtTimer); mtTimer = null;
+  if (I.state === 'busy' || MT.applying || (MT.on && MT.hooks === 'ours' && !MT.hooks_live)) mtTimer = setTimeout(openMeteor, 5000);
+}
+$('mt_save').addEventListener('click', async () => {
+  $('mt_msg').className = 'small sub'; $('mt_msg').textContent = 'Saving…';
+  const r = await post('/api/meteor', {on: $('mt_on').checked, upload: $('mt_up').checked, add_prio: $('mt_prio').checked});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('mt_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('mt_msg').textContent = r.j.msg || r.j.error || '';
+  if (r.ok) { clearTimeout(mtTimer); mtTimer = null; openMeteor(); }
 });
 // ---------- digipeater traffic settings ----------
 async function openDigi() {
@@ -6548,6 +6777,7 @@ async function openSched() {
   if (!SS.have_net_token) w.push('No Network API token in Settings.');
   if (!SS.have_db_token) w.push('No SatNOGS DB API token: add it in Settings under Artifacts (it is needed for orbit data).');
   $('s_warn').hidden = !w.length; $('s_warn').textContent = w.join(' ');
+  $('f_grhint').textContent = SS.grsat_on ? '(marked GR; their passes use the GR transmitter)' : '(marked GR; gr-satellites is off on this station in Settings, so this only helps on other stations)';
   $('p_grnote').innerHTML = SS.grsat_on
     ? '<b>GR</b> ticked: passes use the transmitter gr-satellites ' + esc(SS.gr_version) + ' decodes (marked GR), so extra frames go to SatNOGS. Only satellites gr-satellites knows can be ticked.'
     : '<b>GR</b> ticks are greyed out: switch on <b>Decode with gr-satellites</b> in Settings to use them on this station. On other people\'s stations they still pick the gr-satellites frequency.';
@@ -6711,7 +6941,7 @@ try { const k = localStorage.getItem('dash_kind'); if (k !== null) $('f_kind').v
 $('f_kind').addEventListener('change', () => { try { localStorage.setItem('dash_kind', $('f_kind').value); } catch (e) {} drawTags(); });
 $('f_go').addEventListener('click', async () => {
   $('f_msg').className = 'sub'; $('f_msg').textContent = 'Starting…';
-  const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad), kind: $('f_kind').value, skip_rare: $('f_rare').checked});
+  const r = await post('/api/sched/find', {hours: +$('f_hours').value, min_el: +$('f_minel').value || 0, prio_only: !FSEL.length && $('f_prio').checked, station: $('f_st').value, only: FSEL.map(x => x.norad), kind: $('f_kind').value, skip_rare: $('f_rare').checked, gr_only: $('f_gr').checked});
   if (r.status === 401) return openSched();
   if (!r.ok) { $('f_msg').className = 'bad'; $('f_msg').textContent = r.j.error || 'Failed'; return; }
   setTimeout(openSched, 800);
@@ -6742,13 +6972,14 @@ function drawPL() {
     const txs = p.txs || (SATS && (SATS.find(s => s.norad === p.norad) || {}).tx) || [];
     // GR ticked: show the transmitter that will actually be used (the scheduler picks the GR one)
     if (SS && SS.grsat_on && p.gr !== false && GRN().has(p.norad) && txs.length && !(txs.find(t => t.uuid === p.tx) || {}).gr) p.tx = grTx(txs, p.tx);
-    const opts = txs.length ? txs.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.tx ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')
+    const meteor = SS && (SS.meteor_sats || []).includes(p.norad);
+    const opts = meteor ? '<option value="">automatic: LRPT IQ recording (Meteor pictures)</option>' : txs.length ? txs.map(t => `<option value="${esc(t.uuid)}" ${t.uuid === p.tx ? 'selected' : ''}>${esc(txLabel(t))}</option>`).join('')
       : `<option value="${esc(p.tx)}">${p.tx ? 'saved transmitter' : 'first in range'}</option>`;
     const grc = GRN().has(p.norad)
       ? `<input type="checkbox" data-pgr="${i}" ${p.gr !== false ? 'checked' : ''} title="${SS && SS.grsat_on ? 'Use the transmitter gr-satellites decodes' : 'gr-satellites is off on this station (Settings). Still used on other people\'s stations.'}">`
       : '<span class="sub" title="gr-satellites doesn\'t know this satellite">&ndash;</span>';
     return `<tr><td><b>${esc(p.name)}</b> <span class="sub">${esc(p.norad)}</span></td>
-      <td><select data-ptx="${i}">${opts}</select></td>
+      <td><select data-ptx="${i}" ${meteor ? 'disabled title="Meteor pictures (Settings > Decoders) always uses the LRPT IQ recording transmitter"' : ''}>${opts}</select></td>
       <td style="${SS && SS.grsat_on ? '' : 'opacity:.5'}">${grc}</td>
       <td><input data-pp="${i}" inputmode="numeric" value="${esc(p.prio)}" style="max-width:90px"></td>
       <td class="t"><button type="button" class="mini" data-pfind="${i}" title="Find passes for just this satellite">Find passes</button> <button type="button" class="mini" data-del="${i}">Remove</button></td></tr>`; }).join('')
@@ -6880,6 +7111,28 @@ function lvProj(lat, lon, lat0, lon0, R, cx, cy) {
   let x = Math.cos(p) * Math.sin(l), y = Math.cos(p0) * Math.sin(p) - Math.sin(p0) * Math.cos(p) * Math.cos(l);
   if (cosc < 0) { const n = Math.hypot(x, y) || 1; x /= n; y /= n; }   // behind: pin to the edge
   return [cx + R * x, cy - R * y, cosc >= 0];
+}
+// Outline of an area on the globe (land, a footprint) as a canvas path, cut at the Earth's edge: a stretch
+// that goes behind the Earth is replaced by the shorter arc of the edge between where it leaves and comes
+// back. Returns false (and draws nothing) when all of it is behind.
+function lvArea(g, ring, P, cx, cy, Rz) {
+  const q = ring.map(([la, lo]) => P(la, lo)), n = q.length;
+  const s = q.findIndex(p => p[2]);
+  if (s < 0) return false;
+  const ang = p => Math.atan2(p[1] - cy, p[0] - cx);
+  g.moveTo(q[s][0], q[s][1]);
+  let out = null, last = null;
+  for (let k = 1; k <= n; k++) {
+    const p = q[(s + k) % n];
+    if (!p[2]) { if (!out) out = p; last = p; continue; }
+    if (out) {
+      const a1 = ang(out), a2 = ang(last), dd = Math.atan2(Math.sin(a2 - a1), Math.cos(a2 - a1));
+      g.lineTo(out[0], out[1]); g.arc(cx, cy, Rz, a1, a1 + dd, dd < 0); out = null;
+    }
+    g.lineTo(p[0], p[1]);
+  }
+  g.closePath();
+  return true;
 }
 function lvFootprint(lat, lon, altkm, minEl) {
   // ground radius (as an angle at the Earth's centre) of where the satellite is at least minEl above the horizon
@@ -7035,8 +7288,11 @@ function lvGlobe(d, pos, live) {
     const dl = ((pos[2] - lon0 + 540) % 360) - 180;
     const sep = Math.acos(Math.max(-1, Math.min(1, Math.sin(lat0 * rad) * Math.sin(pos[1] * rad) + Math.cos(lat0 * rad) * Math.cos(pos[1] * rad) * Math.cos(dl * rad)))) / rad;
     const ang = Math.acos(6378.137 / (6378.137 + pos[3])) / rad;          // footprint radius, degrees
-    const view = Math.max(8, Math.min(40, sep * .62 + ang * .35));         // how far from the centre the frame reaches
-    latc = lat0 + (pos[1] - lat0) * .5 * f; lonc = lon0 + dl * .5 * f;
+    // close by (a pass): frame the house and the satellite together. Far round the Earth (before a pass):
+    // follow the satellite itself, with its footprint around it
+    const near = sep < 60, m = near ? .5 : 1;
+    const view = near ? Math.max(8, Math.min(40, sep * .62 + ang * .35)) : Math.max(15, Math.min(40, ang * 1.35));
+    latc = lat0 + (pos[1] - lat0) * m * f; lonc = lon0 + dl * m * f;
     Z = 1 + f * (1 / Math.sin(view * rad) - 1);
   }
   const P = (la, lo) => lvProj(la, lo, latc, lonc, R * Z, cx, cy);
@@ -7057,19 +7313,22 @@ function lvGlobe(d, pos, live) {
   if (!LANDR) LANDR = LAND.split('|').map(r => r.split(' ').map(p => p.split(',').map(Number)));
   g.fillStyle = C.mute; g.globalAlpha = .28;                            // land
   for (const r of LANDR) {
-    let vis = false; g.beginPath();
-    r.forEach(([lo, la], i) => { const [x, y, v] = P(la, lo); vis = vis || v; i ? g.lineTo(x, y) : g.moveTo(x, y); });
-    if (vis) g.fill();
+    g.beginPath();
+    if (lvArea(g, r.map(([lo, la]) => [la, lo]), P, cx, cy, R * Z)) g.fill();
   }
   g.globalAlpha = 1;
   if (pos) {                                                            // footprint
     const fp = lvFootprint(pos[1], pos[2], pos[3]);
-    g.beginPath(); fp.forEach(([la, lo], i) => { const [x, y] = P(la, lo); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    // all of it behind the Earth: draw nothing (pinned to the edge it would wrap the whole globe in orange)
+    g.beginPath();
+    const fpVis = lvArea(g, fp, P, cx, cy, R * Z);
+    if (fpVis) {
     g.fillStyle = C.acc; g.globalAlpha = .13; g.fill(); g.globalAlpha = .8; g.setLineDash([4, 4]); g.strokeStyle = C.acc; g.lineWidth = 1.2; g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    }
     const me = +d.station.min_el;
-    if (me > 0) {                                                       // where it's at least the station's minimum elevation
+    if (me > 0 && fpVis) {                                                       // where it's at least the station's minimum elevation
       const fi = lvFootprint(pos[1], pos[2], pos[3], me);
-      g.beginPath(); fi.forEach(([la, lo], i) => { const [x, y] = P(la, lo); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+      g.beginPath(); lvArea(g, fi, P, cx, cy, R * Z);
       g.strokeStyle = C.acc; g.globalAlpha = .45; g.lineWidth = 1; g.setLineDash([1.5, 3]); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
     }
   }
@@ -7183,6 +7442,8 @@ setInterval(() => { lvAutoOpen(); if (!$('dash').hidden && !document.hidden && $
 setInterval(lvLoad, 30000);
 // remember the "Hide transmitters that rarely have a signal" choice in this browser
 try { if (localStorage.getItem('f_rare') === '0') $('f_rare').checked = false; } catch (e) {}
+try { if (localStorage.getItem('f_gr') === '1') $('f_gr').checked = true; } catch (e) {}
+$('f_gr').addEventListener('change', () => { try { localStorage.setItem('f_gr', $('f_gr').checked ? '1' : '0'); } catch (e) {} });
 $('f_rare').addEventListener('change', () => { try { localStorage.setItem('f_rare', $('f_rare').checked ? '1' : '0'); } catch (e) {} });
 
 // ---------- full-screen classroom view (/view): the live pass, large, with that satellite's own telemetry ----------
