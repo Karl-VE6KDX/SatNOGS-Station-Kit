@@ -1,0 +1,22 @@
+{"canvas": {"panels": [
+ {"title": "Ground Stations Leaderboard By Observed Frames", "fieldConfig": {"defaults": {"unit": "short"}}, "targets": [{"alias": "$tag_station", "select": [[{"params": ["pid"], "type": "field"}, {"params": [], "type": "count"}]]}]},
+ {"title": "Last Frame (UTC)", "fieldConfig": {"defaults": {"unit": "dateTimeAsIso"}}, "targets": [{"select": [[{"params": ["pid"], "type": "field"}]]}]},
+ {"title": "Health", "panels": [
+  {"title": "CDH Mode", "fieldConfig": {"defaults": {"unit": "none", "mappings": [{"options": {"0": {"text": "PHOENIX"}, "1": {"text": "SAFE"}, "2": {"text": "NOMINAL"}}, "type": "value"}]}}, "targets": [{"select": [[{"params": ["bcn_mode_system_mode"], "type": "field"}, {"params": [], "type": "last"}]]}]},
+  {"title": "Bus Voltage", "fieldConfig": {"defaults": {"unit": "volt"}}, "targets": [{"select": [[{"params": ["bcn_pwr_mntr3_main_bus_voltage"], "type": "field"}, {"params": [], "type": "last"}, {"params": ["*0.001"], "type": "math"}]]}]},
+  {"title": "System Temperatures (C)", "fieldConfig": {"defaults": {"unit": "celsius"}}, "targets": [
+    {"alias": "BAT 1 TEMP", "select": [[{"params": ["bcn_eps_batt1_temp"], "type": "field"}, {"params": [], "type": "last"}, {"params": ["*0.2820000 - 577.700"], "type": "math"}]]},
+    {"alias": "BAT 2 Temp", "select": [[{"params": ["bcn_eps_batt2_temp"], "type": "field"}, {"params": [], "type": "last"}, {"params": ["*0.2820000 - 577.700"], "type": "math"}]]}]},
+  {"title": "Solar Array Temperatures (C)", "fieldConfig": {"defaults": {"unit": "celsius"}}, "targets": [{"alias": "SA1 TEMP", "select": [[{"params": ["bcn_solar_panel1_temp"], "type": "field"}, {"params": [], "type": "last"}, {"params": ["*0.24-465.5300"], "type": "math"}]]}]},
+  {"title": "Battery SOC", "fieldConfig": {"defaults": {"unit": "percent"}}, "targets": [{"select": [[{"params": ["bcn_eps_battery_soc"], "type": "field"}, {"params": [], "type": "last"}, {"params": ["*1"], "type": "math"}]]}]},
+  {"title": "Battery Current", "fieldConfig": {"defaults": {"unit": "amp"}}, "targets": [{"select": [[{"params": ["bcn_battery_curr"], "type": "field"}, {"params": [], "type": "last"}, {"params": ["*0.001611722"], "type": "math"}]]}]},
+  {"title": "Solar Array Current (All)", "fieldConfig": {"defaults": {"unit": "amp"}}, "targets": [{"select": [[{"params": ["bcn_pwr_mntr1_all_pnl_curr"], "type": "field"}, {"params": [], "type": "last"}, {"params": ["*0.004000000"], "type": "math"}]]}]},
+  {"title": "UHF Power State", "fieldConfig": {"defaults": {"unit": "none", "mappings": [{"options": {"false": {"text": "DISABLED"}, "true": {"text": "ENABLED"}}, "type": "value"}]}}, "targets": [{"select": [[{"params": ["bcn_eps_uhf_pwr"], "type": "field"}, {"params": [], "type": "last"}]]}]},
+  {"title": "CMD Receive Count", "fieldConfig": {"defaults": {"unit": "none"}}, "targets": [{"select": [[{"params": ["bcn_cmd_recv_cnt"], "type": "field"}]]}]}]}]},
+"umka": {"panels": [
+ {"title": "Battery Voltage", "fieldConfig": {"defaults": {"unit": "mvolt"}}, "targets": [{"select": [[{"params": ["uab"], "type": "field"}, {"params": [], "type": "mode"}]]}]},
+ {"title": "Voltages", "fieldConfig": {"defaults": {"unit": "mvolt"}}, "targets": [{"alias": "Battery Voltage", "select": [[{"params": ["uab"], "type": "field"}]]}, {"alias": "Solar Panel 1", "select": [[{"params": ["usb1"], "type": "field"}]]}]},
+ {"title": "Uptime", "fieldConfig": {"defaults": {"unit": "dtdurations"}}, "targets": [{"alias": "Uptime UMKA-1", "select": [[{"params": ["uptime_uhf"], "type": "field"}]]}]},
+ {"title": "Temperatures", "fieldConfig": {"defaults": {"unit": "celsius"}}, "targets": [{"alias": "Battery 1", "select": [[{"params": ["t1_pw"], "type": "field"}, {"params": [" / 100"], "type": "math"}]]}, {"alias": "UHF", "select": [[{"params": ["t_uhf"], "type": "field"}]]}]},
+ {"title": "Currents", "fieldConfig": {"defaults": {"unit": "mamp"}}, "targets": [{"alias": "Solar panel 1", "select": [[{"params": ["isb1"], "type": "field"}]]}, {"alias": "Battery", "select": [[{"params": ["iab"], "type": "field"}]]}]},
+ {"title": "RSSI idle", "fieldConfig": {"defaults": {}}, "targets": [{"alias": "rssi_idle", "select": [[{"params": ["rssi_idle"], "type": "field"}, {"params": [" / -1"], "type": "math"}]]}]}]}}

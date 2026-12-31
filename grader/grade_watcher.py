@@ -37,7 +37,7 @@ MQTT_PORT = os.getenv("MQTT_PORT", "1883")
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "satnogs/grade")
 MQTT_USER = os.getenv("MQTT_USER", "")
 MQTT_PASS = os.getenv("MQTT_PASS", "")
-KIT_VERSION = "2026.45.0"   # SatNOGS Station Kit version
+KIT_VERSION = "2026.46.0"   # SatNOGS Station Kit version
 POLL = int(os.getenv("POLL_SECONDS", "5"))
 STATUS = os.getenv("STATUS_FILE", "/var/lib/satnogs-grader/status.json")   # read by the station dashboard
 KEEP_DIR = os.getenv("WATERFALL_KEEP_DIR", "/var/lib/satnogs-grader/waterfalls")   # shown on the dashboard
@@ -261,7 +261,8 @@ def sstv_collect(seen):
 
 def digi_on():
     try:
-        return bool(json.load(open(DIGI_CONF)).get("on"))
+        c = json.load(open(DIGI_CONF))
+        return bool(c.get("on") or c.get("tlm"))      # digipeater traffic or telemetry both need the frames
     except (OSError, ValueError, AttributeError):
         return False
 
