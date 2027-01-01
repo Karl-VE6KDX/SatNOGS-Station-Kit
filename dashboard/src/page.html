@@ -20,6 +20,7 @@
     <div class="lvbig" id="lv_big"></div>
     <dl class="kv" id="lv_now"></dl>
     <dl class="kv" id="lv_orbit"></dl>
+    <canvas id="lv_elev" class="lvelev" role="img" aria-label="The satellite's elevation during the pass"></canvas>
     <p class="sub small" id="lv_note"></p>
   </div>
 </div>
@@ -146,24 +147,31 @@
     <div class="seg subtabs" id="setnav"><button type="button" data-pane="station" class="on">Station</button><button type="button" data-pane="rotor">Rotator</button><button type="button" data-pane="dec">Decoders</button><button type="button" data-pane="kit">Kit</button></div>
     <div class="setpane" data-pane="station">
     <div id="groups" class="grid2"></div>
+    <div class="card" id="wf_card"><h2>Wi-Fi</h2>
+      <p class="sub small">See the Wi-Fi networks this Pi can hear and choose the one it uses. If the new network doesn't work (a wrong password, or it's out of range), the Pi goes back to the old one by itself within about 2 minutes.</p><details class="more small sub"><summary>More</summary>The password goes only to the Pi, into a NetworkManager file only root can read; it's never shown again or sent back to the browser. If the new network gives the Pi a different address, open the dashboard at that address. "2.4 GHz only" locks it to the longer-range band, which helps a Pi that keeps dropping on 5 GHz. Needs NetworkManager (Raspberry Pi OS bookworm, Debian 13).</details>
+      <p class="small" id="wf_now"></p>
+      <div class="bar2"><button type="button" id="wf_scan">Scan for networks</button><span id="wf_msg" class="small"></span></div>
+      <div id="wf_list" class="wflist"></div>
+      <div id="wf_pick" hidden>
+        <p class="small"><b id="wf_ssid"></b> <span class="sub" id="wf_info"></span></p>
+        <label id="wf_pwbox">Password<input id="wf_pw" type="password" autocomplete="new-password" spellcheck="false"></label>
+        <label>Band<select id="wf_band"><option value="">Either (automatic)</option><option value="bg">2.4 GHz only (longer range)</option><option value="a">5 GHz only</option></select></label>
+        <div class="bar2"><button type="button" class="primary" id="wf_go">Connect</button><button type="button" id="wf_cancel">Cancel</button></div>
+      </div>
+    </div>
     <div class="card"><h2>Other settings in config.yml</h2><p class="sub" id="other"></p></div>
     </div>
     <div class="setpane grid2" data-pane="rotor" hidden>
-    <div class="card" id="rt_card"><h2>Rotator test</h2>
-      <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one.</p><details class="more small sub"><summary>More</summary>Locked during passes and for 10 minutes before one. Azimuth goes up to 450° and elevation up to 180°, for rotators that turn past north and tip over the top (the Yaesu G-5500 does both): 400° is north-east reached clockwise through north, and elevation 100° points 10° past straight up. A rotator that can't do that refuses or stops at its own limit.</details>
-      <p class="small" id="rt_none" hidden></p>
-      <div id="rt_form">
-        <div class="rtpos"><div><span class="sub small">Azimuth</span><b id="rt_az">–</b></div><div><span class="sub small">Elevation</span><b id="rt_el">–</b></div><button type="button" class="mini" id="rt_read">Read</button></div>
-        <div class="row3"><label>Azimuth<input id="rt_taz" inputmode="decimal" value="180"></label><label>Elevation<input id="rt_tel" inputmode="decimal" value="45"></label></div>
-        <div class="bar2 rtquick"><span class="sub small">Quick:</span><button type="button" class="mini" data-q="0,0">N 0°</button><button type="button" class="mini" data-q="90,0">E</button><button type="button" class="mini" data-q="180,0">S</button><button type="button" class="mini" data-q="270,0">W</button><button type="button" class="mini" data-q="0,90">Up</button></div>
-        <div class="bar2"><button type="button" class="primary" id="rt_go">Go</button><button type="button" id="rt_stop" class="danger">Stop</button><button type="button" id="rt_park">Park</button></div>
-        <div class="bar2 rtparkrow"><span class="sub small">Park position:</span><input id="rt_paz" inputmode="decimal" placeholder="az" aria-label="Park azimuth"><input id="rt_pel" inputmode="decimal" placeholder="el" aria-label="Park elevation"><button type="button" class="mini" id="rt_psave">Save</button><span class="sub small" id="rt_pnote"></span></div>
-        <label class="chk"><input type="checkbox" id="rt_after"> Park after each pass</label>
-        <p id="rt_msg" class="small"></p>
-      </div>
-    </div>
+    <div id="rotgroup" class="rotgroup"></div>
     <div class="card" id="sh_card"><h2>Shared rotator</h2>
       <div id="sh_status" class="small"></div>
+      <div id="sh_flipbox" class="small" hidden>
+        <label class="chk"><input type="checkbox" id="sh_flip"> Track passes that cross the end stop over the top, from the other side</label>
+        <small class="sub">A pass across the end stop makes the rotator swing all the way round in the middle of it. With this on, those passes are tracked at azimuth + 180° and elevation past 90°, so the antenna never reaches the stop. Needs a rotator that tilts to 180° (the Yaesu G-5500 does). Applies from the next pass, for both stations.</small>
+        <label>End stop (where the rotator is fully anticlockwise)<select id="sh_stop"><option value="N">North</option><option value="S">South</option></select></label>
+        <span id="sh_fmsg" class="small"></span>
+      </div>
+      <p id="sh_moves" class="small sub" hidden></p>
       <div id="sh_form">
       <p class="sub small">One rotator for two stations (say a VHF and a UHF yagi on one mast), first come, first served. A station that finds it busy still records.</p>
       <label>This station<select id="sh_mode"><option value="off">Doesn't share a rotator</option><option value="host">Has the rotator: share it</option><option value="client">Uses the rotator of another station</option></select></label>
@@ -179,7 +187,22 @@
       <p id="sh_msg" class="small"></p>
       <details id="sh_logbox" hidden><summary class="small sub">Log</summary><ul id="sh_log" class="small sub"></ul></details>
     </div>
+    <div class="card" id="rt_card"><h2>Rotator test</h2>
+      <p class="sub small">Moves the rotator through the SatNOGS client, exactly as a pass would, so you can check it works without waiting for one.</p><details class="more small sub"><summary>More</summary>Locked during passes and for 10 minutes before one. Azimuth goes up to 450° and elevation up to 180°, for rotators that turn past north and tip over the top (the Yaesu G-5500 does both): 400° is north-east reached clockwise through north, and elevation 100° points 10° past straight up. A rotator that can't do that refuses or stops at its own limit.</details>
+      <p class="small" id="rt_none" hidden></p>
+      <div id="rt_form">
+        <div class="rtpos"><div><span class="sub small">Azimuth</span><b id="rt_az">–</b></div><div><span class="sub small">Elevation</span><b id="rt_el">–</b></div><button type="button" class="mini" id="rt_read">Read</button></div>
+        <div class="row3"><label>Azimuth<input id="rt_taz" inputmode="decimal" value="180"></label><label>Elevation<input id="rt_tel" inputmode="decimal" value="45"></label></div>
+        <div class="bar2 rtquick"><span class="sub small">Quick:</span><button type="button" class="mini" data-q="0,0">N 0°</button><button type="button" class="mini" data-q="90,0">E</button><button type="button" class="mini" data-q="180,0">S</button><button type="button" class="mini" data-q="270,0">W</button><button type="button" class="mini" data-q="0,90">Up</button></div>
+        <div class="bar2"><button type="button" class="primary" id="rt_go">Go</button><button type="button" id="rt_stop" class="danger">Stop</button><button type="button" id="rt_park">Park</button></div>
+        <div class="bar2 rtparkrow"><span class="sub small">Park position:</span><input id="rt_paz" inputmode="decimal" placeholder="az" aria-label="Park azimuth"><input id="rt_pel" inputmode="decimal" placeholder="el" aria-label="Park elevation"><button type="button" class="mini" id="rt_psave">Save</button><span class="sub small" id="rt_pnote"></span></div>
+        <label class="chk"><input type="checkbox" id="rt_after"> Park after each pass</label>
+        <label class="chk"><input type="checkbox" id="rt_wait"> Wait at the next pass's starting point</label>
+        <small class="sub">The SatNOGS client only starts moving the rotator when a pass begins, so the first 15-30 seconds (a minute for a pass tracked over the top) go by while the antenna travels. With this on, the rotator goes to where the next pass starts, already turned round if that pass is tracked over the top: straight after a pass if the next one (on either station sharing it) is within 30 minutes, instead of parking; otherwise 4 minutes before it. The station with the rotator does this.</small>
+        <p id="rt_msg" class="small"></p>
+      </div>
     </div>
+</div>
     <div class="setpane" data-pane="dec" hidden>
     <div class="grid2">
     <div class="card" id="sv_card"><h2>SSTV pictures</h2>
@@ -267,7 +290,7 @@
       <div class="bar2"><button type="button" class="primary" id="ct_save">Save</button><span id="ct_msg" class="small"></span></div>
     </div>
     </div>
-    <div class="setpane" data-pane="station" id="stationtail">
+    <div class="setpane" data-pane="station rotor" id="stationtail">
     <div class="bar2 sticky"><button type="button" id="review" class="primary">Review changes</button><span id="emsg" class="bad"></span></div>
     <div id="diff" class="card" hidden><h2>About to change</h2><ul id="difflist"></ul>
       <p class="sub" id="diffnote">Applying restarts the SatNOGS client for a few seconds. The old settings are saved, so Undo can put them back.</p>

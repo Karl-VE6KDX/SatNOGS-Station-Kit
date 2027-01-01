@@ -137,3 +137,11 @@ body.classroom .livestats dd{white-space:nowrap}body.classroom .live canvas{max-
 #updrun pre{max-height:240px;overflow:auto;white-space:pre-wrap;margin:6px 0 0}#updnote details{margin-top:6px}
 .subtabs{margin:0 0 2px;align-self:start;justify-self:start}.subtabs button{padding:6px 16px;font-size:14px}
 .setpane:not([hidden]){display:grid;gap:16px;min-width:0}details.more{margin:-4px 0 8px}details.more>summary{cursor:pointer;color:var(--acc);list-style:none;display:inline}details.more>summary::-webkit-details-marker{display:none}details.more[open]>summary{display:block;margin-bottom:4px}
+.rotgroup{display:contents}
+
+.live canvas.lvelev{aspect-ratio:auto;width:100%;height:86px;display:block;margin-top:14px;max-width:560px}
+@media (min-width:1500px){.livestats .lvelev{grid-column:1/-1}}
+body.classroom .live canvas.lvelev{height:130px;max-height:none;max-width:none}
+
+.wflist{display:grid;gap:4px;margin:8px 0}.wflist button{display:flex;justify-content:space-between;gap:10px;text-align:left;width:100%;border-radius:10px;padding:8px 12px}
+.wflist button.on{border-color:var(--ok)}.wflist .sig{font-variant-numeric:tabular-nums;white-space:nowrap}
