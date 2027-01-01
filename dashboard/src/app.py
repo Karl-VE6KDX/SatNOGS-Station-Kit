@@ -27,7 +27,7 @@ import calendar, gzip, hashlib, json, os, re, shutil, subprocess, sys, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from statistics import median
 
-KIT_VERSION = "2026.47.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
+KIT_VERSION = "2027.13.0"   # SatNOGS Station Kit version; VERSION in the GitHub repo is the latest
 KIT_REPO = "https://raw.githubusercontent.com/Karl-VE6KDX/SatNOGS-Station-Kit/main"
 # The daily version check reads KIT_VERSION attached to the latest GitHub release first. GitHub counts
 # downloads of release files, so the count shows roughly how many stations run the kit. Nothing about
@@ -208,6 +208,8 @@ def health():
             cont.append({"name": p[0], "status": p[1], "image": p[2]})
     h["containers"] = cont
     h["wifi"] = wifi_report()
+    if share_conf().get("mode") == "host":
+        h["rotor_moves"] = moves_report()
     raw = run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.ExitCode}}|{{.State.Error}}",
                "satnogs_satnogs-client"]).strip()
     st, _, err = raw.partition("|")
@@ -350,6 +352,229 @@ def wifi_report():
         aos = wifi["aos"] if wifi["aos"] and wifi["aos"]["t"] > now - 86400 else None
     w.update(weakest=min(day) if len(day) >= 10 else None, drops=len(drops), last_drop=max(drops) if drops else None, aos=aos)
     return w
+
+
+# ---------- Wi-Fi: scan and choose the network (Settings > Station, 2026.48) ----------
+# Uses NetworkManager (nmcli), which Raspberry Pi OS bookworm and Debian 13 use. A new network's password
+# goes straight into a NetworkManager profile file that only root can read (never into a command line, a
+# log, or back to the browser). Changing networks runs detached (systemd-run) and puts the old network
+# back by itself if the Pi isn't online on the new one within 2 minutes, so a wrong password can't strand
+# a station on the mast.
+WIFI_JOB = STATE + "/wifi-change.json"
+WIFI_SH = STATE + "/wifi-change.sh"
+NM_DIR = os.environ.get("DASH_NM_DIR", "/etc/NetworkManager/system-connections")
+WIFI_WAIT = 120
+
+
+def nm_ok():
+    if not shutil.which("nmcli"):
+        return False
+    return run(["nmcli", "-t", "-f", "RUNNING", "general"], timeout=10).strip() == "running"
+
+
+def nm_split(line):
+    """nmcli -t output: fields split on ':' with '\\:' kept."""
+    out, cur, esc = [], "", False
+    for ch in line:
+        if esc:
+            cur += ch
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    out.append(cur)
+    return out
+
+
+def wifi_iface():
+    for line in run(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"], timeout=10).splitlines():
+        f = nm_split(line)
+        if len(f) >= 2 and f[1] == "wifi":
+            return f[0]
+    return None
+
+
+def wifi_saved():
+    """Saved Wi-Fi profiles: {ssid: (name, uuid)}."""
+    out = {}
+    for line in run(["nmcli", "-t", "-f", "NAME,UUID,TYPE", "connection", "show"], timeout=10).splitlines():
+        f = nm_split(line)
+        if len(f) >= 3 and f[2] in ("802-11-wireless", "wifi"):
+            ssid = run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", f[1]], timeout=10).strip()
+            if ssid:
+                out.setdefault(ssid, (f[0], f[1]))
+    return out
+
+
+def wifi_scan():
+    if not nm_ok():
+        return {"error": "This Pi doesn't use NetworkManager, so Wi-Fi can't be changed from here (use raspi-config)."}
+    dev = wifi_iface()
+    if not dev:
+        return {"error": "This Pi has no Wi-Fi."}
+    raw = run(["nmcli", "-t", "-f", "IN-USE,SSID,BSSID,CHAN,FREQ,SIGNAL,SECURITY", "device", "wifi", "list",
+               "ifname", dev, "--rescan", "yes"], timeout=40)
+    nets = {}
+    for line in raw.splitlines():
+        f = nm_split(line)
+        if len(f) < 7 or not f[1]:
+            continue                             # hidden networks have no name
+        use, ssid, bssid, chan, freq, sig, sec = f[:7]
+        try:
+            mhz = int(re.sub(r"\D", "", freq) or 0)
+            sig = int(sig)
+        except ValueError:
+            continue
+        band = "2.4 GHz" if mhz < 3000 else "5 GHz" if mhz < 5925 else "6 GHz"
+        n = nets.setdefault(ssid, {"ssid": ssid, "signal": 0, "bands": [], "security": sec.strip() or "open", "in_use": False})
+        if band not in n["bands"]:
+            n["bands"].append(band)
+        if use.strip() == "*":
+            n["in_use"], n["band_now"] = True, band
+        n["signal"] = max(n["signal"], sig)
+    saved = wifi_saved()
+    for n in nets.values():
+        n["saved"] = n["ssid"] in saved
+        n["enterprise"] = "802.1X" in n["security"]
+        n["bands"].sort()
+    active = next((n["ssid"] for n in nets.values() if n["in_use"]), None)
+    band_pin = None
+    if active and active in saved:
+        band_pin = run(["nmcli", "-g", "802-11-wireless.band", "connection", "show", saved[active][1]], timeout=10).strip() or None
+    return {"iface": dev, "networks": sorted(nets.values(), key=lambda n: (not n["in_use"], -n["signal"])),
+            "active": active, "band_pin": band_pin, "job": wifi_job()}
+
+
+def wifi_job():
+    try:
+        return json.load(open(WIFI_JOB))
+    except (OSError, ValueError):
+        return None
+
+
+def keyfile_str(v):
+    """A value for a NetworkManager keyfile (GKeyFile escaping)."""
+    v = v.replace("\\", "\\\\")
+    return "\\s" + v[1:] if v.startswith(" ") else v
+
+
+WIFI_SCRIPT = r'''#!/bin/sh
+# SatNOGS Station Kit: change Wi-Fi, and put the old network back if the Pi isn't online within WAIT seconds.
+# $1 profile to bring up, $2 profile to go back to (may be empty), $3 new profile file to delete on failure (may be empty)
+NEW="$1"; OLD="$2"; MADE="$3"; WAIT="${WAIT:-120}"; OUT="%(job)s"
+say() { printf '{"state": "%%s", "msg": "%%s", "at": %%s}\n' "$1" "$2" "$(date +%%s)" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"; }
+online() {
+  gw=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
+  [ -n "$gw" ] && ping -c 1 -W 2 "$gw" >/dev/null 2>&1
+}
+say trying "Connecting…"
+sleep 2
+if nmcli connection up uuid "$NEW" >/dev/null 2>&1; then
+  i=0
+  while [ $i -lt "$WAIT" ]; do
+    if online; then say ok "Connected and online."; exit 0; fi
+    sleep 5; i=$((i + 5))
+  done
+fi
+say rollback "Not online on the new network: going back…"
+[ -n "$OLD" ] && nmcli connection up uuid "$OLD" >/dev/null 2>&1
+if [ -n "$MADE" ]; then
+  nmcli connection delete uuid "$NEW" >/dev/null 2>&1
+  rm -f "$MADE"
+fi
+sleep 5
+if online; then say rolledback "Couldn't get online on the new network (wrong password, or out of range?), so the Pi went back to the one it was on."
+else say failed "Couldn't get online on either network. The Pi keeps trying its saved networks; if it doesn't come back, connect a screen or a network cable."; fi
+'''
+
+
+def wifi_change(body):
+    """Returns (status, reply)."""
+    if not nm_ok():
+        return 409, {"error": "This Pi doesn't use NetworkManager, so Wi-Fi can't be changed from here."}
+    j = wifi_job()
+    if j and j.get("state") in ("trying", "rollback") and time.time() - j.get("at", 0) < WIFI_WAIT + 60:
+        return 409, {"error": "A Wi-Fi change is already running."}
+    busy, why = pass_now(station_id(), 300)
+    if busy or busy is None:
+        return 409, {"error": "Not now: %s. Changing Wi-Fi drops the connection for a while." % why}
+    ssid = str(body.get("ssid", ""))
+    band = body.get("band") or ""
+    pw = body.get("password")
+    if not (0 < len(ssid.encode()) <= 32) or any(ord(c) < 32 for c in ssid):
+        return 400, {"error": "Pick a network from the list."}
+    if band not in ("", "bg", "a"):
+        return 400, {"error": "bad band"}
+    dev = wifi_iface()
+    if not dev:
+        return 409, {"error": "This Pi has no Wi-Fi."}
+    saved = wifi_saved()
+    active_uuid = None
+    for line in run(["nmcli", "-t", "-f", "UUID,TYPE,DEVICE", "connection", "show", "--active"], timeout=10).splitlines():
+        f = nm_split(line)
+        if len(f) >= 3 and f[2] == dev:
+            active_uuid = f[0]
+    made = ""
+    if ssid in saved and not pw:                 # a network it knows: use its saved password
+        uuid = saved[ssid][1]
+        cur_band = run(["nmcli", "-g", "802-11-wireless.band", "connection", "show", uuid], timeout=10).strip()
+        if band != cur_band:
+            r = subprocess.run(["nmcli", "connection", "modify", "uuid", uuid, "802-11-wireless.band", band],
+                               capture_output=True, text=True, timeout=20)
+            if r.returncode:
+                return 409, {"error": "Couldn't set the band: " + (r.stderr or r.stdout).strip()[-200:]}
+        if uuid == active_uuid and band == cur_band:
+            return 200, {"ok": True, "msg": "Already connected to %s." % ssid}
+    else:
+        sec = str(body.get("security", ""))
+        if "802.1X" in sec:
+            return 400, {"error": "Enterprise (802.1X) networks need more than a password; set those up with nmtui."}
+        open_net = sec in ("", "open", "--")
+        if not open_net:
+            if not isinstance(pw, str) or not (8 <= len(pw) <= 63 and all(32 <= ord(c) < 127 for c in pw)) and \
+                    not re.fullmatch(r"[0-9a-fA-F]{64}", pw or ""):
+                return 400, {"error": "Wi-Fi passwords are 8 to 63 characters."}
+        import uuid as uuidmod
+        uuid = str(uuidmod.uuid4())
+        name = "kit-" + re.sub(r"[^A-Za-z0-9_.-]", "_", ssid)[:40]
+        lines = ["[connection]", "id=%s" % name, "uuid=%s" % uuid, "type=wifi", "interface-name=%s" % dev,
+                 "autoconnect=true", "autoconnect-priority=10", "", "[wifi]", "mode=infrastructure",
+                 "ssid=" + ";".join(str(b) for b in ssid.encode()) + ";"]
+        if band:
+            lines.append("band=%s" % band)
+        if not open_net:
+            km = "sae" if "WPA3" in sec and "WPA2" not in sec else "wpa-psk"
+            lines += ["", "[wifi-security]", "key-mgmt=%s" % km, "psk=%s" % keyfile_str(pw)]
+        lines += ["", "[ipv4]", "method=auto", "", "[ipv6]", "addr-gen-mode=default", "method=auto", ""]
+        made = os.path.join(NM_DIR, name + ".nmconnection")
+        old = os.umask(0o077)
+        try:
+            with open(made, "w") as f:
+                f.write("\n".join(lines))
+            os.chmod(made, 0o600)
+        finally:
+            os.umask(old)
+        r = subprocess.run(["nmcli", "connection", "load", made], capture_output=True, text=True, timeout=20)
+        if r.returncode:
+            os.remove(made)
+            return 409, {"error": "NetworkManager didn't accept the new network: " + (r.stderr or r.stdout).strip()[-200:]}
+    os.makedirs(STATE, exist_ok=True)
+    with open(WIFI_SH, "w") as f:
+        f.write(WIFI_SCRIPT % {"job": WIFI_JOB})
+    with open(WIFI_JOB, "w") as f:
+        json.dump({"state": "trying", "msg": "Starting…", "at": int(time.time()), "ssid": ssid}, f)
+    cmd = ["systemd-run", "--unit=kit-wifi-%d" % int(time.time()), "--collect", "--setenv=WAIT=%d" % WIFI_WAIT,
+           "/bin/sh", WIFI_SH, uuid, active_uuid or "", made]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        return 409, {"error": "Couldn't start the change: " + (r.stderr or r.stdout).strip()[-200:]}
+    slog("Wi-Fi: changing to %s%s" % (ssid, {"bg": " (2.4 GHz only)", "a": " (5 GHz only)"}.get(band, "")))
+    return 200, {"ok": True, "msg": "Changing to %s. The dashboard may drop off for up to 2 minutes; if the new network doesn't "
+                                    "work, the Pi goes back to the old one by itself." % ssid}
 
 
 # ---------- SatNOGS Network ----------
@@ -948,6 +1173,11 @@ FIELDS = [
     ("satnogs_rot_baud", "Rotator baud", "baud", "Rotator",
      "Serial speed: must match the controller (it shows it at start-up). Not set: the client uses 19200. Not used for a network rotctld"),
     ("satnogs_rot_flip", "Flip (for 180° elevation rotators)", "bool", "Rotator", ""),
+    ("satnogs_rot_threshold", "Tracking step", "rotstep", "Rotator",
+     "How far the satellite moves before the rotator follows it. Bigger means fewer motor starts but more pointing "
+     "error: just before each move the antenna is up to a whole step behind. Worst-case loss is about 12 x (step / beamwidth)² dB: "
+     "on a 70 cm yagi about 40° wide, 6° costs 0.3 dB and 10° 0.75 dB; on a 2 m yagi about 50° wide, 8° costs 0.3 dB. "
+     "Not set: the client uses 4°"),
     ("satnogs_artifacts_enabled", "Upload artifacts (raw waterfall data)", "bool", "Artifacts", "Needs the SatNOGS DB token"),
     ("satnogs_artifacts_api_token", "SatNOGS DB API token", "token", "Artifacts", "db.satnogs.org: avatar, Settings, API Token"),
     ("satnogs_keep_artifacts", "Keep artifact files on the station", "bool", "Artifacts", ""),
@@ -1067,7 +1297,7 @@ KINDS = {f[0]: f[2] for f in FIELDS}
 PATTERNS = {
     "int": r"\d{1,6}", "num": r"-?\d+(\.\d+)?", "rate": r"\d+(\.\d+)?([eE]\d+)?",
     "token": r"[0-9a-fA-F]{40}", "device": r"[A-Za-z0-9_=,.:/ -]{1,120}",
-    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+", "baud": r"1200|2400|4800|9600|19200|38400|57600|115200",
+    "word": r"[A-Za-z0-9_. -]{1,40}", "rotmodel": r"ROT_MODEL_[A-Z0-9_]+", "baud": r"1200|2400|4800|9600|19200|38400|57600|115200", "rotstep": r"[2-9]|10",
     "port": r"[A-Za-z0-9_.:/-]{1,120}", "opts": r"[A-Za-z0-9_.:/= -]{1,200}",
     "image": r"librespace/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}",
 }
@@ -3795,6 +4025,7 @@ def park_tick(st=park_state):
     """Park after each pass: 30 s after this station's observation ends, if no pass starts within 10 minutes."""
     if not park_after() or not rotor_info()["enabled"]:
         st.update(was=False, ended=None)
+        wait_tick()
         return
     busy, _ = pass_now(station_id(), 0)
     if busy is None:
@@ -3807,6 +4038,10 @@ def park_tick(st=park_state):
     if not st["ended"] or time.time() - st["ended"] < 30:
         return
     st["ended"] = None
+    if wait_tick(after_pass=True):            # the next pass is soon: wait at its start instead of parking
+        return
+    if share_conf().get("mode") == "client" and host_waits():
+        return                                 # the host points the shared rotator at the next pass
     if share_conf().get("mode", "off") != "off":
         h = share_status().get("holder")
         if h:                                  # the other station's pass has the rotator now: leave it
@@ -3818,29 +4053,119 @@ def park_tick(st=park_state):
         slog("Park after pass: skipped (%s)" % out["error"][:150])
 
 
+def host_waits():
+    try:
+        return bool(share_status().get("wait"))
+    except Exception:
+        return False
+
+
 def park_loop():
     time.sleep(20)
     while True:
         try:
             park_tick()
+            if park_after() and not park_state["ended"]:
+                wait_tick()                    # a lone pass after a quiet spell: 4 minutes before it
         except Exception as e:
             slog("Park after pass: %s" % str(e)[:150])
         time.sleep(15)
+
+
+# ----- wait at the next pass's starting point (2026.48) -----
+# The SatNOGS client only starts moving the rotator when a pass begins, so the first 15-30 s (a minute for a
+# pass tracked over the top) go by while the antenna travels. With this on, the station that drives the
+# rotator (the host of a shared one, or a station with its own) points it at where the next pass starts,
+# already turned round if that pass will be tracked over the top: right after a pass when the next one
+# (on either station) is within 30 minutes, otherwise 4 minutes before it. Instead of parking then.
+WAIT_SOON, WAIT_LONE = 30 * 60, 4 * 60
+wait_state = {"pointed": None}
+
+
+def wait_on():
+    return bool(park_file().get("wait"))
+
+
+def drives_rotor():
+    """This station moves the rotator itself: it hosts the shared one, or has its own (not a client of another)."""
+    m = share_conf().get("mode", "off")
+    return m == "host" or (m == "off" and rotor_info()["enabled"])
+
+
+def wait_passes():
+    """Observations of the stations using this rotator, soonest first: [(start, end, obs, station)]."""
+    sids = [station_id()] + ([linked_station()] if share_conf().get("mode") == "host" and linked_station() else [])
+    out = []
+    for sid in sids:
+        if not sid:
+            continue
+        try:
+            ups = cached("upcoming-%s" % sid, 600, lambda sid=sid: upcoming(sid))
+        except Exception:
+            continue
+        for o in ups or []:
+            s, e = iso_s(o.get("start")), iso_s(o.get("end"))
+            if s and e:
+                out.append((s, e, o, sid))
+    return sorted(out, key=lambda x: x[0])
+
+
+def start_point(o, sid):
+    """Where a pass starts, as the rotator will be sent there (turned round if it will be flipped)."""
+    path = pass_path(o, sid)
+    if not path:
+        return None
+    az, el = path[0][0], max(0.0, path[0][1])
+    azs = [a for a, _ in path]
+    stop = stop_az()
+    flip = bool(share_conf().get("flip")) and crosses(azs, stop) and not crosses([(a + 180) % 360 for a in azs], stop)
+    if flip:
+        az, el = flip_azel(az, el)
+    return round(az, 1), round(el, 1), flip
+
+
+def wait_tick(after_pass=False, st=wait_state):
+    """Point the rotator at the next pass's start if it's time. Returns True if it did (or nothing is needed)."""
+    if not wait_on() or not drives_rotor():
+        return False
+    now = time.time()
+    passes = wait_passes()
+    if any(s <= now <= e + 20 for s, e, _, _ in passes):
+        return True                            # a pass has the rotator
+    nxt = next(((s, e, o, sid) for s, e, o, sid in passes if s > now + 20), None)
+    if not nxt or nxt[0] - now > (WAIT_SOON if after_pass else WAIT_LONE):
+        return False
+    s, e, o, sid = nxt
+    if st["pointed"] == o.get("id"):
+        return True
+    if share_conf().get("mode") == "host" and share["holder"]:
+        return True                            # someone is using it right now
+    sp = start_point(o, sid)
+    if not sp:
+        return False
+    st["pointed"] = o.get("id")
+    az, el, flip = sp
+    what = "Waiting for %s (station %s) at its start%s" % (o.get("sat") or "the next pass", sid, ", over the top" if flip else "")
+    out = rotor_cmd("goto", az, el, what=what, ahead=0)
+    if out.get("error"):
+        slog("%s: skipped (%s)" % (what, out["error"][:150]))
+    return True
 
 
 def rotor_info():
     v, _ = read_config()
     return {"enabled": as_bool(v.get("satnogs_rot_enabled", "false")), "model": v.get("satnogs_rot_model", ""),
             "port": v.get("satnogs_rot_port", ""), "flip": as_bool(v.get("satnogs_rot_flip", "false")),
-            "baud": v.get("satnogs_rot_baud", ""), "park": rotor_park(), "park_after": park_after()}
+            "baud": v.get("satnogs_rot_baud", ""), "park": rotor_park(), "park_after": park_after(), "wait": wait_on()}
 
 
-def rotor_cmd(cmd, az=None, el=None, what="Rotator test"):
-    """Run one rotator command inside the client container. Returns a dict with az/el or error."""
+def rotor_cmd(cmd, az=None, el=None, what="Rotator test", ahead=None):
+    """Run one rotator command inside the client container. Returns a dict with az/el or error.
+    ahead: refuse if a pass starts within this many seconds (default 10 minutes; 60 s for a read)."""
     info = rotor_info()
     if not info["enabled"]:
         return {"error": "No rotator is set up: turn on 'Rotator in use' in Settings and Apply first."}
-    busy, why = pass_now(station_id(), 600 if cmd != "read" else 60)
+    busy, why = pass_now(station_id(), ahead if ahead is not None else 600 if cmd != "read" else 60)
     if busy or busy is None:                 # even reading opens the rotator, which the client owns in a pass
         return {"error": "Not now: " + why + ". The rotator belongs to the SatNOGS client during a pass."}
     args = [cmd] + (["%.1f" % az, "%.1f" % el] if cmd == "goto" else [])
@@ -3956,6 +4281,133 @@ def share_drop(who):
         del share["log"][40:]
 
 
+# ----- rotator moves (counted) and passes that cross the end stop (flipped) -----
+# The broker sees every move command, so it counts them: motor starts and an estimate of moving time
+# (Yaesu G-5500 speeds: about 5.7°/s in azimuth, 2.7°/s in elevation). Azimuth travel is worked out the
+# way the rotator turns: it can't pass its end stop, so 350° to 10° with the stop at north is 340°.
+# A pass whose path crosses the end stop would make the rotator swing round mid-pass. With "flip" on,
+# such a pass is tracked over the top from the other side instead (azimuth + 180°, elevation 180° minus
+# elevation): needs a rotator with 180° elevation, such as the G-5500. Positions read back are turned
+# round again for the client, so it sees the antenna where it expects it.
+MOVES_FILE = STATE + "/rotor-moves.json"
+AZ_SPEED, EL_SPEED = 5.7, 2.7
+moves = {"days": {}, "last": None, "saved": 0}
+
+
+def load_moves():
+    try:
+        m = json.load(open(MOVES_FILE))
+        if isinstance(m.get("days"), dict):
+            moves["days"] = m["days"]
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def stop_az():
+    return 180.0 if share_conf().get("stop") == "S" else 0.0
+
+
+def az_travel(a1, a2, stop=0.0):
+    """Degrees the rotator turns from a1 to a2 without passing its end stop."""
+    return abs(((a2 - stop) % 360) - ((a1 - stop) % 360))
+
+
+def count_move(az, el, now=None, who=None):
+    now = now or time.time()
+    last = moves["last"]
+    moves["last"] = (az, el)
+    if last is None:
+        return
+    daz, dele = az_travel(last[0], az, stop_az()), abs(el - last[1])
+    if daz < 0.5 and dele < 0.5:
+        return
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    d = moves["days"].setdefault(day, {"starts": 0, "secs": 0.0, "swings": 0})
+    d["starts"] += 1
+    d["secs"] = round(d["secs"] + max(daz / AZ_SPEED, dele / EL_SPEED), 1)
+    if daz > 180:
+        d["swings"] += 1                       # a long swing round: what flipping is meant to avoid
+        share_log("long swing: azimuth %.0f° to %.0f° (%.0f° of turning)%s" % (last[0], az, daz, (" by " + share_name(who)) if who else ""))
+    if now - moves["saved"] > 60:
+        moves["saved"] = now
+        for k in sorted(moves["days"])[:-31]:
+            del moves["days"][k]
+        try:
+            with open(MOVES_FILE + ".tmp", "w") as f:
+                json.dump({"days": moves["days"]}, f)
+            os.replace(MOVES_FILE + ".tmp", MOVES_FILE)
+        except OSError:
+            pass
+
+
+def moves_report():
+    days = moves["days"]
+    today = days.get(time.strftime("%Y-%m-%d"), {"starts": 0, "secs": 0, "swings": 0})
+    past = [days[k] for k in sorted(days)[-8:-1] if k != time.strftime("%Y-%m-%d")]
+    avg = {k: round(sum(d.get(k, 0) for d in past) / len(past), 1) for k in ("starts", "secs", "swings")} if past else None
+    return {"today": today, "avg7": avg, "days": len(past)}
+
+
+def crosses(azs, stop=0.0):
+    """Does a run of azimuths (a few seconds apart) pass the end stop?"""
+    rel = [(a - stop) % 360 for a in azs]
+    return any(abs(b - a) > 180 for a, b in zip(rel, rel[1:]))
+
+
+def pass_path(o, sid):
+    """Azimuths and elevations of an observation, every 10 s, or None without orbit data."""
+    if not (HAVE_SGP4 and o.get("tle1") and o.get("tle2")):
+        return None
+    meta = station_meta(sid)
+    if meta.get("lat") is None:
+        return None
+    obs = _observer(meta["lat"], meta["lon"], meta.get("alt") or 0)
+    sat = Satrec.twoline2rv(o["tle1"], o["tle2"])
+    s, e = iso_s(o["start"]), iso_s(o["end"])
+    out, t = [], s
+    while t <= e:
+        st = sat_state(sat, obs, t)
+        if st:
+            out.append((st[3], st[4]))
+        t += 10
+    return out
+
+
+def flip_plan(who):
+    """Called when a station's client starts moving the rotator: True if its current pass crosses the
+    end stop and should be flipped. Looks the pass up in that station's schedule on SatNOGS."""
+    c = share_conf()
+    if not c.get("flip"):
+        return False, None
+    sid = station_id() if is_me(who) else linked_station()
+    if not sid:
+        return False, None
+    try:
+        ups = cached("upcoming-%s" % sid, 600, lambda: upcoming(sid))
+    except Exception:
+        return False, None
+    now = time.time()
+    o = next((p for p in ups if (iso_s(p.get("start")) or 0) - 180 <= now <= (iso_s(p.get("end")) or 0)), None)
+    if not o:
+        return False, None
+    path = pass_path(o, sid)
+    if not path:
+        return False, o
+    stop = stop_az()
+    azs = [a for a, _ in path]
+    if not crosses(azs, stop):
+        return False, o
+    if crosses([(a + 180) % 360 for a in azs], stop):
+        return False, o                        # it would cross either way: leave it
+    return True, o
+
+
+def flip_azel(az, el):
+    """Turned round: the same direction, reached over the top. Elevation kept within 0-180 (a client may
+    ask for a little below the horizon at the start of a pass)."""
+    return (az + 180) % 360, 180 - max(0.0, min(180.0, el))
+
+
 class ShareHandler(socketserver.BaseRequestHandler):
     back_port = SHARE_BACK
 
@@ -3973,15 +4425,41 @@ class ShareHandler(socketserver.BaseRequestHandler):
         back.settimeout(None)
         self.request.settimeout(None)
         wlock = threading.Lock()                 # replies from rotctld and our own "RPRT 0" never interleave
+        st = {"plan": None, "flip": False, "pending": 0}   # this connection: flip decided at its first move
 
         def pump_back():
+            rbuf, got = b"", []
             try:
                 while True:
                     d = back.recv(4096)
                     if not d:
                         break
-                    with wlock:
-                        self.request.sendall(d)
+                    if not st["flip"]:
+                        with wlock:
+                            self.request.sendall(d)
+                        continue
+                    rbuf += d                    # flipped pass: turn position replies round for the client
+                    out = b""
+                    while b"\n" in rbuf:
+                        line, rbuf = rbuf.split(b"\n", 1)
+                        if st["pending"]:
+                            try:
+                                got.append(float(line.strip()))
+                            except ValueError:   # RPRT -n: the read failed
+                                st["pending"] -= 1
+                                got = []
+                                out += line + b"\n"
+                                continue
+                            if len(got) == 2:
+                                az, el = flip_azel(*got)
+                                out += b"%f\n%f\n" % (az, el)
+                                st["pending"] -= 1
+                                got = []
+                            continue
+                        out += line + b"\n"
+                    if out:
+                        with wlock:
+                            self.request.sendall(out)
             except OSError:
                 pass
             finally:
@@ -4009,6 +4487,26 @@ class ShareHandler(socketserver.BaseRequestHandler):
                         with wlock:
                             self.request.sendall(b"RPRT 0\n")       # busy with the other station: not passed on
                         continue
+                    m = re.match(r"\s*(P|\\set_pos)\s+(-?[\d.]+)\s+(-?[\d.]+)\s*$", text)
+                    if m:
+                        az, el = float(m.group(2)), float(m.group(3))
+                        if st["plan"] is None:   # the pass's first move: flip it if it crosses the end stop
+                            st["plan"] = False
+                            if el <= 90:         # above 90 the client already flips by itself
+                                try:
+                                    st["plan"], o = flip_plan(who)
+                                except Exception:
+                                    st["plan"], o = False, None
+                                if st["plan"]:
+                                    share_log("%s: %s pass crosses the end stop, so it's tracked over the top from the other side"
+                                              % (share_name(who), (o or {}).get("sat") or "this"))
+                            st["flip"] = st["plan"]
+                        if st["flip"]:
+                            az, el = flip_azel(az, el)
+                            line = ("%s %.2f %.2f" % (m.group(1), az, el)).encode()
+                        count_move(az, el, who=who)
+                    elif st["flip"] and re.match(r"\s*(p|\\get_pos)\s*$", text):
+                        st["pending"] += 1
                     back.sendall(line + b"\n")
         except OSError:
             pass
@@ -4230,6 +4728,10 @@ def share_status(remote=False):
     st["me"] = lan_ip()
     st["holder_here"] = holder_here(st["mode"], st.get("holder"))
     st["conf"] = {k: c.get(k) for k in ("model", "device", "baud", "address", "linked") if c.get(k) is not None}
+    st["flip"], st["stop"] = bool(c.get("flip")), c.get("stop") or "N"
+    st["wait"] = wait_on() if c.get("mode") == "host" else None
+    if c.get("mode") == "host":
+        st["moves"] = moves_report()
     return st
 
 
@@ -4278,6 +4780,10 @@ def save_share(body):
         raise ValueError("Linked station: its SatNOGS station number")
     if linked:
         c["linked"] = int(linked)
+    old = share_conf()
+    for k in ("flip", "stop"):                   # kept: set with their own switch on the card
+        if k in old:
+            c[k] = old[k]
     os.makedirs(STATE, exist_ok=True)
     with open(SHARE_FILE + ".tmp", "w") as f:
         json.dump(c, f)
@@ -4291,6 +4797,22 @@ def save_share(body):
         target = {"satnogs_rot_enabled": True, "satnogs_rot_model": "ROT_MODEL_NETROTCTL",
                   "satnogs_rot_port": c["address"], "satnogs_rot_baud": ""}
     return c, target
+
+
+def save_share_flip(body):
+    """The end stop and whether passes crossing it are flipped: saved on their own, no Apply needed
+    (the broker reads them at the start of each pass)."""
+    c = share_conf()
+    if c.get("mode") != "host":
+        raise ValueError("Only the station with the rotator (sharing it) does this")
+    stop = body.get("stop", c.get("stop") or "N")
+    if stop not in ("N", "S"):
+        raise ValueError("bad end stop")
+    c.update(flip=bool(body.get("flip")), stop=stop)
+    with open(SHARE_FILE + ".tmp", "w") as f:
+        json.dump(c, f)
+    os.replace(SHARE_FILE + ".tmp", SHARE_FILE)
+    return c
 
 
 def linked_station():
@@ -4480,6 +5002,7 @@ def mqtt_test(v):
 
 
 # ---------- versions ----------
+LATEST_EVERY = 6 * 3600                          # how often to look for a new kit release (2026.48: was once a day)
 latest = {"version": None, "checked": 0, "error": None, "pins": {}, "hub": None, "hub_dev": None, "hub_tags": []}
 latest_lock = threading.Lock()
 
@@ -4611,7 +5134,7 @@ def update_status():
             if rc:
                 d.update(state="failed", finished=time.time(), rc=rc)
                 upd_write(d)
-            elif KIT_VERSION == d.get("to"):
+            elif KIT_VERSION == d.get("to") or d.get("only") == "grader":   # a grader-only update doesn't restart the dashboard
                 d.update(state="done", finished=time.time(), rc=0)
                 upd_write(d)
             else:
@@ -4650,8 +5173,10 @@ def fetch_installer(ver):
 def start_update(auto=False):
     """Returns (ok, message)."""
     ver = latest["version"]
-    if not ver or kit_key(ver) <= kit_key(KIT_VERSION):
+    behind = kit_behind()                       # the same test as the "Update available" banner
+    if not ver or not behind:
         return False, "This station already runs the latest version (%s)." % KIT_VERSION
+    only = "grader" if behind == ["grader"] else None   # dashboard newer (a test build) but grader older: just the grader
     d = upd_read()
     if d.get("state") == "running" and time.time() - d.get("started", 0) < 900:
         return False, "An update is already running."
@@ -4672,7 +5197,7 @@ def start_update(auto=False):
     script = STATE + "/install-update.sh"
     with open(script, "w") as f:
         f.write(text)
-    flags = "" if grader_installed() else " --dashboard"          # update what this station has, nothing more
+    flags = " --grader" if only else "" if grader_installed() else " --dashboard"   # update what this station has, nothing more
     with open(UPD_LOG, "w") as f:
         f.write("Updating SatNOGS Station Kit %s -> %s%s\n" % (KIT_VERSION, ver, " (automatic)" if auto else ""))
     unit = "kit-update-%d" % int(time.time())
@@ -4681,15 +5206,17 @@ def start_update(auto=False):
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if r.returncode:
         return False, "Couldn't start the installer: " + (r.stderr or r.stdout).strip()[-200:]
-    upd_write({"state": "running", "from": KIT_VERSION, "to": ver, "started": time.time(), "auto": auto, "unit": unit})
+    upd_write({"state": "running", "from": KIT_VERSION, "to": ver, "started": time.time(), "auto": auto, "unit": unit, "only": only})
     slog("Kit update to %s started%s" % (ver, " (automatic)" if auto else ""))
+    if only:
+        return True, "Updating the grader to %s (the dashboard is already newer). The SatNOGS client keeps running." % ver
     return True, "Updating to %s. The dashboard restarts in a minute or two; the SatNOGS client keeps running." % ver
 
 
 def auto_update_tick():
     """Hourly: install a new release by itself if the station owner ticked Update automatically.
     Each version is tried at most every 6 hours, so a failing install doesn't repeat all day."""
-    if not auto_update_on() or not latest["version"] or kit_key(latest["version"]) <= kit_key(KIT_VERSION):
+    if not auto_update_on() or not latest["version"] or not kit_behind():
         return
     d = upd_read()
     if d.get("to") == latest["version"] and time.time() - d.get("started", 0) < 6 * 3600:
@@ -4700,9 +5227,9 @@ def auto_update_tick():
 
 
 def check_latest():
-    """Once a day, read VERSION from the kit's GitHub repo and SatNOGS's current versions.
+    """Every 6 hours, read KIT_VERSION from the kit's GitHub repo and SatNOGS's current versions.
     Failures stay quiet."""
-    if time.time() - latest["checked"] < 24 * 3600:
+    if time.time() - latest["checked"] < LATEST_EVERY:
         return
     latest["checked"] = time.time()
     sat_ok = check_satnogs()
@@ -4710,13 +5237,17 @@ def check_latest():
         # KIT_VERSION holds the current number (YEAR.N.FIX). The old VERSION file stays frozen at a
         # date-style number above every old release, so stations on those keep seeing an update.
         v = None
-        urls = ([KIT_RELEASE_FILE] if counted() else []) + [KIT_REPO + "/KIT_VERSION"]
+        # the release file counts this station on GitHub: once a day; the checks in between read the repository copy
+        count_now = counted() and time.time() - latest.get("counted_at", 0) > 22 * 3600
+        urls = ([KIT_RELEASE_FILE] if count_now else []) + [KIT_REPO + "/KIT_VERSION"]
         for url in urls:     # release file (counted by GitHub), else the repository copy (not counted)
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
                     t = r.read(64).decode().strip()
                 if re.fullmatch(r"\d{4}\.\d{1,4}(\.\d{1,4})?", t):
                     v = t
+                    if url == KIT_RELEASE_FILE:
+                        latest["counted_at"] = time.time()
                     break
             except Exception:
                 continue
@@ -4725,9 +5256,9 @@ def check_latest():
         latest.update(version=v, error=None)
     except Exception as e:
         latest["error"] = str(e)[:120]
-        latest["checked"] = time.time() - 23 * 3600     # try again in an hour
+        latest["checked"] = time.time() - LATEST_EVERY + 3600     # try again in an hour
     if not sat_ok:
-        latest["checked"] = time.time() - 23 * 3600     # SatNOGS lookup failed: try again in an hour
+        latest["checked"] = time.time() - LATEST_EVERY + 3600     # SatNOGS lookup failed: try again in an hour
 
 
 def latest_loop():
@@ -4748,8 +5279,21 @@ def latest_loop():
         time.sleep(3600)
 
 
+def kit_behind(grader=False):
+    """Which parts of the kit are older than the latest release: "dashboard" and/or "grader"."""
+    ver = latest["version"]
+    if grader is False:
+        grader = file_version(os.path.join(os.path.dirname(GRADES), "grade_obs.py")) if grader_installed() else None
+    behind = []
+    if ver and kit_key(ver) > kit_key(KIT_VERSION):
+        behind.append("dashboard")
+    if grader is not None and ver and (not grader or kit_key(ver) > kit_key(grader)):
+        behind.append("grader")
+    return behind
+
+
 def versions():
-    if time.time() - latest["checked"] >= 24 * 3600 and latest_lock.acquire(blocking=False):
+    if time.time() - latest["checked"] >= LATEST_EVERY and latest_lock.acquire(blocking=False):
         def go():
             try:
                 check_latest()
@@ -4763,12 +5307,7 @@ def versions():
             v["watcher"] = json.load(open(GRADER_STATUS)).get("watcher_version") or ""
         except (OSError, ValueError):
             v["watcher"] = ""
-    behind = []
-    if v["latest"] and kit_key(v["latest"]) > kit_key(v["kit"]):
-        behind.append("dashboard")
-    if "grader" in v and v["latest"] and (not v["grader"] or kit_key(v["latest"]) > kit_key(v["grader"])):
-        behind.append("grader")
-    v["update"] = behind
+    v["update"] = kit_behind(v.get("grader"))
     # SatNOGS's own software: compare running images with what satnogs-setup would install
     pins, sat = latest.get("pins") or {}, {"behind": [], "client": None}
     hl = cached("health", 20, health)
@@ -4887,6 +5426,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.user():
                 return self.send(401, {"error": "log in first"})
             self.send(200, sstv_view())
+        elif path == "/api/wifi":
+            if not self.user():
+                return self.send(401, {"error": "log in first"})
+            self.send(200, wifi_scan() if qs.get("scan") else {"job": wifi_job(), "nm": nm_ok(), "now": wifi_now()})
         elif path == "/api/meteor":
             if not self.user():
                 return self.send(401, {"error": "log in first"})
@@ -5123,6 +5666,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True, "latest": latest["version"], "error": latest["error"]})
             return self.send(400, {"error": "unknown action"})
 
+        if path == "/api/rotorshare/flip":
+            try:
+                c = save_share_flip(body)
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+            share_log("passes crossing the end stop (%s): %s" % ("north" if c["stop"] == "N" else "south",
+                                                                  "flipped" if c["flip"] else "tracked as they are"))
+            return self.send(200, {"ok": True, "msg": "Saved: it applies from the next pass."})
+
         if path == "/api/rotorshare":
             try:
                 c, target = save_share(body)
@@ -5192,6 +5744,10 @@ class Handler(BaseHTTPRequestHandler):
                                                      "(the grader reads this within seconds; no restart needed)." % len(c["sats"]))
                                    if c["on"] else "SSTV decoding is off."})
 
+        if path == "/api/wifi":
+            code, reply = wifi_change(body)
+            return self.send(code, reply)
+
         if path == "/api/meteor":
             if not grader_installed():
                 return self.send(409, {"error": "Meteor pictures need the station-side grader (it records and decodes the passes)."})
@@ -5203,6 +5759,9 @@ class Handler(BaseHTTPRequestHandler):
             if cmd == "parkafter":
                 save_park(after=bool(body.get("on")))
                 return self.send(200, {"ok": True, "park_after": park_after()})
+            if cmd == "wait":
+                save_park(wait=bool(body.get("on")))
+                return self.send(200, {"ok": True, "wait": wait_on()})
             if cmd not in ("read", "goto", "stop", "park", "setpark"):
                 return self.send(400, {"error": "bad command"})
             az = el = None
@@ -5523,6 +6082,7 @@ if __name__ == "__main__":
     else:
         load_obs_cache()
         load_sat_names()
+        load_moves()
         threading.Thread(target=auto_loop, daemon=True).start()
         threading.Thread(target=usage_loop, daemon=True).start()
         threading.Thread(target=catalog_loop, daemon=True).start()

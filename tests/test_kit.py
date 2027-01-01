@@ -548,6 +548,23 @@ class SharedRotator(unittest.TestCase):
         self.assertEqual(dash.share["holder"], "127.0.0.2")
         b.close()
 
+    def test_flipped_pass(self):
+        """A pass across the end stop: moves go to the rotator turned round, positions come back as the client expects."""
+        saved = dash.flip_plan
+        try:
+            dash.flip_plan = lambda who: (True, {"sat": "TEST"})
+            a = self.station("127.0.0.1")
+            self.assertEqual(self.ask(a, "P 350 20"), "RPRT 0\n")
+            got = self.ask(a, "p", 2).split()
+            self.assertEqual([round(float(x)) for x in got], [190, 160])      # the fake answers 10/20 (flipped: 190/160)
+            self.ask(a, "P 5 25")
+            time.sleep(0.2)
+            self.assertEqual(self.moves, ["P 170.00 160.00", "P 185.00 155.00"])
+            self.assertTrue(any("over the top" in m for _, m in dash.share["log"]))
+            a.close()
+        finally:
+            dash.flip_plan = saved
+
     def test_move_commands(self):
         self.assertTrue(dash.is_move("P 10 20") and dash.is_move("\\set_pos 1 2") and dash.is_move("+P 1 2"))
         self.assertFalse(dash.is_move("p") or dash.is_move("\\dump_state") or dash.is_move(""))
@@ -693,6 +710,22 @@ class Updater(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("ISS pass", msg)
         self.assertEqual(self.runs, [])
+
+    def test_grader_only_when_dashboard_is_newer(self):
+        """A test build of the dashboard with an older grader: the banner offers an update, so the button must
+        update the grader (2026.48 fix: it said "already the latest" and did nothing)."""
+        saved = dash.kit_behind
+        try:
+            dash.kit_behind = lambda grader=False: ["grader"]
+            dash.latest["version"] = "2026.1.0"                  # older than this dashboard
+            ok, msg = dash.start_update()
+            self.assertTrue(ok, msg)
+            self.assertIn("--grader", self.runs[0][-1])
+            with open(dash.UPD_LOG, "a") as f:
+                f.write("EXIT=0\n")
+            self.assertEqual(dash.update_status()["state"], "done")   # no dashboard restart to wait for
+        finally:
+            dash.kit_behind = saved
 
     def test_status_after_install(self):
         dash.upd_write({"state": "running", "from": "2026.1.0", "to": dash.KIT_VERSION, "started": time.time()})
@@ -1266,3 +1299,157 @@ class RotatorRange(unittest.TestCase):
         src = open(os.path.join(ROOT, "dashboard", "src", "app.py")).read()
         self.assertIn("0 <= az <= 450 and 0 <= el <= 180", src)
         self.assertNotIn("Azimuth 0-360", src)
+
+
+class RotatorMoves(unittest.TestCase):
+    def test_travel_and_crossing(self):
+        self.assertEqual(dash.az_travel(350, 10), 340)           # north stop: the long way round
+        self.assertEqual(dash.az_travel(170, 190), 20)
+        self.assertEqual(dash.az_travel(170, 190, 180.0), 340)   # south stop
+        self.assertTrue(dash.crosses([330, 345, 0, 15]))
+        self.assertFalse(dash.crosses([150, 170, 190, 210]))
+        self.assertTrue(dash.crosses([150, 170, 190, 210], 180.0))
+        self.assertEqual(dash.flip_azel(350, 20), (170, 160))
+        self.assertEqual(dash.flip_azel(10, -3), (190, 180))
+
+    def test_counting(self):
+        saved = dict(dash.moves)
+        try:
+            dash.moves.update(days={}, last=None, saved=time.time())
+            for az, el in ((100, 10), (100, 10), (110, 12), (350, 20), (10, 22)):
+                dash.count_move(az, el)
+            d = dash.moves_report()["today"]
+            self.assertEqual(d["starts"], 3)                      # the repeat isn't a move
+            self.assertEqual(d["swings"], 2)                      # 110 -> 350 and 350 -> 10 (past north the long way)
+            self.assertGreater(d["secs"], 100)
+            self.assertTrue(any("long swing: azimuth 350° to 10°" in m for _, m in dash.share["log"]))
+        finally:
+            dash.moves.update(saved)
+
+    def test_tracking_step_setting(self):
+        clean, errs = dash.validate({"satnogs_rot_threshold": "6"})
+        self.assertEqual(clean, {"satnogs_rot_threshold": "6"})
+        self.assertIn("satnogs_rot_threshold", dash.validate({"satnogs_rot_threshold": "12"})[1])
+        self.assertIn("satnogs_rot_threshold", dash.validate({"satnogs_rot_threshold": "1"})[1])
+
+
+class RotatorPage(unittest.TestCase):
+    def test_rotator_settings_on_rotator_page(self):
+        self.assertIn('id="rotgroup"', dash.PAGE)
+        self.assertIn('data-pane="station rotor" id="stationtail"', dash.PAGE)   # Review/Apply on both pages
+        self.assertLess(dash.PAGE.index('id="rotgroup"'), dash.PAGE.index('id="sh_card"'))
+        self.assertLess(dash.PAGE.index('id="sh_card"'), dash.PAGE.index('id="rt_card"'))
+
+
+class WaitAtNextPass(unittest.TestCase):
+    def setUp(self):
+        self.saved = {k: getattr(dash, k) for k in ("wait_on", "drives_rotor", "wait_passes", "rotor_cmd", "share_conf", "pass_path")}
+        self.calls = []
+        dash.wait_on = lambda: True
+        dash.drives_rotor = lambda: True
+        dash.share_conf = lambda: {"mode": "host", "flip": True, "stop": "N"}
+        dash.rotor_cmd = lambda cmd, az=None, el=None, what="", ahead=None: self.calls.append((cmd, az, el, what, ahead)) or {"az": az, "el": el}
+        dash.share["holder"] = None
+        dash.wait_state["pointed"] = None
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(dash, k, v)
+
+    def passes(self, start_in, path):
+        now = time.time()
+        dash.pass_path = lambda o, sid: path
+        dash.wait_passes = lambda: [(now + start_in, now + start_in + 600, {"id": 7, "sat": "BISONSAT"}, 3345)]
+
+    def test_after_a_pass_points_at_next_start_flipped(self):
+        self.passes(600, [(321, 0), (350, 20), (20, 26), (79, 0)])   # crosses north: turned round
+        self.assertTrue(dash.wait_tick(after_pass=True))
+        cmd, az, el, what, ahead = self.calls[0]
+        self.assertEqual((cmd, az, el, ahead), ("goto", 141.0, 180.0, 0))
+        self.assertIn("over the top", what)
+        dash.wait_tick(after_pass=True)
+        self.assertEqual(len(self.calls), 1)                       # once per pass
+
+    def test_lone_pass_only_shortly_before(self):
+        self.passes(600, [(160, 0), (250, 60), (340, 0)])           # no crossing
+        self.assertFalse(dash.wait_tick())                          # 10 min away, not right after a pass: park instead
+        self.passes(200, [(160, 0), (250, 60), (340, 0)])
+        dash.wait_tick()
+        self.assertEqual(self.calls[0][1:3], (160.0, 0.0))
+
+    def test_not_during_a_pass(self):
+        now = time.time()
+        dash.wait_passes = lambda: [(now - 60, now + 300, {"id": 1}, 3345), (now + 400, now + 900, {"id": 2}, 1920)]
+        self.assertTrue(dash.wait_tick(after_pass=True))
+        self.assertEqual(self.calls, [])
+
+
+class ElevationStrip(unittest.TestCase):
+    def test_on_the_page(self):
+        self.assertIn('id="lv_elev"', dash.PAGE)
+        self.assertIn("function lvElev(", dash.PAGE)
+
+
+class WifiChooser(unittest.TestCase):
+    def setUp(self):
+        self.saved = {k: getattr(dash, k) for k in ("run", "nm_ok", "wifi_iface", "wifi_saved", "pass_now", "slog", "NM_DIR")}
+        self.saved_sub = dash.subprocess.run
+        self.calls = []
+        dash.nm_ok = lambda: True
+        dash.wifi_iface = lambda: "wlan0"
+        dash.pass_now = lambda sid, ahead=300: (False, "")
+        dash.slog = lambda m: None
+        dash.NM_DIR = tempfile.mkdtemp()
+        dash.subprocess.run = lambda cmd, **k: self.calls.append(cmd) or types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        for f in (dash.WIFI_JOB,):
+            if os.path.exists(f):
+                os.remove(f)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(dash, k, v)
+        dash.subprocess.run = self.saved_sub
+
+    def test_scan_parses_nmcli(self):
+        out = ("*:Home\\:Net:AA\\:BB:6:2437 MHz:72:WPA2\n:Home\\:Net:AA\\:CC:44:5220 MHz:55:WPA2\n"
+               ":Cafe:DD\\:EE:1:2412 MHz:30:\n::FF\\:00:11:2462 MHz:20:WPA2\n")
+        dash.run = lambda cmd, timeout=20: out if "list" in cmd else ("running" if "RUNNING" in cmd else "")
+        dash.wifi_saved = lambda: {"Home:Net": ("netplan-wlan0-Home", "U1")}
+        d = dash.wifi_scan()
+        self.assertEqual([n["ssid"] for n in d["networks"]], ["Home:Net", "Cafe"])     # hidden network left out
+        h = d["networks"][0]
+        self.assertTrue(h["in_use"] and h["saved"])
+        self.assertEqual((h["bands"], h["signal"], h["band_now"]), (["2.4 GHz", "5 GHz"], 72, "2.4 GHz"))
+        self.assertEqual(d["networks"][1]["security"], "open")
+
+    def test_new_network_password_only_in_root_file(self):
+        dash.run = lambda cmd, timeout=20: "U0:802-11-wireless:wlan0\n" if "--active" in cmd else ""
+        dash.wifi_saved = lambda: {}
+        code, reply = dash.wifi_change({"ssid": "Barn;AP", "security": "WPA2", "band": "bg", "password": "\\secret pass"})
+        self.assertEqual(code, 200, reply)
+        f = [os.path.join(dash.NM_DIR, x) for x in os.listdir(dash.NM_DIR)][0]
+        text = open(f).read()
+        self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)
+        self.assertIn("ssid=66;97;114;110;59;65;80;", text)          # as bytes: the ';' can't break the file
+        self.assertIn("psk=\\\\secret pass", text)
+        self.assertIn("band=bg", text)
+        run = self.calls[-1]
+        self.assertEqual(run[0], "systemd-run")
+        self.assertNotIn("\\secret pass", " ".join(" ".join(c) for c in self.calls))   # never on a command line
+        self.assertEqual(run[-2], "U0")                              # goes back to the old one if it fails
+
+    def test_refusals(self):
+        dash.run = lambda cmd, timeout=20: ""
+        dash.wifi_saved = lambda: {}
+        self.assertEqual(dash.wifi_change({"ssid": "X", "security": "WPA2", "password": "short"})[0], 400)
+        self.assertEqual(dash.wifi_change({"ssid": "X", "security": "WPA2 802.1X", "password": "longenough"})[0], 400)
+        dash.pass_now = lambda sid, ahead=300: (True, "ISS pass in progress")
+        self.assertEqual(dash.wifi_change({"ssid": "X", "security": "", "password": None})[0], 409)
+
+    def test_saved_network_band_only(self):
+        dash.run = lambda cmd, timeout=20: "U1:802-11-wireless:wlan0\n" if "--active" in cmd else ""
+        dash.wifi_saved = lambda: {"Home": ("netplan-wlan0-Home", "U1")}
+        code, reply = dash.wifi_change({"ssid": "Home", "band": "bg"})
+        self.assertEqual(code, 200, reply)
+        self.assertIn(["nmcli", "connection", "modify", "uuid", "U1", "802-11-wireless.band", "bg"], self.calls)
+        self.assertEqual(os.listdir(dash.NM_DIR), [])                # no new profile

@@ -60,6 +60,7 @@ function render() {
     if (w.aos && w.aos.dbm != null) wl.push(`at last AOS <span class="${q(w.aos.dbm)}" title="${esc(w.aos.sat || '')}, ${esc(fmtT(w.aos.t * 1000))}">${w.aos.dbm}</span>`);
     rows.push(['Wi-Fi', wl.join(dot)]);
   }
+  if (h.rotor_moves) rows.push(['Rotator', movesText(h.rotor_moves).replace('Rotator today: ', 'today ')]);
   const img = (h.containers || []).find(c => c.name === 'satnogs_satnogs-client');
   const S = (data.versions || {}).satnogs || {};
   const cli = [];
@@ -437,12 +438,12 @@ function ask(msg, ok) {
   });
 }
 const post = (u, b) => fetch(u, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Dash': '1'}, body: JSON.stringify(b || {})}).then(async r => ({ok: r.ok, status: r.status, j: await r.json().catch(() => ({}))}));
-const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, baud: /^(1200|2400|4800|9600|19200|38400|57600|115200)$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/, image: /^librespace\/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/};
+const PAT = {int: /^\d{1,6}$/, num: /^-?\d+(\.\d+)?$/, rate: /^\d+(\.\d+)?([eE]\d+)?$/, token: /^[0-9a-fA-F]{40}$/, device: /^[A-Za-z0-9_=,.:\/ -]{1,120}$/, word: /^[A-Za-z0-9_. -]{1,40}$/, rotmodel: /^(ROT_MODEL_[A-Z0-9_]+|\d{1,6})$/, baud: /^(1200|2400|4800|9600|19200|38400|57600|115200)$/, rotstep: /^([2-9]|10)$/, port: /^[A-Za-z0-9_.:\/-]{1,120}$/, opts: /^[A-Za-z0-9_.:\/= -]{1,200}$/, image: /^librespace\/satnogs-client:[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/};
 const PRESETS = [['', 'SDR presets…'], ['rtl', 'RTL-SDR', 'driver=rtlsdr', '2.048e6', 'RX', '42'], ['rtl3', 'RTL-SDR on a Pi 3', 'driver=rtlsdr', '1.024e6', 'RX', '42'], ['airspyr2', 'Airspy R2', 'driver=airspy', '2.5e6', '', '43'], ['airspymini', 'Airspy Mini', 'driver=airspy', '3e6', '', '43'], ['lime', 'LimeSDR Mini', 'driver=lime', '2.048e6', 'LNAW', '20'], ['pluto', 'PlutoSDR', 'driver=plutosdr', '2e6', 'A_BALANCED', '50'], ['sdrplay', 'SDRplay', 'driver=sdrplay', '2e6', 'Tuner 1 50 ohm', '34'], ['usrp', 'USRP B200/B210', 'driver=uhd', '2e6', 'RX2', '50']];
 let S = null, applyTimer = null;
 function setPane(name) {
   document.querySelectorAll('#setnav button').forEach(b => b.classList.toggle('on', b.dataset.pane === name));
-  document.querySelectorAll('.setpane').forEach(p => { p.hidden = p.dataset.pane !== name; });
+  document.querySelectorAll('.setpane').forEach(p => { p.hidden = !p.dataset.pane.split(' ').includes(name); });   // the Review/Apply bar shows on Station and Rotator
   try { localStorage.setItem('set_pane', name); } catch (e) {}
 }
 document.querySelectorAll('#setnav button').forEach(b => b.addEventListener('click', () => setPane(b.dataset.pane)));
@@ -473,7 +474,7 @@ async function openSettings() {
   S = await r.json(); $('login').hidden = true; $('editor').hidden = false;
   const who = await (await fetch('/api/session')).json(); $('who').textContent = who.user || '';
   drawFields(); $('diff').hidden = true; $('emsg').textContent = '';
-  openMqtt(); openSstv(); openMeteor(); openRotor(); openDigi(); openTlm(); openCount(); openShare(); openKit(); openWatchdog();
+  openMqtt(); openSstv(); openMeteor(); openRotor(); openWifi(); openDigi(); openTlm(); openCount(); openShare(); openKit(); openWatchdog();
   if (S.apply && (S.apply.running || S.apply.started)) showApply(S.apply);
   $('undo').disabled = !S.backups.length; $('undo').title = S.backups.length ? 'Restore the settings from before the last change' : 'Nothing to undo yet';
 }
@@ -549,6 +550,56 @@ $('sv_save').addEventListener('click', async () => {
   if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
   $('sv_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('sv_msg').textContent = r.j.msg || r.j.error || '';
   if (r.ok) { const m = $('sv_msg').textContent; await openSstv(); $('sv_msg').textContent = m; $('sv_msg').className = 'small ok'; }
+});
+// ---------- Wi-Fi: scan and choose (2026.48) ----------
+let WF = null, WF_PICK = null, wfTimer = null;
+function wfBars(sig) { return sig >= 70 ? '▂▄▆█' : sig >= 50 ? '▂▄▆<span class="sub">█</span>' : sig >= 30 ? '▂▄<span class="sub">▆█</span>' : '▂<span class="sub">▄▆█</span>'; }
+function wfJob(j) {
+  if (!j) return '';
+  const cls = {ok: 'ok', rolledback: 'warn', failed: 'bad'}[j.state] || 'sub';
+  return `<span class="${cls}">${esc(j.ssid ? j.ssid + ': ' : '')}${esc(j.msg || j.state)}</span>`;
+}
+async function openWifi() {
+  const r = await fetch('/api/wifi', {cache: 'no-store'}).catch(() => null);
+  if (!r || !r.ok) return;
+  const d = await r.json();
+  $('wf_card').hidden = !d.nm && !(d.now && d.now.iface);
+  const w = d.now;
+  $('wf_now').innerHTML = (w && w.wired ? 'Connected by cable (' + esc(w.wired) + ').' : w && w.ok ? `On Wi-Fi${w.band ? ', ' + esc(w.band) : ''}${w.dbm != null ? ', ' + w.dbm + ' dBm' : ''}.` : 'Not connected to Wi-Fi.')
+    + (d.job && Date.now() / 1000 - d.job.at < 3600 ? ' ' + wfJob(d.job) : '')
+    + (d.nm ? '' : ' <span class="sub">This Pi doesn\'t use NetworkManager, so Wi-Fi can\'t be changed here.</span>');
+  $('wf_scan').hidden = !d.nm;
+  clearTimeout(wfTimer);
+  if (d.job && ['trying', 'rollback'].includes(d.job.state)) wfTimer = setTimeout(openWifi, 4000);
+}
+$('wf_scan').addEventListener('click', async () => {
+  $('wf_msg').className = 'small sub'; $('wf_msg').textContent = 'Scanning (about 10 seconds)…';
+  const r = await fetch('/api/wifi?scan=1', {cache: 'no-store'});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  WF = await r.json();
+  if (WF.error) { $('wf_msg').className = 'small bad'; $('wf_msg').textContent = WF.error; return; }
+  $('wf_msg').textContent = WF.networks.length ? '' : 'No networks heard.';
+  $('wf_list').innerHTML = WF.networks.map((n, i) => `<button type="button" data-wf="${i}" class="${n.in_use ? 'on' : ''}"><span><b>${esc(n.ssid)}</b> <span class="sub small">${esc(n.bands.join(' + '))}${n.security === 'open' ? ' · open' : ''}${n.in_use ? ' · in use' + (WF.band_pin ? ' (' + (WF.band_pin === 'bg' ? '2.4 GHz only' : '5 GHz only') + ')' : '') : n.saved ? ' · saved' : ''}${n.enterprise ? ' · enterprise' : ''}</span></span><span class="sig" title="${n.signal}%">${wfBars(n.signal)} ${n.signal}%</span></button>`).join('');
+});
+$('wf_list').addEventListener('click', e => {
+  const b = e.target.closest('[data-wf]'); if (!b) return;
+  const n = WF.networks[+b.dataset.wf]; WF_PICK = n;
+  $('wf_pick').hidden = false; $('wf_ssid').textContent = n.ssid;
+  $('wf_info').textContent = `${n.signal}% · ${n.bands.join(' + ')} · ${n.security}` + (n.in_use ? ' · in use now: change its band here' : n.saved ? ' · saved: no password needed' : '');
+  $('wf_pwbox').hidden = n.security === 'open' || n.saved || n.in_use; $('wf_pw').value = '';
+  $('wf_band').value = n.in_use ? (WF.band_pin || '') : '';
+  $('wf_go').textContent = n.in_use ? 'Save band' : 'Connect';
+});
+$('wf_cancel').addEventListener('click', () => { $('wf_pick').hidden = true; WF_PICK = null; });
+$('wf_go').addEventListener('click', async () => {
+  const n = WF_PICK; if (!n) return;
+  if (!(await ask(n.in_use ? `Reconnect ${n.ssid} with the band set to "${$('wf_band').selectedOptions[0].text}"? The dashboard drops off for a few seconds.` : `Switch this Pi to ${n.ssid}? If it gets a different address, open the dashboard there. If it can't get online, it goes back to the current network within about 2 minutes.`, n.in_use ? 'Save band' : 'Connect'))) return;
+  $('wf_msg').className = 'small sub'; $('wf_msg').textContent = 'Starting…';
+  const r = await post('/api/wifi', {ssid: n.ssid, security: n.security, band: $('wf_band').value, password: $('wf_pw').value || null});
+  $('wf_pw').value = '';
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('wf_msg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('wf_msg').textContent = r.j.msg || r.j.error || '';
+  if (r.ok) { $('wf_pick').hidden = true; setTimeout(openWifi, 3000); }
 });
 // ---------- Meteor weather pictures ----------
 let MT = null, mtTimer = null;
@@ -710,9 +761,32 @@ function shDraw() {
   if ((SH.pending || []).length) st.push('<span class="warn">settings apply after the pass</span>');
   $('sh_status').innerHTML = st.join(' · ') + (SH_EDIT ? '' : ' <button type="button" class="mini" id="sh_edit">Change</button>');
   if ($('sh_edit')) $('sh_edit').onclick = () => { SH_EDIT = true; shDraw(); };
+  $('sh_flipbox').hidden = SH.mode !== 'host';
+  if (SH.mode === 'host' && !SH_FLIPEDIT) { $('sh_flip').checked = !!SH.flip; $('sh_stop').value = SH.stop || 'N'; }
+  const mv = SH.moves;
+  $('sh_moves').hidden = !mv;
+  if (mv) $('sh_moves').innerHTML = movesText(mv);
   $('sh_logbox').hidden = !(SH.log || []).length;
   $('sh_log').innerHTML = (SH.log || []).slice(0, 10).map(([t, msg]) => `<li>${esc(fmtT(t * 1000))} · ${esc(msg)}</li>`).join('');
 }
+let SH_FLIPEDIT = false;
+function movesText(mv) {
+  const t = mv.today || {}, a = mv.avg7, m = x => Math.round((x || 0) / 6) / 10;
+  let s = `Rotator today: <b>${t.starts || 0}</b> moves, about ${m(t.secs)} min moving`
+    + (t.swings ? `, <span class="warn">${t.swings} long swing${t.swings > 1 ? 's' : ''}</span>` : '');
+  if (a) s += ` <span class="sub">· ${mv.days}-day average ${Math.round(a.starts)} moves, ${m(a.secs)} min${a.swings ? ', ' + a.swings + ' swings' : ''}</span>`;
+  return s;
+}
+async function saveFlip() {
+  SH_FLIPEDIT = true;
+  $('sh_fmsg').className = 'small sub'; $('sh_fmsg').textContent = 'Saving…';
+  const r = await post('/api/rotorshare/flip', {flip: $('sh_flip').checked, stop: $('sh_stop').value});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('sh_fmsg').className = 'small ' + (r.ok ? 'ok' : 'bad'); $('sh_fmsg').textContent = r.j.msg || r.j.error || '';
+  SH_FLIPEDIT = false;
+}
+$('sh_flip').addEventListener('change', saveFlip);
+$('sh_stop').addEventListener('change', saveFlip);
 async function openShare() {
   const r = await fetch('/api/rotorshare', {cache: 'no-store'}); if (!r.ok) return;
   SH = await r.json();
@@ -870,6 +944,7 @@ async function openRotor() {
   $('rt_tel').max = j.flip ? 180 : 90;
   if (j.enabled) { $('rt_msg').className = 'small sub'; $('rt_msg').textContent = j.model ? `${j.model}${j.port ? ' on ' + j.port : ''}` : ''; rtShow(j); }
   $('rt_after').checked = !!j.park_after;
+  $('rt_wait').checked = !!j.wait;
   RTP = j.park; $('rt_paz').value = RTP ? RTP.az : ''; $('rt_pel').value = RTP ? RTP.el : '';
   $('rt_pnote').textContent = RTP ? '' : "not set: Park uses the controller's own park, if it has one";
 }
@@ -911,11 +986,17 @@ $('rt_after').addEventListener('change', async () => {
   $('rt_pnote').className = 'small ' + (r.ok ? 'ok' : 'bad');
   $('rt_pnote').textContent = r.ok ? (r.j.park_after ? 'Parks 30 s after each pass (unless the next pass starts within 10 minutes).' : 'No parking after passes.') : (r.j.error || 'Failed');
 });
+$('rt_wait').addEventListener('change', async () => {
+  const r = await post('/api/rotor', {cmd: 'wait', on: $('rt_wait').checked});
+  if (r.status === 401) { afterLogin = 'set'; return openSettings(); }
+  $('rt_pnote').className = 'small ' + (r.ok ? 'ok' : 'bad');
+  $('rt_pnote').textContent = r.ok ? (r.j.wait ? 'Waits at the start of the next pass.' : 'Doesn\'t wait at the next pass.') : (r.j.error || 'Failed');
+});
 document.querySelector('.rtquick').addEventListener('click', e => { const q = e.target.dataset.q; if (!q) return; const [a, b] = q.split(','); $('rt_taz').value = a; $('rt_tel').value = b; });
 function drawFields() {
   const groups = {};
   S.fields.forEach(f => (groups[f.group] = groups[f.group] || []).push(f));
-  $('groups').innerHTML = Object.entries(groups).map(([g, fs]) => `<div class="card"><h2>${esc(g)}</h2>`
+  const card = ([g, fs]) => `<div class="card"><h2>${esc(g === 'Rotator' ? 'Rotator settings' : g)}</h2>`
     + (g === 'Radio' ? `<label>Fill in from a preset<select id="preset">${PRESETS.map(p => `<option value="${p[0]}">${esc(p[1])}</option>`).join('')}</select></label>` : '')
     + fs.map(f => f.kind === 'image' ? imageField(f) : f.kind === 'bool'
       ? `<label class="chk"><input type="checkbox" data-k="${f.key}" ${f.value ? 'checked' : ''}> ${esc(f.label)}</label>${f.help ? '<small class="sub">' + esc(f.help) + '</small>' : ''}`
@@ -924,9 +1005,13 @@ function drawFields() {
           ? `<input id="f_${f.key}" data-k="${f.key}" type="password" autocomplete="off" placeholder="${f.set ? 'Set. Leave blank to keep it' : 'Not set'}">`
           : f.kind === 'baud'
           ? `<select id="f_${f.key}" data-k="${f.key}">${BAUDS.map(b => `<option value="${b}" ${String(f.value) === b ? 'selected' : ''}>${b || 'Not set (the client uses 19200)'}</option>`).join('')}</select>`
+          : f.kind === 'rotstep'
+          ? `<select id="f_${f.key}" data-k="${f.key}"><option value="" ${f.value ? '' : 'selected'}>Not set (4°)</option>${[2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => `<option value="${n}" ${String(f.value) === String(n) ? 'selected' : ''}>${n}°</option>`).join('')}</select>`
           : f.kind === 'rotmodel'
           ? `<input id="f_${f.key}" data-k="${f.key}" value="${esc(f.value)}" spellcheck="false" list="rotmodels" placeholder="Type to find: 232, spid, easycomm…"><datalist id="rotmodels"></datalist>`
-          : `<input id="f_${f.key}" data-k="${f.key}" value="${esc(f.value)}" spellcheck="false">`) + `<div class="ferr" id="e_${f.key}"></div>`).join('') + '</div>').join('');
+          : `<input id="f_${f.key}" data-k="${f.key}" value="${esc(f.value)}" spellcheck="false">`) + `<div class="ferr" id="e_${f.key}"></div>`).join('') + '</div>';
+  $('groups').innerHTML = Object.entries(groups).filter(([g]) => g !== 'Rotator').map(card).join('');
+  $('rotgroup').innerHTML = groups.Rotator ? card(['Rotator', groups.Rotator]) : '';
   if ($('rotmodels')) rotModels();
   $('other').textContent = (S.other_keys.length ? S.other_keys.join(', ') + ' (kept as they are)' : 'None.')
     + ((S.old_keys || []).length ? ' Left over from older SatNOGS setups (current SatNOGS ignores them, harmless): ' + S.old_keys.join(', ') + '.' : '');
@@ -1660,6 +1745,57 @@ function lvSky(d, cur, t) {
   lvHouse(g, cx, cy, C);                                                 // you, looking up
   if (live) { const [x, y] = P(cur[1], cur[2]); lvSat(g, x, y, C, 26, false); }
 }
+// elevation over time: the pass as a hump from AOS to LOS, a marker riding along it now, the station's
+// minimum elevation as a dashed line, and the rise, peak and set times underneath
+function lvElev(d, t) {
+  const c = $('lv_elev'); if (!c) return;
+  const sky = d.sky || [];
+  c.hidden = sky.length < 2;
+  if (c.hidden) return;
+  const C = lvColors(), dpr = window.devicePixelRatio || 1, r = c.getBoundingClientRect();
+  const W = Math.round(r.width) || 400, H = Math.round(r.height) || 86;
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+  const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  const fs = Math.max(10, Math.min(14, H / 8)), L = fs * 2.2, B = fs + 6, T = fs + 4, R = 6;
+  const t0 = sky[0][0], t1 = sky[sky.length - 1][0];
+  let pk = sky[0]; for (const row of sky) if (row[2] > pk[2]) pk = row;
+  const top = pk[2] <= 28 ? 30 : pk[2] <= 58 ? 60 : 90;                // a low pass still gets a readable hump
+  const X = tt => L + (W - L - R) * (tt - t0) / Math.max(1, t1 - t0), Y = el => H - B - (H - B - T) * Math.min(top, Math.max(0, el)) / top;
+  g.font = fs + 'px system-ui, sans-serif'; g.textBaseline = 'middle';
+  g.strokeStyle = C.line; g.lineWidth = 1; g.fillStyle = C.mute; g.textAlign = 'right';
+  for (const el of (top === 30 ? [0, 10, 20, 30] : top === 60 ? [0, 30, 60] : [0, 30, 60, 90])) {   // faint levels
+    g.globalAlpha = el ? .6 : 1; g.beginPath(); g.moveTo(L, Y(el)); g.lineTo(W - R, Y(el)); g.stroke();
+    g.globalAlpha = 1; if (el) g.fillText(el + '°', L - 4, Y(el));
+  }
+  const me = +d.station.min_el;
+  if (me > 0 && me < top) {
+    g.setLineDash([3, 4]); g.strokeStyle = C.acc; g.globalAlpha = .5;
+    g.beginPath(); g.moveTo(L, Y(me)); g.lineTo(W - R, Y(me)); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+  }
+  const upto = Math.min(Math.max(t, t0), t1);
+  const path = (from, to) => { g.beginPath(); let on = false;
+    for (const row of sky) { if (row[0] < from || row[0] > to) continue; const x = X(row[0]), y = Y(row[2]); on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; }
+    return on; };
+  if (upto > t0 && path(t0, upto)) {                                    // flown part: filled and bright
+    const cur = lvInterp(sky, upto, [0, 0, 0, 0, 0]);
+    g.lineTo(X(upto), Y(cur[2])); g.strokeStyle = C.acc; g.lineWidth = 2.4; g.stroke();
+    g.lineTo(X(upto), Y(0)); g.lineTo(X(t0), Y(0)); g.closePath(); g.fillStyle = C.acc; g.globalAlpha = .14; g.fill(); g.globalAlpha = 1;
+  }
+  if (path(upto, t1)) { g.strokeStyle = C.acc; g.lineWidth = 1.6; g.globalAlpha = .5; g.stroke(); g.globalAlpha = 1; }
+  g.fillStyle = C.ink; g.textAlign = 'center'; g.textBaseline = 'bottom';
+  g.fillText(Math.round(pk[2]) + '°', Math.min(Math.max(X(pk[0]), L + fs), W - R - fs), Y(pk[2]) - 2);
+  g.fillStyle = C.mute; g.textBaseline = 'top';
+  const tm = tt => new Date(tt * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+  g.textAlign = 'left'; g.fillText(tm(t0), L, H - B + 3);
+  g.textAlign = 'right'; g.fillText(tm(t1), W - R, H - B + 3);
+  const px = X(pk[0]);
+  if (px - L > fs * 4 && W - R - px > fs * 4) { g.textAlign = 'center'; g.fillText(tm(pk[0]), px, H - B + 3); }
+  if (t >= t0 && t <= t1) {                                            // now
+    const cur = lvInterp(sky, t, [0, 0, 0, 0, 0]), x = X(t), y = Y(cur[2]);
+    g.strokeStyle = C.ink; g.globalAlpha = .35; g.lineWidth = 1; g.beginPath(); g.moveTo(x, T); g.lineTo(x, H - B); g.stroke(); g.globalAlpha = 1;
+    g.beginPath(); g.arc(x, y, 4.5, 0, 2 * Math.PI); g.fillStyle = C.acc; g.fill(); g.strokeStyle = C.card; g.lineWidth = 2; g.stroke();
+  }
+}
 function lvClock(s) { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); }
 function lvTick() {
   const d = LV.d; if (!d || d.state === 'none') return;
@@ -1668,7 +1804,7 @@ function lvTick() {
   const pos = lvInterp(d.track, t, [0, 0, 180, 0]);
   const inPass = t >= d.start && t <= d.end;
   const cur = lvInterp(d.sky, Math.min(Math.max(t, d.start), d.end), [0, 360, 0, 0, 0]);
-  lvGlobe(d, pos, inPass); lvSky(d, inPass ? cur : null, t);
+  lvGlobe(d, pos, inPass); lvSky(d, inPass ? cur : null, t); lvElev(d, t);
   if (inPass && !LV_STILL.matches && !LV.anim) {                       // smooth motion only during a pass
     LV.anim = true;
     let last = 0;
